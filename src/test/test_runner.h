@@ -43,7 +43,7 @@ inline void print_test_help(std::ostream& out) {
            "test bench-nnue [깊이]       같은 벤치를 NNUE 경로로 (무작위 시험 망, 서명·NPS)\n"
            "test nnue-gen <file> [seed]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]\n"
-           "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = 현재, hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
+           "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = M5~M9 탐색, v3 = 현재(v2+rfp·lmp·futility), hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
            "                             nnue:<file> = 현재 탐색 + 그 망). 960 on: Chess960 배치 오프닝, adj on: 조기 판정\n"
            "test uci                     UCI 자기 시험 (명령 시나리오 → 기대 출력)\n"
            "test all                     perft-suite(+960 깊이 4) + random-pos 2000 + unit + bench·bench-nnue 서명 + UCI\n";
@@ -187,7 +187,8 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
                 }
             }
             if (base == "v1") o.features = search::SearchFeatures::v1();
-            else if (base == "v2") o.features = search::SearchFeatures();
+            else if (base == "v2") o.features = search::SearchFeatures::v2();
+            else if (base == "v3") o.features = search::SearchFeatures();  // 현재 기본 (v2 + rfp·lmp·futility)
             else if (base == "hce_m4") o.hce_weights = std::make_shared<eval::HceWeights>(eval::HceWeights::m4());
             else return false;
             for (const auto& [f, on] : mods)

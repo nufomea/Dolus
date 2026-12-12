@@ -62,14 +62,24 @@ struct SearchFeatures {
     bool history = true;     // 버터플라이·캡처 히스토리, 카운터무브 (끄면 MVV-LVA + 킬러)
     bool check_ext = true;
     bool qsearch = true;     // 끄면 깊이 0 에서 정적 평가 (학습 FAST 모드 선택 사항)
-    // [Phase 2] (M10 실험, DESIGN §4.2). SPRT 를 통과한 것만 기본으로 켠다
-    bool rfp = false;        // Reverse futility: !PV, depth ≤ 6, eval − 80·depth ≥ β → eval
+    // [Phase 2] (M10 실험, DESIGN §4.2). SPRT 를 통과한 것만 기본으로 켠다 (rfp, lmp, futility)
+    bool rfp = true;        // Reverse futility: !PV, depth ≤ 6, eval − 80·depth ≥ β → eval
     bool iir = false;        // IIR: TT 수가 없고 depth ≥ 4 → depth − 1
-    bool lmp = false;        // LMP: !PV, depth ≤ 8, 조용한 수 moveCount > 3 + depth² → 나머지 조용한 수 생략
-    bool futility = false;   // Futility: depth ≤ 6, eval + 100 + 100·depth ≤ α 인 조용한(체크 아닌) 수 생략
+    bool lmp = true;        // LMP: !PV, depth ≤ 8, 조용한 수 moveCount > 3 + depth² → 나머지 조용한 수 생략
+    bool futility = true;   // Futility: depth ≤ 6, eval + 100 + 100·depth ≤ α 인 조용한(체크 아닌) 수 생략
     bool see_prune = false;  // SEE 가지치기: depth ≤ 6, 조용한 수 SEE < −50·depth, 캡처 SEE < −100·depth 생략
 
-    static SearchFeatures v1() { return {false, false, false, false, false}; }
+    static SearchFeatures v1() {
+        SearchFeatures f{false, false, false, false, false};
+        f.rfp = f.lmp = f.futility = false;
+        return f;
+    }
+    // M5~M9 의 탐색 (Phase 2 모두 끔): SPRT 비교용 프리셋 v2
+    static SearchFeatures v2() {
+        SearchFeatures f;
+        f.rfp = f.lmp = f.futility = false;
+        return f;
+    }
     // 이름으로 Phase 2 스위치 켜기/끄기 (rfp, iir, lmp, futility, see). 모르는 이름이면 false
     bool set_phase2(const std::string& name, bool on) {
         if (name == "rfp") rfp = on;

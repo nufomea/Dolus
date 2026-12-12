@@ -1704,6 +1704,12 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK(wa.data() == wb.data());
         // 합격 경로: lr = 0 이면 새 망 == best → 쌍마다 정확히 1:1 또는 ½:½ (점수율 0.5) → SPRT(−400, −200) 는 H1
         DOLUS_CHECK(setup(".unit_deepC", -400, -200, 0.0));
+        {   // 점수율 0.5 에서 LLR 이 경계(2.94)를 넘으려면 결정 게임이 13판 정도 필요하다
+            train::TrainConfig c;
+            c.load(train::run_dir(".unit_deepC") + "/config.cfg");
+            c.gate_max_games = 40;
+            c.save(train::run_dir(".unit_deepC") + "/config.cfg");
+        }
         DOLUS_CHECK(run(".unit_deepC", 2, [](const train::RunProgress& p) { return p.gen >= 1; }) == 0);
         const std::string C = train::run_dir(".unit_deepC");
         train::TrainState sc;
