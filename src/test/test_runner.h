@@ -42,8 +42,9 @@ inline void print_test_help(std::ostream& out) {
            "test bench [깊이]            고정 포지션 벤치, HCE (노드 서명, NPS)\n"
            "test bench-nnue [깊이]       같은 벤치를 NNUE 경로로 (무작위 시험 망, 서명·NPS)\n"
            "test nnue-gen <file> [seed]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
-           "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n"
-           "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = 현재, hce_m4 = 현재 탐색 + M4 HCE 가중치)\n"
+           "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]\n"
+           "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = 현재, hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
+           "                             nnue:<file> = 현재 탐색 + 그 망). 960 on: Chess960 배치 오프닝, adj on: 조기 판정\n"
            "test all                     perft-suite(+960 깊이 4) + random-pos 2000 + unit + bench·bench-nnue 서명\n";
 }
 
@@ -154,9 +155,21 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         return 0;
     }
     if (cmd == "match") {
-        auto preset = [](const std::string& name, search::EngineOptions& o) {
+        // 엔진: 프리셋(v1, v2, hce_m4) 또는 nnue:<망 파일> (현재 탐색 + 그 망 고정)
+        auto preset = [&out](const std::string& name, search::EngineOptions& o, std::shared_ptr<const eval::Network>& net) {
             o.eval_mode = eval::EvalMode::HCE;
             o.hash_mb = 16;
+            if (name.rfind("nnue:", 0) == 0) {
+                std::string err;
+                auto n = eval::load_network(name.substr(5), &err);
+                if (!n) {
+                    out << "망 불러오기 실패: " << name.substr(5) << " (" << err << ")\n";
+                    return false;
+                }
+                net = std::shared_ptr<const eval::Network>(std::move(n));
+                o.eval_mode = eval::EvalMode::NNUE;
+                return true;
+            }
             if (name == "v1") o.features = search::SearchFeatures::v1();
             else if (name == "v2") o.features = search::SearchFeatures();
             else if (name == "hce_m4") o.hce_weights = std::make_shared<eval::HceWeights>(eval::HceWeights::m4());
@@ -164,8 +177,9 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             return true;
         };
         game::MatchConfig cfg;
-        if (args.size() < 4 || !preset(args[2], cfg.a) || !preset(args[3], cfg.b)) {
-            out << "사용법: test match <v1|v2|hce_m4> <v1|v2|hce_m4> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n";
+        if (args.size() < 4 || !preset(args[2], cfg.a, cfg.net_a) || !preset(args[3], cfg.b, cfg.net_b)) {
+            out << "사용법: test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]\n"
+                   "  A, B = v1 | v2 | hce_m4 | nnue:<망 파일>\n";
             return 1;
         }
         cfg.nameA = args[2];
@@ -178,6 +192,8 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             else if (k == "nodes") { cfg.limits.nodes = std::stoull(args[i + 1]); cfg.limits.time_ms = 0; }
             else if (k == "conc") cfg.concurrency = std::stoi(args[i + 1]);
             else if (k == "seed") cfg.seed = std::stoull(args[i + 1]);
+            else if (k == "960") cfg.chess960 = args[i + 1] == "on" || args[i + 1] == "1";
+            else if (k == "adj") cfg.adj.enabled = args[i + 1] == "on" || args[i + 1] == "1";
             else if (k == "sprt" && i + 2 < args.size()) {
                 cfg.sprt = true;
                 cfg.sprt_params.elo0 = std::stod(args[i + 1]);
@@ -187,7 +203,8 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         }
         out << cfg.nameA << " 대 " << cfg.nameB << ": 최대 " << cfg.games << "판, 수당 "
             << (cfg.limits.nodes ? std::to_string(cfg.limits.nodes) + " 노드" : std::to_string(cfg.limits.time_ms) + " ms")
-            << ", 동시 " << cfg.concurrency << "\n";
+            << ", 동시 " << cfg.concurrency << (cfg.chess960 ? ", Chess960 오프닝" : "") << (cfg.adj.enabled ? ", 조기 판정" : "")
+            << "\n";
         auto report = [&](const game::SprtState& st) {
             char buf[200];
             std::snprintf(buf, sizeof(buf), "+%d =%d -%d  (%d판)  Elo %+.1f  LLR %.2f [%.2f, %.2f]", st.w, st.d, st.l,

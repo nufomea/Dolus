@@ -72,7 +72,7 @@ struct TrainConfig {
     double fast_gamma = 0.99;
     double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
 
-    // ---- 모드 B (DEEP, M9)
+    // ---- 모드 B (DEEP, §6.4)
     int deep_depth = 6;
     int deep_nodes = 8000;
     int deep_random_margin = 15;

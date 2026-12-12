@@ -39,7 +39,7 @@ inline void print_help() {
                  "  net [file]           NNUE 망 불러오기 / 현재 망 보기\n"
                  "  help, quit\n"
                  "  train ...            NNUE 학습 (train 만 입력하면 도움말)\n"
-                 "  (uci 는 M10, 학습 모드 B 는 M9 에서 추가)\n";
+                 "  (uci 는 M10 에서 추가)\n";
 }
 
 struct CliState {

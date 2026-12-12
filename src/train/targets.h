@@ -6,7 +6,7 @@
 // 포함할 내용:
 //   - float target_fast(const PackedSample&, const FastCfg&) : w_res·γ^n·R + w_hce·hce/100 + w_imp·(hce - hce_prev_own)/100
 //   - float target_deep(const PackedSample&, const DeepCfg&, int gen) : (1-λ-h)·S + λ·γ^n·R·0.4 + h·hce/100, h는 선택(기본 0 → (1-λ)·S + λ·G), h0>0이면 anneal_gens에 따라 감소 또는 고정
-//   - (DEEP 필터: 체크 중/캡처 최선수는 자기대국 기록 단계에서 거른다, M9)
+//   - (DEEP 필터: 체크 중/캡처 최선수는 자기대국 기록 단계에서 거른다)
 //   - clip ±20
 //
 // 사용처: train/trainer.h
@@ -37,7 +37,7 @@ inline float target_fast(const PackedSample& s, const TrainConfig& c) {
     return clip_target(float(c.w_res * G + c.w_hce * H + c.w_imp * I));
 }
 
-// 모드 B (DEEP, M9 에서 사용): (1−λ−h)·S + λ·G + h·H.  G = γ^n·R(±1)·4,  S = clip(score, ±2000)/100
+// 모드 B (DEEP): (1−λ−h)·S + λ·G + h·H.  G = γ^n·R(±1)·4,  S = clip(score, ±2000)/100
 inline double deep_h(const TrainConfig& c, int gen) {
     if (c.h0 <= 0) return 0.0;
     if (c.anneal_gens <= 0) return c.h0;

@@ -4,7 +4,9 @@
 // 책임: 엔진 대 엔진 대국과 SPRT.
 //
 // 포함할 내용:
-//   - struct MatchConfig { 엔진 A/B 옵션·망 경로, SearchLimits, games, 시작 포지션(무작위 쌍, 색 교대), adjudication }
+//   - struct MatchConfig { 엔진 A/B 옵션·고정 망, SearchLimits, games, 시작 포지션(무작위 쌍, 색 교대; 표준 또는 Chess960), adjudication }
+//   - struct Adjudication / class Adjudicator (점수 기반 조기 판정: 승패·무승부, 양쪽 수 기준)
+//   - pair_opening(seed, pair, plies, chess960), play_engine_game(white, black, fen, opening, limits, maxPlies, adj, ...)
 //   - struct SprtState { elo0, elo1, alpha, beta; W/D/L; double llr(); Decision decide() }
 //   - MatchResult run_match(const MatchConfig&, std::function<void(const MatchProgress&)> on_progress, std::atomic<bool>* stop)
 //   - 게임 단위 병렬 (워커별 Engine, threads=1)
@@ -17,6 +19,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -67,12 +70,48 @@ struct SprtState {
     }
 };
 
+// ---------------------------------------------------------------- 조기 판정 (DESIGN §6.4)
+// 점수는 "그 수를 둔 쪽이 탐색한 루트 점수"를 백 기준으로 바꿔 매 ply 넣는다.
+//   승패: 최근 2·win_moves ply(양쪽이 각각 win_moves 번)의 점수가 모두 같은 부호로 |score| > win_score
+//   무승부: 게임 ply ≥ draw_min_ply 인 점수만 세어, 최근 2·draw_moves ply 가 모두 |score| < draw_score
+struct Adjudication {
+    bool enabled = false;
+    int win_score = 1500, win_moves = 5;
+    int draw_score = 10, draw_moves = 10, draw_min_ply = 80;
+};
+
+class Adjudicator {
+public:
+    explicit Adjudicator(const Adjudication& a) : a_(a) {}
+    // whiteScore: 백 기준 점수, ply: 그 점수를 낸 탐색 시점의 게임 ply (이번 게임에서 둔 수의 개수).
+    // 반환: 판정 결과 (ONGOING = 계속)
+    GameResult push(int whiteScore, int ply) {
+        if (!a_.enabled) return GameResult::ONGOING;
+        if (whiteScore > a_.win_score) winRun_ = winRun_ > 0 ? winRun_ + 1 : 1;
+        else if (whiteScore < -a_.win_score) winRun_ = winRun_ < 0 ? winRun_ - 1 : -1;
+        else winRun_ = 0;
+        if (ply >= a_.draw_min_ply && std::abs(whiteScore) < a_.draw_score) ++drawRun_;
+        else drawRun_ = 0;
+        if (winRun_ >= 2 * a_.win_moves) return GameResult::WHITE_WIN;
+        if (-winRun_ >= 2 * a_.win_moves) return GameResult::BLACK_WIN;
+        if (drawRun_ >= 2 * a_.draw_moves) return GameResult::DRAW;
+        return GameResult::ONGOING;
+    }
+
+private:
+    Adjudication a_;
+    int winRun_ = 0, drawRun_ = 0;
+};
+
 struct MatchConfig {
     std::string nameA = "A", nameB = "B";
     search::EngineOptions a, b;
+    std::shared_ptr<const eval::Network> net_a, net_b;  // 지정하면 그 엔진의 NNUE 망을 고정 (망 비교)
     search::SearchLimits limits;  // 수당 제한 (양쪽 같음)
     int games = 100;              // 최대 게임 수 (짝수로 올림: 오프닝마다 색을 바꿔 두 판)
     int opening_plies = 8;        // 무작위 합법수로 만드는 오프닝 길이
+    bool chess960 = false;        // 켜면 Chess960 배치(960개 중 무작위)에서 오프닝을 만든다
+    Adjudication adj;             // 조기 판정 (기본 끔)
     int max_plies = 300;          // 넘으면 무승부
     int concurrency = 1;          // 동시에 두는 게임 수 (게임마다 쓰레드 1개)
     uint64_t seed = 1;
@@ -103,29 +142,64 @@ inline std::vector<Move> random_opening(uint64_t seed, int plies) {
     return {};
 }
 
-// 한 판: white/black 엔진, 오프닝 이후 끝까지. 반환: 백 기준 결과
-inline GameResult play_engine_game(search::Engine& white, search::Engine& black, const std::vector<Move>& opening,
-                                   const search::SearchLimits& limits, int maxPlies, Termination* term = nullptr,
-                                   int* plies = nullptr) {
+// 쌍 p 의 시작 포지션 (FEN + 오프닝 수). 결정적.
+//   chess960 = false: 표준 시작 + 무작위 plies 수 (오프닝 수 목록으로)
+//   chess960 = true : 960 배치 + 무작위 plies 수 (그 결과 FEN, 수 목록은 비움)
+struct Opening {
+    std::string fen = StartFEN;
+    std::vector<Move> moves;
+};
+inline Opening pair_opening(uint64_t seed, int pair, int plies, bool chess960) {
+    Opening o;
+    const uint64_t s = seed * 1000003ULL + uint64_t(pair);
+    if (chess960) {
+        util::Rng rng(s ^ 0x960960960ULL);
+        if (chess960_opening_fen(rng, plies, o.fen)) return o;
+        o.fen = StartFEN;
+    }
+    o.moves = random_opening(s, plies);
+    return o;
+}
+
+// 한 판: white/black 엔진, 시작 FEN + 오프닝 이후 끝까지. 반환: 백 기준 결과
+inline GameResult play_engine_game(search::Engine& white, search::Engine& black, const std::string& fen,
+                                   const std::vector<Move>& opening, const search::SearchLimits& limits, int maxPlies,
+                                   const Adjudication& adj, Termination* term = nullptr, int* plies = nullptr) {
     Game g;
+    if (!g.start(fen)) g.start(StartFEN);
     for (Move m : opening) g.play(m);
     white.new_game();
     black.new_game();
+    Adjudicator judge(adj);
+    int played = 0;
     while (!g.over()) {
         if (int(g.ply_count()) >= maxPlies) {
             g.adjudicate(GameResult::DRAW, Termination::MAX_PLIES);
             break;
         }
-        search::Engine& e = g.pos().side_to_move() == WHITE ? white : black;
+        const Color stm = g.pos().side_to_move();
+        search::Engine& e = stm == WHITE ? white : black;
         const search::SearchResult r = e.go(g.start_fen(), g.moves(), limits);
         if (!r.ok || r.best == MOVE_NONE || !g.play(r.best)) {  // 엔진 오류는 패배 처리
-            g.adjudicate(g.pos().side_to_move() == WHITE ? GameResult::BLACK_WIN : GameResult::WHITE_WIN);
+            g.adjudicate(stm == WHITE ? GameResult::BLACK_WIN : GameResult::WHITE_WIN);
+            break;
+        }
+        const GameResult j = judge.push(stm == WHITE ? r.score_stm : -r.score_stm, played++);
+        if (j != GameResult::ONGOING && !g.over()) {
+            g.adjudicate(j, Termination::ADJUDICATION);
             break;
         }
     }
     if (term) *term = g.termination();
     if (plies) *plies = int(g.ply_count());
     return g.result();
+}
+
+// 기존 호출 형태 (표준 시작 + 오프닝 수, 조기 판정 없음)
+inline GameResult play_engine_game(search::Engine& white, search::Engine& black, const std::vector<Move>& opening,
+                                   const search::SearchLimits& limits, int maxPlies, Termination* term = nullptr,
+                                   int* plies = nullptr) {
+    return play_engine_game(white, black, StartFEN, opening, limits, maxPlies, Adjudication{}, term, plies);
 }
 
 // A 대 B. 오프닝마다 A 백 / A 흑 두 판. 게임 단위 병렬.
@@ -144,16 +218,18 @@ inline SprtState run_match(const MatchConfig& cfg, const std::function<void(cons
         auto eb = std::make_unique<search::Engine>();
         ea->set_options(cfg.a);
         eb->set_options(cfg.b);
+        if (cfg.net_a) ea->set_fixed_network(cfg.net_a);
+        if (cfg.net_b) eb->set_fixed_network(cfg.net_b);
         while (!done && !(stop && *stop)) {
             const int p = nextPair++;
             if (p >= pairs) break;
-            const std::vector<Move> opening = random_opening(cfg.seed * 1000003ULL + uint64_t(p), cfg.opening_plies);
+            const Opening op = pair_opening(cfg.seed, p, cfg.opening_plies, cfg.chess960);
             for (int side = 0; side < 2 && !done; ++side) {
                 const bool aWhite = side == 0;
                 Termination t = Termination::NONE;
                 int plies = 0;
-                const GameResult r = aWhite ? play_engine_game(*ea, *eb, opening, cfg.limits, cfg.max_plies, &t, &plies)
-                                            : play_engine_game(*eb, *ea, opening, cfg.limits, cfg.max_plies, &t, &plies);
+                const GameResult r = aWhite ? play_engine_game(*ea, *eb, op.fen, op.moves, cfg.limits, cfg.max_plies, cfg.adj, &t, &plies)
+                                            : play_engine_game(*eb, *ea, op.fen, op.moves, cfg.limits, cfg.max_plies, cfg.adj, &t, &plies);
                 std::lock_guard<std::mutex> lk(mtx);
                 if (done) break;  // SPRT 판정 이후에 끝난 게임은 집계하지 않는다 (판정 시점 결과 고정)
                 const bool whiteWon = r == GameResult::WHITE_WIN, blackWon = r == GameResult::BLACK_WIN;

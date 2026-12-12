@@ -5,7 +5,10 @@
 //
 // 포함할 내용:
 //   - class TrainRun { create(name, mode, from); open(name); run(RunControl&) (체크포인트 있으면 재개)
-//   -   loop: selfplay → train → quantize/export → (DEEP: gate, M9) → checkpoint → log.csv
+//   -   loop: selfplay → train → quantize/export → (DEEP: gate) → checkpoint → log.csv
+//   -   DEEP: 자기대국은 nets/best.nnue 로. gate_every 세대마다 새 망 vs best 게이트(Chess960 배치 + 8수 쌍, SPRT),
+//       H1 채택일 때만 best 교체. 불합격이어도 학습 가중치는 그대로 이어서 학습한다.
+//       게이트 쌍은 번호 순서대로 확정하고 판정도 그 순서로 내리므로 결과가 쓰레드 수와 무관하며 중단·재개된다.
 //   -   stop 요청 시 진행 중 게임/배치 완료 후 저장. RunControl::on_poll 로 status 출력 }
 //   - list_runs(), export_net(name, file), print_status(name)
 //
@@ -21,7 +24,9 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -60,6 +65,8 @@ struct RunProgress {
     int epoch = 0, epochs = 0;
     int64_t batch = 0, batches = 0;
     double loss = 0;
+    int gate_pairs = 0, gate_w = 0, gate_d = 0, gate_l = 0, gate_max_games = 0;
+    double gate_llr = 0;
 };
 
 // 실행 제어: stop 플래그와 주기적 호출(입력 처리 등). on_poll 은 게임·배치마다 불린다.
@@ -121,10 +128,6 @@ public:
     // 반환: 0 정상(완료/중단), 1 오류
     int run(RunControl& ctl) {
         std::ostream& out = *ctl.out;
-        if (cfg_.mode == TrainMode::DEEP) {
-            out << "모드 B(DEEP)는 M9 에서 구현됩니다.\n";
-            return 1;
-        }
         if (has_checkpoint()) {
             std::string err;
             bool usedPrev = false;
@@ -152,6 +155,16 @@ public:
             st_ = TrainState{};
             st_.mode = uint32_t(cfg_.mode);
             st_.rng = util::Rng(cfg_.seed).save();
+            if (cfg_.mode == TrainMode::DEEP) {
+                // 시작 망(지정 망 또는 무작위 초기화)이 첫 best
+                if (!eval::save_network(*tr_.net.quantize(), best_path())) {
+                    out << "망 저장 실패: " << best_path() << "\n";
+                    return 1;
+                }
+                st_.best_net = best_path();
+                if (cfg_.from.empty())
+                    out << "주의: 모드 B 를 무작위 초기화 망으로 시작합니다 (보통은 모드 A 의 best.nnue 를 from 으로 지정).\n";
+            }
             if (!save()) {
                 out << "체크포인트 저장 실패\n";
                 return 1;
@@ -165,7 +178,7 @@ public:
             } else if (st_.phase == Phase::TRAIN) {
                 if (!train_phase(ctl)) return 1;
             } else {
-                st_.phase = Phase::SELFPLAY;  // GATE 는 M9
+                if (!gate_phase(ctl)) return 1;
             }
         }
         if (ctl.stop.load() && ctl.verbose) out << "중단: 세대 " << st_.gen << ", " << phase_name(st_.phase) << " 단계에서 저장했습니다.\n";
@@ -184,11 +197,28 @@ public:
         p.batch = st_.batch;
         p.batches = batchesPerEpoch_;
         p.loss = st_.loss_count ? st_.loss_sum / double(st_.loss_count) : 0.0;
+        p.gate_pairs = st_.gate_pairs;
+        p.gate_w = st_.gate_w;
+        p.gate_d = st_.gate_d;
+        p.gate_l = st_.gate_l;
+        p.gate_max_games = cfg_.gate_max_games;
+        p.gate_llr = gate_sprt().llr();
         return p;
     }
 
     std::string data_path(int gen) const { return dir_ + "/data/" + gen_name("gen_", gen, ".bin"); }
     std::string net_path(int gen) const { return dir_ + "/nets/" + gen_name("gen_", gen, ".nnue"); }
+    std::string best_path() const { return dir_ + "/nets/best.nnue"; }
+
+    game::SprtState gate_sprt() const {
+        game::SprtState s;
+        s.elo0 = cfg_.gate_elo0;
+        s.elo1 = cfg_.gate_elo1;
+        s.w = st_.gate_w;
+        s.d = st_.gate_d;
+        s.l = st_.gate_l;
+        return s;
+    }
 
 private:
     bool save() {
@@ -208,7 +238,13 @@ private:
             out << "데이터 파일을 열 수 없음: " << path << "\n";
             return false;
         }
-        const std::shared_ptr<const eval::Network> net(tr_.net.quantize());
+        std::shared_ptr<const eval::Network> net;
+        if (cfg_.mode == TrainMode::DEEP) {
+            net = best_network(out);
+            if (!net) return false;
+        } else {
+            net = std::shared_ptr<const eval::Network>(tr_.net.quantize());
+        }
         util::Stopwatch sw;
         double baseMs = st_.selfplay_ms;
         bool ioError = false;
@@ -321,21 +357,46 @@ private:
         st_.train_ms = baseMs + double(sw.elapsed_ms());
         const EvalStats vs = tr_.evaluate(cfg_, val, st_.gen, cfg_.train_threads);
         const double trainLoss = st_.loss_count ? st_.loss_sum / double(st_.loss_count) : 0.0;
-        // 내보내기: 세대 망 + best (모드 A 는 게이트 없이 최신 망이 best)
+        // 내보내기: 세대 망. 모드 A 는 게이트 없이 최신 망이 best
         auto qnet = tr_.net.quantize();
         const std::string np = net_path(st_.gen);
-        if (!eval::save_network(*qnet, np) || !eval::save_network(*qnet, dir_ + "/nets/best.nnue")) {
+        const bool fast = cfg_.mode == TrainMode::FAST;
+        if (!eval::save_network(*qnet, np) || (fast && !eval::save_network(*qnet, best_path()))) {
             out << "망 저장 실패: " << np << "\n";
             return false;
         }
-        st_.best_net = dir_ + "/nets/best.nnue";
-        append_log(trainLoss, vs, lr, int64_t(data.size()));
+        if (fast) st_.best_net = best_path();
+        st_.val_loss = vs.loss;
+        st_.val_mae = vs.mae_hce;
+        st_.train_samples = int64_t(data.size());
         if (ctl.verbose) {
             char buf[256];
-            std::snprintf(buf, sizeof(buf), "  학습 완료: train loss %.4f, val loss %.4f, |NNUE−HCE| %.1fcp, %d초 → %s\n",
-                          trainLoss, vs.loss, vs.mae_hce, int(st_.train_ms / 1000), np.c_str());
+            if (fast)
+                std::snprintf(buf, sizeof(buf), "  학습 완료: train loss %.4f, val loss %.4f, |NNUE−HCE| %.1fcp, %d초 → %s\n",
+                              trainLoss, vs.loss, vs.mae_hce, int(st_.train_ms / 1000), np.c_str());
+            else
+                std::snprintf(buf, sizeof(buf), "  학습 완료: train loss %.4f, val loss %.4f, %d초 → %s\n", trainLoss, vs.loss,
+                              int(st_.train_ms / 1000), np.c_str());
             out << buf;
         }
+        const bool gateNow = !fast && cfg_.gate_every > 0 && (st_.gen + 1) % cfg_.gate_every == 0;
+        if (gateNow) {
+            st_.phase = Phase::GATE;
+            st_.gate_pairs = st_.gate_w = st_.gate_d = st_.gate_l = 0;
+            st_.gate_ms = 0;
+            if (!save()) {
+                out << "체크포인트 저장 실패\n";
+                return false;
+            }
+            return true;
+        }
+        return finish_generation(ctl, "-");
+    }
+
+    // 세대 마무리: log.csv 한 줄, 다음 세대로, 체크포인트
+    bool finish_generation(RunControl& ctl, const std::string& gateCol) {
+        const double trainLoss = st_.loss_count ? st_.loss_sum / double(st_.loss_count) : 0.0;
+        append_log(trainLoss, cfg_.lr_at_gen(st_.gen), gateCol);
         st_.gen++;
         st_.phase = Phase::SELFPLAY;
         st_.games_done = st_.committed_samples = 0;
@@ -345,26 +406,162 @@ private:
         st_.loss_count = 0;
         st_.w = st_.d = st_.l = 0;
         st_.plies = 0;
-        st_.selfplay_ms = st_.train_ms = 0;
+        st_.selfplay_ms = st_.train_ms = st_.gate_ms = 0;
+        st_.gate_pairs = st_.gate_w = st_.gate_d = st_.gate_l = 0;
         if (!save()) {
-            out << "체크포인트 저장 실패\n";
+            *ctl.out << "체크포인트 저장 실패\n";
             return false;
         }
         return true;
     }
 
-    void append_log(double trainLoss, const EvalStats& vs, double lr, int64_t trainSamples) {
+    // best.nnue (자기대국·게이트 상대). 파일이 없으면 현재 가중치로 다시 만든다
+    std::shared_ptr<const eval::Network> best_network(std::ostream& out) {
+        if (bestNet_) return bestNet_;
+        std::string err;
+        auto n = eval::load_network(best_path(), &err);
+        if (!n) {
+            out << "best.nnue 를 읽을 수 없어 현재 가중치로 다시 만듭니다 (" << err << ")\n";
+            std::shared_ptr<const eval::Network> q(tr_.net.quantize());
+            if (!eval::save_network(*q, best_path())) {
+                out << "망 저장 실패: " << best_path() << "\n";
+                return nullptr;
+            }
+            st_.best_net = best_path();
+            bestNet_ = q;
+            return bestNet_;
+        }
+        bestNet_ = std::shared_ptr<const eval::Network>(std::move(n));
+        return bestNet_;
+    }
+
+    // 게이트 엔진: NNUE 고정 망, 쓰레드 1, 랜덤 선택 끔 (결정적)
+    std::unique_ptr<search::Engine> make_gate_engine(std::shared_ptr<const eval::Network> net) const {
+        auto e = std::make_unique<search::Engine>();
+        search::EngineOptions o = e->options();
+        o.threads = 1;
+        o.hash_mb = size_t(cfg_.selfplay_hash_mb);
+        o.eval_mode = eval::EvalMode::NNUE;
+        o.keep_tt = false;
+        o.random_seed = 1;
+        o.selection.random_margin_cp = 0;
+        e->set_options(o);
+        e->set_fixed_network(std::move(net));
+        return e;
+    }
+
+    // 게이트: 새 망(이번 세대 가중치) vs best. 쌍 p = Chess960 배치 + 무작위 8수에서 색을 바꿔 두 판.
+    // 쌍을 번호 순서대로 확정하며 매 쌍 뒤에 SPRT 판정 → H1 이면 합격, H0 또는 gate_max_games 도달이면 불합격.
+    bool gate_phase(RunControl& ctl) {
+        std::ostream& out = *ctl.out;
+        auto best = best_network(out);
+        if (!best) return false;
+        const std::shared_ptr<const eval::Network> cand(tr_.net.quantize());
+        const int maxPairs = (cfg_.gate_max_games + 1) / 2;
+        const uint64_t seed = mix_seed(cfg_.seed, 0x6A7E, uint64_t(st_.gen));
+        auto decided = [&]() { return gate_sprt().decide() != 0 || st_.gate_pairs >= maxPairs; };
+        if (ctl.verbose && st_.gate_pairs == 0)
+            out << "  게이트: 새 망 vs best, 노드 " << cfg_.gate_nodes << ", SPRT(" << cfg_.gate_elo0 << ", " << cfg_.gate_elo1
+                << "), 최대 " << 2 * maxPairs << "판 (동시 " << cfg_.workers << ")\n";
+        search::SearchLimits lim;
+        lim.nodes = uint64_t(cfg_.gate_nodes);
+        const game::Adjudication adj = deep_adjudication(cfg_);
+        struct PairResult { int w = 0, d = 0, l = 0; };
+        std::mutex mtx;
+        std::map<int, PairResult> pending;
+        std::atomic<int> nextPair{st_.gate_pairs};
+        std::atomic<bool> done{decided()};
+        bool ioError = false;
+        util::Stopwatch sw;
+        const double baseMs = st_.gate_ms;
+        const int ckptPairs = std::max(1, cfg_.ckpt_every_games / 2);
+        auto worker = [&]() {
+            auto ec = make_gate_engine(cand);
+            auto eb = make_gate_engine(best);
+            while (!done.load() && !ctl.stop.load()) {
+                const int p = nextPair.fetch_add(1);
+                if (p >= maxPairs) break;
+                const game::Opening op = game::pair_opening(seed, p, 8, true);
+                PairResult pr;
+                for (int side = 0; side < 2; ++side) {
+                    const bool candWhite = side == 0;
+                    const game::GameResult r = candWhite
+                        ? game::play_engine_game(*ec, *eb, op.fen, op.moves, lim, cfg_.max_plies, adj)
+                        : game::play_engine_game(*eb, *ec, op.fen, op.moves, lim, cfg_.max_plies, adj);
+                    if (r == game::GameResult::DRAW || r == game::GameResult::ONGOING) ++pr.d;
+                    else if ((r == game::GameResult::WHITE_WIN) == candWhite) ++pr.w;
+                    else ++pr.l;
+                }
+                std::lock_guard<std::mutex> lk(mtx);
+                if (done.load()) break;  // 판정 이후에 끝난 쌍은 버린다
+                pending.emplace(p, pr);
+                while (!pending.empty() && pending.begin()->first == st_.gate_pairs && !done.load()) {
+                    const PairResult& c = pending.begin()->second;
+                    st_.gate_w += c.w;
+                    st_.gate_d += c.d;
+                    st_.gate_l += c.l;
+                    ++st_.gate_pairs;
+                    pending.erase(pending.begin());
+                    if (decided()) done = true;
+                    if (!done.load() && st_.gate_pairs % ckptPairs == 0) {
+                        st_.gate_ms = baseMs + double(sw.elapsed_ms());
+                        if (!save()) {
+                            ioError = true;
+                            ctl.stop = true;
+                        }
+                    }
+                    if (ctl.on_poll) ctl.on_poll(progress());
+                }
+            }
+        };
+        const int n = std::max(1, std::min(cfg_.workers, maxPairs));
+        std::vector<std::thread> ts;
+        for (int i = 1; i < n; ++i) ts.emplace_back(worker);
+        worker();
+        for (auto& t : ts) t.join();
+        st_.gate_ms = baseMs + double(sw.elapsed_ms());
+        if (ioError) {
+            out << "체크포인트 저장 실패\n";
+            return false;
+        }
+        if (!decided()) return save() ? true : (out << "체크포인트 저장 실패\n", false);  // 중단: 이어서 진행
+        const game::SprtState sp = gate_sprt();
+        const bool pass = sp.decide() > 0;
+        ++st_.gates_total;
+        if (pass) {
+            if (!eval::save_network(*cand, best_path())) {
+                out << "망 저장 실패: " << best_path() << "\n";
+                return false;
+            }
+            bestNet_ = cand;
+            st_.best_net = best_path();
+            ++st_.gates_passed;
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%s +%d=%d-%d", pass ? "pass" : "fail", sp.w, sp.d, sp.l);
+        if (ctl.verbose) {
+            char line[256];
+            std::snprintf(line, sizeof(line), "  게이트 %s: +%d =%d -%d (%d판), Elo %+.1f, LLR %.2f%s, %d초\n",
+                          pass ? "합격 → best.nnue 교체" : "불합격 (best 유지, 학습은 이어서)", sp.w, sp.d, sp.l, sp.games(),
+                          sp.elo(), sp.llr(), sp.decide() == 0 ? " (최대 게임 수 도달)" : "", int(st_.gate_ms / 1000));
+            out << line;
+        }
+        return finish_generation(ctl, buf);
+    }
+
+    void append_log(double trainLoss, double lr, const std::string& gateCol) {
         const std::string path = dir_ + "/log.csv";
         const bool fresh = !util::file_exists(path);
         FILE* f = std::fopen(path.c_str(), "a");
         if (!f) return;
         if (fresh)
             std::fprintf(f, "gen,games,samples,train_samples,train_loss,val_loss,val_mae_hce_cp,white_w,draw,white_l,avg_plies,lr,"
-                            "gate,selfplay_s,train_s\n");
-        std::fprintf(f, "%d,%lld,%lld,%lld,%.6f,%.6f,%.2f,%d,%d,%d,%.1f,%.3g,%s,%.1f,%.1f\n", st_.gen,
-                     (long long)st_.games_done, (long long)st_.committed_samples, (long long)trainSamples, trainLoss, vs.loss,
-                     vs.mae_hce, st_.w, st_.d, st_.l, st_.games_done ? double(st_.plies) / st_.games_done : 0.0, lr, "-",
-                     st_.selfplay_ms / 1000, st_.train_ms / 1000);
+                            "gate,selfplay_s,train_s,gate_s\n");
+        std::fprintf(f, "%d,%lld,%lld,%lld,%.6f,%.6f,%.2f,%d,%d,%d,%.1f,%.3g,%s,%.1f,%.1f,%.1f\n", st_.gen,
+                     (long long)st_.games_done, (long long)st_.committed_samples, (long long)st_.train_samples, trainLoss,
+                     st_.val_loss, st_.val_mae, st_.w, st_.d, st_.l,
+                     st_.games_done ? double(st_.plies) / st_.games_done : 0.0, lr, gateCol.c_str(), st_.selfplay_ms / 1000,
+                     st_.train_ms / 1000, st_.gate_ms / 1000);
         std::fclose(f);
     }
 
@@ -373,6 +570,7 @@ private:
     TrainState st_;
     Trainer tr_;
     int64_t batchesPerEpoch_ = 0;
+    std::shared_ptr<const eval::Network> bestNet_;  // DEEP: 자기대국·게이트 상대 (best.nnue 캐시)
 };
 
 // 진행 상황 한 줄
@@ -381,9 +579,12 @@ inline std::string format_progress(const RunProgress& p) {
     if (p.phase == Phase::SELFPLAY)
         std::snprintf(buf, sizeof(buf), "세대 %d 자기대국 %lld/%lld판, 샘플 %lld", p.gen, (long long)p.games,
                       (long long)p.games_total, (long long)p.samples);
-    else
+    else if (p.phase == Phase::TRAIN)
         std::snprintf(buf, sizeof(buf), "세대 %d 학습 에폭 %d/%d, 배치 %lld/%lld, loss %.4f", p.gen, p.epoch + 1, p.epochs,
                       (long long)p.batch, (long long)p.batches, p.loss);
+    else
+        std::snprintf(buf, sizeof(buf), "세대 %d 게이트 %d/%d판, 새 망 +%d =%d -%d, LLR %.2f", p.gen, 2 * p.gate_pairs,
+                      p.gate_max_games, p.gate_w, p.gate_d, p.gate_l, p.gate_llr);
     return buf;
 }
 
@@ -416,6 +617,8 @@ inline bool print_status(const std::string& name, std::ostream& out) {
     out << "  세대 " << st.gen << ", " << phase_name(st.phase) << " 단계, 이번 세대 게임 " << st.games_done << "/"
         << run.config().games_per_gen << ", 샘플 " << st.committed_samples;
     if (st.phase == Phase::TRAIN) out << ", 에폭 " << st.epoch + 1 << " 배치 " << st.batch;
+    if (st.phase == Phase::GATE) out << ", 게이트 " << 2 * st.gate_pairs << "판 (+" << st.gate_w << " =" << st.gate_d << " -" << st.gate_l << ")";
+    if (run.config().mode == TrainMode::DEEP) out << "\n  게이트 통과 " << st.gates_passed << "/" << st.gates_total;
     out << "\n  최근 망: " << (st.best_net.empty() ? "없음" : st.best_net) << "\n";
     std::ifstream log(run.dir() + "/log.csv");
     std::string line, last, header;

@@ -6,6 +6,7 @@
 // 포함할 내용:
 //   - struct TrainState { mode, cfg_hash, gen, phase(SELFPLAY/TRAIN/GATE), games_done, committed_samples(이번 세대 파일),
 //       epoch, batch, 손실 누계, 결과 통계, best_net, gate W/D/L, 마스터 Rng }
+//     v2(M9): gate_pairs, gates_passed/total, val_loss/val_mae/train_samples (게이트 뒤 로그용)
 //     (게임·셔플·증강 난수는 (seed, gen, 번호)에서 파생되므로 따로 저장할 상태가 없다. h 감쇠는 gen 으로 계산)
 //   - bool save_checkpoint(dir, const TrainState&, const Trainer&) (원자적 저장, checkpoint.prev.bin 보관, crc)
 //   - bool load_checkpoint(dir, TrainState&, Trainer&) (crc 실패 시 .prev)
@@ -34,7 +35,7 @@ inline const char* phase_name(Phase p) {
 }
 
 constexpr char CKPT_MAGIC[8] = {'D', 'L', 'S', '3', 'C', 'K', 'P', 'T'};
-constexpr uint32_t CKPT_VERSION = 1;
+constexpr uint32_t CKPT_VERSION = 2;  // v2 (M9): 게이트 진행(gate_pairs). v1 도 읽는다
 
 // 이어하기에 필요한 진행 상태 (가중치·Adam 상태는 Trainer 쪽)
 struct TrainState {
@@ -51,8 +52,13 @@ struct TrainState {
     int32_t w = 0, d = 0, l = 0;    // 이번 세대 자기대국 결과 (백 기준)
     int64_t plies = 0;
     double selfplay_ms = 0, train_ms = 0;  // 소요 시간 (재현성 비교 대상 아님)
+    double gate_ms = 0;                    // (v2)
     std::string best_net;
-    int32_t gate_w = 0, gate_d = 0, gate_l = 0;  // M9
+    int32_t gate_w = 0, gate_d = 0, gate_l = 0;  // 게이트 단계: 확정된 결과 (새 망 기준)
+    int32_t gate_pairs = 0;                      // 게이트 단계: 확정된 오프닝 쌍 수 (v2)
+    int32_t gates_passed = 0, gates_total = 0;   // 누적 게이트 통과/전체 (v2)
+    double val_loss = 0, val_mae = 0;            // 이번 세대 학습 결과 (게이트 뒤 로그용, v2)
+    int64_t train_samples = 0;                   // (v2)
     util::Rng::State rng{};                      // 마스터 RNG (현재는 시드 파생만 쓰지만 보존)
 
     void write(util::BinWriter& b) const {
@@ -82,8 +88,18 @@ struct TrainState {
         b.i32(gate_d);
         b.i32(gate_l);
         for (uint64_t x : rng.s) b.u64(x);
+        b.i32(gate_pairs);
+        b.i32(gates_passed);
+        b.i32(gates_total);
+        std::memcpy(&u, &val_loss, 8);
+        b.u64(u);
+        std::memcpy(&u, &val_mae, 8);
+        b.u64(u);
+        b.u64(uint64_t(train_samples));
+        std::memcpy(&u, &gate_ms, 8);
+        b.u64(u);
     }
-    void read(util::BinReader& b) {
+    void read(util::BinReader& b, uint32_t version = CKPT_VERSION) {
         mode = b.u32();
         cfg_hash = b.u32();
         gen = b.i32();
@@ -111,6 +127,18 @@ struct TrainState {
         gate_d = b.i32();
         gate_l = b.i32();
         for (uint64_t& x : rng.s) x = b.u64();
+        if (version >= 2) {
+            gate_pairs = b.i32();
+            gates_passed = b.i32();
+            gates_total = b.i32();
+            uint64_t v = b.u64();
+            std::memcpy(&val_loss, &v, 8);
+            v = b.u64();
+            std::memcpy(&val_mae, &v, 8);
+            train_samples = int64_t(b.u64());
+            v = b.u64();
+            std::memcpy(&gate_ms, &v, 8);
+        }
     }
 };
 
@@ -141,10 +169,11 @@ inline bool deserialize_checkpoint(const std::vector<uint8_t>& b, TrainState& st
     util::BinReader r(b.data(), b.size() - 4);
     char magic[8];
     r.bytes(magic, 8);
-    if (r.u32() != CKPT_VERSION) return fail("체크포인트 버전 불일치");
+    const uint32_t version = r.u32();
+    if (version < 1 || version > CKPT_VERSION) return fail("체크포인트 버전 불일치");
     if (r.u32() != eval::arch_hash()) return fail("망 구조 불일치");
     TrainState s;
-    s.read(r);
+    s.read(r, version);
     tr.net.read(r);
     tr.opt.read(r);
     if (!r.ok() || r.remaining() != 0) return fail("체크포인트 크기 불일치");

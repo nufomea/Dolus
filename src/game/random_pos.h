@@ -5,7 +5,8 @@
 //
 // 포함할 내용:
 //   - struct RandomPosConfig { material_profile (UNIFORM/GAME_LIKE/BALANCED), max_material_diff, castling_prob, strict_double_check, double start_mix(기본 0.3) }
-//   - chess960_fen(n) (Scharnagl 번호, 518 = 표준), random_start_fen (start_mix: 960 시작 + 무작위 8수)
+//   - chess960_fen(n) (Scharnagl 번호, 518 = 표준), chess960_opening_fen(rng, plies, out) (960 배치 + 무작위 수),
+//     random_start_fen (start_mix: 960 시작 + 무작위 8수)
 //   - bool generate_random_position(Rng&, const RandomPosConfig&, Position&, StateInfo&)
 //   - 거부 조건: 비차례 킹 체크, checkers ≥ 3, 합법수 없음, 기물 불충분, (balanced 프로필) 재료 차 초과. HCE는 사용하지 않음
 //   - bool validate_position(const Position&, std::string* why) (테스트용)
@@ -239,23 +240,36 @@ inline std::string chess960_fen(int n) {
 
 // 학습 시작 포지션: start_mix 확률로 Chess960 시작 배치(960개 중 무작위, 표준 포함) + 무작위 오프닝(plies 수),
 // 아니면 무작위 합법 포지션. FEN 반환
-inline std::string random_start_fen(util::Rng& rng, const RandomPosConfig& cfg, int openingPlies = 8) {
-    StateInfo si;
+// Chess960 시작 배치(960개 중 무작위) + 무작위 합법수 plies 개. 도중에 게임이 끝나면 같은 배치로 다시 시도.
+// 실패(극히 드묾)하면 false.
+inline bool chess960_opening_fen(util::Rng& rng, int plies, std::string& out) {
+    std::vector<StateInfo> st(size_t(std::max(0, plies)) + 1);
     Position pos;
-    if (cfg.start_mix > 0 && rng.real01() < cfg.start_mix) {
-        std::vector<StateInfo> st(size_t(openingPlies) + 1);
-        const std::string start = chess960_fen(int(rng.uniform(960)));
-        for (int attempt = 0; attempt < 100; ++attempt) {
-            pos.set(start, st[0]);
-            bool ok = true;
-            for (int i = 0; i < openingPlies; ++i) {
-                MoveList<LEGAL> ml(pos);
-                if (ml.size() == 0) { ok = false; break; }
-                pos.do_move(ml.begin()[rng.uniform(ml.size())].move, st[size_t(i) + 1]);
-            }
-            if (ok && has_legal_move(pos)) return pos.fen();
+    const std::string start = chess960_fen(int(rng.uniform(960)));
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        pos.set(start, st[0]);
+        bool ok = true;
+        for (int i = 0; i < plies; ++i) {
+            MoveList<LEGAL> ml(pos);
+            if (ml.size() == 0) { ok = false; break; }
+            pos.do_move(ml.begin()[rng.uniform(ml.size())].move, st[size_t(i) + 1]);
+        }
+        if (ok && has_legal_move(pos)) {
+            out = pos.fen();
+            return true;
         }
     }
+    return false;
+}
+
+// 학습 게임의 시작 포지션: 확률 start_mix 로 "Chess960 배치 + 무작위 openingPlies 수", 나머지는 무작위 합법 포지션
+inline std::string random_start_fen(util::Rng& rng, const RandomPosConfig& cfg, int openingPlies = 8) {
+    if (cfg.start_mix > 0 && rng.real01() < cfg.start_mix) {
+        std::string fen;
+        if (chess960_opening_fen(rng, openingPlies, fen)) return fen;
+    }
+    StateInfo si;
+    Position pos;
     if (!generate_random_position(rng, cfg, pos, si)) return StartFEN;
     return pos.fen();
 }

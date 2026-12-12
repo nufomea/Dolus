@@ -1188,7 +1188,7 @@ inline std::vector<TestCase> all_tests() {
 
 
 
-    // ================================================================ Chess960 (M9 앞 단계)
+    // ================================================================ Chess960
     t.push_back({"rules", "Chess960: 960개 시작 배치 생성·FEN 왕복·캐슬링 권리", [](std::string& msg) {
         DOLUS_CHECK(game::chess960_fen(518) == StartFEN);
         std::set<std::string> seen;
@@ -1519,6 +1519,182 @@ inline std::vector<TestCase> all_tests() {
                 if (i) DOLUS_CHECK(s.stm() != g1.samples[i - 1].stm());
             }
         }
+        return true;
+    }});
+
+    t.push_back({"train", "조기 판정: 양쪽 5수 |score|>1500 승패, ply 80 이후 양쪽 10수 |score|<10 무승부", [](std::string& msg) {
+        game::Adjudication a;
+        a.enabled = true;
+        {
+            game::Adjudicator j(a);
+            for (int i = 0; i < 9; ++i) DOLUS_CHECK(j.push(1600 + i, i) == game::GameResult::ONGOING);
+            DOLUS_CHECK(j.push(2000, 9) == game::GameResult::WHITE_WIN);  // 10 ply = 양쪽 5수
+        }
+        {
+            game::Adjudicator j(a);
+            for (int i = 0; i < 9; ++i) DOLUS_CHECK(j.push(-1600, i) == game::GameResult::ONGOING);
+            DOLUS_CHECK(j.push(1600, 9) == game::GameResult::ONGOING);  // 부호가 바뀌면 다시 센다
+            for (int i = 10; i < 18; ++i) DOLUS_CHECK(j.push(1600, i) == game::GameResult::ONGOING);
+            DOLUS_CHECK(j.push(1600, 18) == game::GameResult::WHITE_WIN);
+        }
+        {
+            game::Adjudicator j(a);
+            for (int i = 0; i < 99; ++i) DOLUS_CHECK(j.push(i % 2 ? 5 : -5, i) == game::GameResult::ONGOING);  // ply 80~98 = 19개
+            DOLUS_CHECK(j.push(0, 99) == game::GameResult::DRAW);
+        }
+        {
+            game::Adjudicator off(game::Adjudication{});
+            for (int i = 0; i < 50; ++i) DOLUS_CHECK(off.push(5000, i) == game::GameResult::ONGOING);
+        }
+        return true;
+    }});
+
+    t.push_back({"train", "자기대국(DEEP): 같은 시드 → 같은 기록, 필터(체크 중 없음), 결과·남은 수 정합", [](std::string& msg) {
+        train::TrainConfig cfg;
+        cfg.mode = train::TrainMode::DEEP;
+        cfg.deep_depth = 3;
+        cfg.deep_nodes = 1500;
+        cfg.record_hce = true;
+        std::shared_ptr<const eval::Network> net(eval::make_random_network(5));
+        auto e1 = train::make_selfplay_engine(cfg, net), e2 = train::make_selfplay_engine(cfg, net);
+        int adjudicated = 0;
+        for (int gi = 0; gi < 6; ++gi) {
+            const uint64_t seed = train::game_seed(cfg, 0, gi);
+            const auto g1 = train::play_deep_game(*e1, cfg, seed);
+            train::play_deep_game(*e2, cfg, seed + 1);
+            const auto g2 = train::play_deep_game(*e2, cfg, seed);
+            DOLUS_CHECK(g1.samples.size() == g2.samples.size() && g1.plies == g2.plies);
+            for (size_t i = 0; i < g1.samples.size(); ++i) DOLUS_CHECK(g1.samples[i] == g2.samples[i]);
+            adjudicated += g1.term == game::Termination::ADJUDICATION;
+            int prevEnd = 1 << 30;
+            for (const auto& s : g1.samples) {
+                StateInfo si;
+                Position pos;
+                DOLUS_CHECK(train::unpack(s, pos, si));
+                DOLUS_CHECK(!pos.checkers());
+                DOLUS_CHECK(s.has_hce() && s.plies_to_end >= 1 && s.plies_to_end <= g1.plies && int(s.plies_to_end) < prevEnd);
+                prevEnd = s.plies_to_end;
+                if (g1.result == game::GameResult::DRAW) DOLUS_CHECK(s.result == 0);
+                else DOLUS_CHECK(s.result == ((g1.result == game::GameResult::WHITE_WIN) == (s.stm() == WHITE) ? 1 : -1));
+            }
+        }
+        // HCE 기록 끔(기본): 플래그 없음
+        cfg.record_hce = false;
+        const auto g3 = train::play_deep_game(*e1, cfg, train::game_seed(cfg, 0, 0));
+        for (const auto& s : g3.samples) DOLUS_CHECK(!s.has_hce() && s.hce == 0);
+        msg = "조기 판정 " + std::to_string(adjudicated) + "/6";
+        return true;
+    }});
+
+    t.push_back({"train", "모드 B 2세대 + 게이트: 중단→재개(게이트 중 포함) == 중단 없는 실행, 합격·불합격 처리", [](std::string& msg) {
+        const char* files[] = {"/config.cfg", "/checkpoint.bin", "/checkpoint.prev.bin", "/log.csv", "/data/gen_00000.bin",
+                               "/data/gen_00001.bin", "/nets/gen_00000.nnue", "/nets/gen_00001.nnue", "/nets/best.nnue"};
+        auto cleanup = [&](const std::string& d) {
+            for (const char* f : files) std::remove((d + f).c_str());
+            ::rmdir((d + "/data").c_str());
+            ::rmdir((d + "/nets").c_str());
+            ::rmdir(d.c_str());
+        };
+        auto setup = [&](const std::string& name, double elo0, double elo1, double lr) {
+            cleanup(train::run_dir(name));
+            std::string err;
+            if (!train::TrainRun::create(name, train::TrainMode::DEEP, "", &err)) return false;
+            const std::string dir = train::run_dir(name);
+            train::TrainConfig cfg;
+            cfg.load(dir + "/config.cfg");
+            cfg.games_per_gen = 8;
+            cfg.deep_depth = 3;
+            cfg.deep_nodes = 1200;
+            cfg.batch = 64;
+            cfg.max_gens = 2;
+            cfg.ckpt_every_games = 2;
+            cfg.ckpt_every_batches = 2;
+            cfg.gate_every = 1;
+            cfg.gate_nodes = 600;
+            cfg.gate_max_games = 12;
+            cfg.gate_elo0 = elo0;
+            cfg.gate_elo1 = elo1;
+            cfg.lr = lr;
+            cfg.seed = 91;
+            return cfg.save(dir + "/config.cfg");
+        };
+        auto run = [](const std::string& name, int threads, const std::function<bool(const train::RunProgress&)>& stopIf) {
+            train::TrainRun r;
+            std::string err;
+            if (!r.open(name, &err)) return -1;
+            r.config().workers = threads;
+            r.config().train_threads = threads;
+            std::ostringstream sink;
+            train::RunControl ctl;
+            ctl.out = &sink;
+            ctl.verbose = false;
+            ctl.on_poll = [&](const train::RunProgress& p) {
+                if (stopIf && stopIf(p)) ctl.stop = true;
+            };
+            return r.run(ctl);
+        };
+        // A·B: 기본 SPRT(0, 10). 판정 결과와 무관하게 중단·재개 결과가 같아야 한다
+        DOLUS_CHECK(setup(".unit_deepA", 0, 10, 1e-3) && setup(".unit_deepB", 0, 10, 1e-3));
+        DOLUS_CHECK(run(".unit_deepA", 1, nullptr) == 0);
+        DOLUS_CHECK(run(".unit_deepB", 3, [](const train::RunProgress& p) { return p.gen == 0 && p.phase == train::Phase::SELFPLAY && p.games >= 3; }) == 0);
+        DOLUS_CHECK(run(".unit_deepB", 2, [](const train::RunProgress& p) { return p.gen == 0 && p.phase == train::Phase::GATE && p.gate_pairs >= 1; }) == 0);
+        DOLUS_CHECK(run(".unit_deepB", 4, [](const train::RunProgress& p) { return p.gen == 1 && p.phase == train::Phase::TRAIN && p.batch >= 1; }) == 0);
+        DOLUS_CHECK(run(".unit_deepB", 1, [](const train::RunProgress& p) { return p.gen == 1 && p.phase == train::Phase::GATE && p.gate_pairs >= 1; }) == 0);
+        DOLUS_CHECK(run(".unit_deepB", 3, nullptr) == 0);
+        const std::string A = train::run_dir(".unit_deepA"), B = train::run_dir(".unit_deepB");
+        for (const char* f : {"/data/gen_00000.bin", "/data/gen_00001.bin", "/nets/gen_00000.nnue", "/nets/gen_00001.nnue", "/nets/best.nnue", "/log.csv"}) {
+            std::vector<uint8_t> x, y;
+            DOLUS_CHECK_MSG(util::read_file(A + f, x) && util::read_file(B + f, y), f);
+            if (std::string(f) == "/log.csv") {  // 소요 시간 열은 다르므로 게이트 열까지만 비교
+                auto cut = [](const std::vector<uint8_t>& v) {
+                    std::string out, line;
+                    for (char c : std::string(v.begin(), v.end())) {
+                        if (c != '\n') { line += c; continue; }
+                        int commas = 0;
+                        size_t i = 0;
+                        for (; i < line.size() && commas < 13; ++i) commas += line[i] == ',';
+                        out += line.substr(0, i) + "\n";
+                        line.clear();
+                    }
+                    return out;
+                };
+                DOLUS_CHECK_MSG(cut(x) == cut(y), "log.csv 다름");
+                continue;
+            }
+            DOLUS_CHECK_MSG(!x.empty() && x == y, std::string("다름: ") + f);
+        }
+        auto ta = std::make_unique<train::Trainer>(), tb = std::make_unique<train::Trainer>();
+        train::TrainState sa, sb;
+        DOLUS_CHECK(train::load_checkpoint(A, sa, *ta) && train::load_checkpoint(B, sb, *tb));
+        DOLUS_CHECK(sa.gen == 2 && sb.gen == 2 && sa.gates_total == 2 && sb.gates_total == 2 && sa.gates_passed == sb.gates_passed);
+        util::BinWriter wa, wb;
+        ta->net.write(wa);
+        ta->opt.write(wa);
+        tb->net.write(wb);
+        tb->opt.write(wb);
+        DOLUS_CHECK(wa.data() == wb.data());
+        // 합격 경로: lr = 0 이면 새 망 == best → 쌍마다 정확히 1:1 또는 ½:½ (점수율 0.5) → SPRT(−400, −200) 는 H1
+        DOLUS_CHECK(setup(".unit_deepC", -400, -200, 0.0));
+        DOLUS_CHECK(run(".unit_deepC", 2, [](const train::RunProgress& p) { return p.gen >= 1; }) == 0);
+        const std::string C = train::run_dir(".unit_deepC");
+        train::TrainState sc;
+        auto tc = std::make_unique<train::Trainer>();
+        DOLUS_CHECK(train::load_checkpoint(C, sc, *tc) && sc.gen == 1 && sc.gates_total == 1);
+        DOLUS_CHECK_MSG(sc.gates_passed == 1, "합격 경로: " + std::to_string(sc.gate_w));
+        // 불합격 경로: SPRT(200, 400) → 불합격, best 는 처음 망 그대로 (학습 가중치는 계속 바뀐다)
+        DOLUS_CHECK(setup(".unit_deepD", 200, 400, 1e-3));
+        const std::string D = train::run_dir(".unit_deepD");
+        std::vector<uint8_t> best0, best1, gen0;
+        DOLUS_CHECK(run(".unit_deepD", 2, [](const train::RunProgress& p) { return p.phase == train::Phase::TRAIN; }) == 0);
+        DOLUS_CHECK(util::read_file(D + "/nets/best.nnue", best0));
+        DOLUS_CHECK(run(".unit_deepD", 2, [](const train::RunProgress& p) { return p.gen >= 1; }) == 0);
+        train::TrainState sd;
+        auto td = std::make_unique<train::Trainer>();
+        DOLUS_CHECK(train::load_checkpoint(D, sd, *td) && sd.gen == 1 && sd.gates_total == 1 && sd.gates_passed == 0);
+        DOLUS_CHECK(util::read_file(D + "/nets/best.nnue", best1) && util::read_file(D + "/nets/gen_00000.nnue", gen0));
+        DOLUS_CHECK(best1 == best0 && best1 != gen0);
+        msg = "A 게이트 합격 " + std::to_string(sa.gates_passed) + "/2";
+        for (const std::string& d : {A, B, C, D}) cleanup(d);
         return true;
     }});
 

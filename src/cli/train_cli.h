@@ -108,7 +108,9 @@ inline int run_train_command(const std::vector<std::string>& w, std::ostream& ou
         }
         out << "생성: " << train::run_dir(name) << "/config.cfg (train config " << name << " 로 확인, train start " << name
             << " 로 시작)\n";
-        if (w[3] == "deep") out << "참고: 모드 B(DEEP) 실행은 M9 에서 구현됩니다.\n";
+        if (w[3] == "deep" && from.empty())
+            out << "참고: 시작 망 없이 무작위 초기화로 시작합니다. 보통은 'train new " << name
+                << " deep from runs/<모드A 실행>/nets/best.nnue' 처럼 모드 A 망에서 시작합니다.\n";
         return 0;
     }
     if (c == "config") {
