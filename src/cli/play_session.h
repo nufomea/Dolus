@@ -210,6 +210,9 @@ private:
                   << ", " << search::format_count(s.nodes) << " 노드, "
                   << search::format_nps(s.time_ms ? s.nodes * 1000 / uint64_t(s.time_ms) : s.nodes) << " nps, "
                   << s.time_ms / 1000.0 << "s)  " << eval_bar(search::white_view(r.score_stm, r.stm)) << "\n";
+        if (s.candidates > 1)
+            std::cout << "  랜덤 선택: 후보 " << s.candidates << "개 중 " << (s.chosen == s.original_best ? "최선수 유지" : "다른 수")
+                      << " (원래 최선 " << game::to_uci(s.original_best) << ")\n";
     }
 
     // ------------------------------------------------------------ 명령
@@ -345,6 +348,15 @@ private:
             } else if (!haveResult_) std::cout << "아직 탐색 결과가 없습니다.\n";
             else {
                 std::cout << search::format_stats_cli(lastResult_.stats);
+                const auto& ptn = lastResult_.stats.per_thread_nodes;
+                if (ptn.size() > 1) {
+                    std::cout << "  쓰레드별 노드 ";
+                    for (size_t i = 0; i < ptn.size(); ++i) std::cout << (i ? ", " : "") << "#" << i << " " << search::format_count(ptn[i]);
+                    std::cout << "\n";
+                }
+                if (lastResult_.stats.candidates > 1)
+                    std::cout << "  랜덤 선택    후보 " << lastResult_.stats.candidates << ", 고른 수 " << game::to_uci(lastResult_.stats.chosen)
+                              << ", 원래 최선 " << game::to_uci(lastResult_.stats.original_best) << "\n";
                 for (const auto& it : lastResult_.stats.iterations)
                     std::cout << "  d" << it.depth << "  " << search::format_score(search::white_view(it.score_stm, it.stm)) << "  "
                               << search::format_count(it.nodes) << " 노드  " << it.time_ms << "ms\n";
@@ -441,7 +453,7 @@ private:
         const std::string v = w.size() > 1 ? w[1] : "";
         if (c == "threads" && !v.empty()) {
             opt.threads = std::max(1, std::stoi(v));
-            std::cout << "threads = " << opt.threads << " (Lazy SMP 는 M6 에서 구현, 지금은 1 쓰레드로 탐색)\n";
+            std::cout << "threads = " << opt.threads << " (Lazy SMP)\n";
         } else if (c == "hash" && !v.empty()) {
             opt.hash_mb = size_t(std::max(1, std::stoi(v)));
             std::cout << "hash = " << opt.hash_mb << "MB (TT 재할당)\n";
@@ -464,11 +476,24 @@ private:
         } else if (c == "net") {
             std::cout << "NNUE 망 불러오기는 M7 에서 구현됩니다.\n";
             return;
-        } else if (c == "random") {
-            std::cout << "근사 최선수 랜덤 선택은 M6 에서 구현됩니다.\n";
-            return;
+        } else if (c == "random") {  // random <cp> [until_ply] [후보 K] [uniform|weighted] [temp]
+            if (v.empty()) {
+                const auto& s = opt.selection;
+                std::cout << "random: " << (s.random_margin_cp ? std::to_string(s.random_margin_cp) + "cp" : "끔")
+                          << ", ply 상한 " << s.random_until_ply << ", 후보 " << s.random_max_candidates << ", "
+                          << (s.weighted ? "weighted (T=" + std::to_string(s.temperature) + ")" : "uniform") << "\n"
+                          << "사용법: random <cp> [until_ply] [K] [uniform|weighted] [온도]  (random 0 = 끔)\n";
+                return;
+            }
+            auto& s = opt.selection;
+            s.random_margin_cp = std::max(0, std::stoi(v));
+            if (w.size() > 2) s.random_until_ply = std::max(0, std::stoi(w[2]));
+            if (w.size() > 3) s.random_max_candidates = std::max(2, std::stoi(w[3]));
+            if (w.size() > 4) s.weighted = w[4] == "weighted";
+            if (w.size() > 5) s.temperature = std::max(0.01, std::stod(w[5]));
+            std::cout << "근사 최선수 랜덤 선택: " << (s.random_margin_cp ? std::to_string(s.random_margin_cp) + "cp 이내" : "끔") << "\n";
         } else {
-            std::cout << "사용법: threads <n> | hash <MB> | evalmode nnue|hce|hybrid [w] | net <file> | random <cp>\n";
+            std::cout << "사용법: threads <n> | hash <MB> | evalmode nnue|hce|hybrid [w] | net <file> | random <cp> [until] [K] [mode] [T]\n";
             return;
         }
         settings_.engine = opt;
@@ -496,7 +521,8 @@ private:
             "  analysis on|off             분석만 모드 (엔진은 두지 않고 매 수 평가)\n"
             "  analyze [time|depth|nodes <값>]  분석 (값 없으면 stop 까지 무한)\n"
             "  limit time <ms>|nodes <n>|depth <d>|clock <분> <초>|off|show  엔진 제한\n"
-            "  threads <n>, hash <MB>, evalmode nnue|hce|hybrid [w], net <file>, random <cp>\n"
+            "  threads <n>, hash <MB>, evalmode nnue|hce|hybrid [w], net <file>,\n"
+            "  random <cp> [until_ply] [K] [uniform|weighted] [온도]  근사 최선수 랜덤 선택 (random 0 = 끔)\n"
             "  stats [live on|off]         마지막 탐색 통계 / 실시간 반복 정보\n"
             "  history                     수별 평가치 이력\n"
             "  eval                        HCE 카테고리 분해 + 현재 모드 평가\n"

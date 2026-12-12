@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "../core/types.h"
@@ -48,7 +49,8 @@ struct SelectionPolicy {
     int random_until_ply = 0;  // 0 = 항상
     int random_max_candidates = 4;
     bool weighted = false;
-    double temperature = 1.0;
+    double temperature = 1.0;  // weighted: 확률 ∝ exp((점수 − 최선) / (100·T))
+    int verify_budget_pct = 20;  // 후보 검증 비용 상한 (원래 탐색 대비 %)
 };
 
 // 탐색 기법 스위치 (M5). v1 비교·회귀 확인과 Phase 2 실험에 쓴다. 기본은 모두 켬.
@@ -63,13 +65,16 @@ struct SearchFeatures {
 };
 
 struct EngineOptions {
-    int threads = 1;  // Lazy SMP 는 M6. 그 전까지는 1 쓰레드로 동작
+    int threads = 1;  // Lazy SMP 쓰레드 수 (엔진 기본 1, CLI 설정 기본은 코어 수/2)
     size_t hash_mb = 32;
     eval::EvalMode eval_mode = eval::EvalMode::NNUE;  // 기본 NNUE
     double hce_weight = 0.3;                          // HYBRID 의 HCE 비중
     bool keep_tt = true;                              // 대국 간 TT 유지
     bool phase2_pruning = false;
     SearchFeatures features;
+    std::shared_ptr<const eval::HceWeights> hce_weights;  // null = 전역 g_hceWeights
+    SelectionPolicy selection;   // 근사 최선수 랜덤 선택 (기본 끔)
+    uint64_t random_seed = 0;    // 0 = 매번 다른 시드
     std::string net_path = "nets/dolus.nnue";
 };
 

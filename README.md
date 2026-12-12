@@ -4,7 +4,7 @@
 NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합니다.
 
 - 기획서: [docs/DESIGN.md](docs/DESIGN.md)
-- 현재 단계: **M5 완료** (보드·수 생성·perft, 표기법·대국 규칙·PGN, 탐색 v2(Aspiration·NMP+검증·LMR·히스토리·단계식 수 정렬·체크 연장), HCE, 대국·분석 CLI, 벤치·엔진 대국 SPRT). NNUE(M7) 전까지는 `set eval_mode hce` 로 HCE 모드를 써야 엔진이 둡니다. 평가값은 엔진 내부에서 차례 기준이고 화면에는 백 기준으로 표시합니다.
+- 현재 단계: **M6 완료** (Lazy SMP 멀티쓰레드 탐색, 근사 최선수 랜덤 선택, 보드·수 생성·perft, 표기법·대국 규칙·PGN, 탐색 v2(Aspiration·NMP+검증·LMR·히스토리·단계식 수 정렬·체크 연장), HCE, 대국·분석 CLI, 벤치·엔진 대국 SPRT). NNUE(M7) 전까지는 `set eval_mode hce` 로 HCE 모드를 써야 엔진이 둡니다. 평가값은 엔진 내부에서 차례 기준이고 화면에는 백 기준으로 표시합니다.
 
 ## 실행 (M5)
 ```

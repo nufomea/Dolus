@@ -209,13 +209,6 @@ inline Score king_safety(const Position& pos, const HceWeights& w, EvalInfo& ei)
     const Square ksq = pos.king_square(Us);
     Score s;
 
-    // 킹 링 공격 (공격자 2개 이상일 때만, 비선형)
-    if (ei.kingAttackersCount[Us] >= 2) {
-        const int u = ei.kingAttackUnits[Us];
-        const int p = std::min(w.kingAttackMax, w.kingAttackScale * u * u);
-        s -= Score(p, p / 4);
-    }
-
     // 상대의 안전한 체크 칸 (우리가 지키지 않고 상대 기물이 없는 칸)
     const Bitboard safe = ~pos.pieces(Them) & ~ei.attackedBy[Us][ALL_PIECES];
     const Bitboard rookLines = attacks_bb<ROOK>(ksq, pos.pieces());
@@ -224,11 +217,23 @@ inline Score king_safety(const Position& pos, const HceWeights& w, EvalInfo& ei)
     const Bitboard bChecks = bishopLines & ei.attackedBy[Them][BISHOP] & safe;
     const Bitboard rChecks = rookLines & ei.attackedBy[Them][ROOK] & safe;
     const Bitboard qChecks = (rookLines | bishopLines) & ei.attackedBy[Them][QUEEN] & safe;
-    if (nChecks) s -= w.safeCheckN;
+    ei.safeChecks[Them] = popcount(nChecks) + popcount(bChecks) + popcount(rChecks) + popcount(qChecks);
+    if (nChecks) s -= w.safeCheckN;  // M4 비교용 (기본 0)
     if (bChecks) s -= w.safeCheckB;
     if (rChecks) s -= w.safeCheckR;
     if (qChecks) s -= w.safeCheckQ;
-    ei.safeChecks[Them] = popcount(nChecks) + popcount(bChecks) + popcount(rChecks) + popcount(qChecks);
+
+    // 킹 링 공격 (공격자 2개 이상일 때만, 비선형). 안전한 체크는 공격 단위로만 더해,
+    // 실제 공격이 있을 때만 위험을 키운다 (체크 가능성만으로는 점수가 생기지 않음).
+    if (ei.kingAttackersCount[Us] >= 2) {
+        int u = ei.kingAttackUnits[Us];
+        if (nChecks) u += w.checkUnitN;
+        if (bChecks) u += w.checkUnitB;
+        if (rChecks) u += w.checkUnitR;
+        if (qChecks) u += w.checkUnitQ;
+        const int p = std::min(w.kingAttackMax, w.kingAttackScale * u * u);
+        s -= Score(p, p / 4);
+    }
 
     // 도주로
     const int esc = popcount(PseudoAttacks[KING][ksq] & ~pos.pieces(Us) & ~ei.attackedBy[Them][ALL_PIECES]);
@@ -287,7 +292,7 @@ inline Score initiative(const Position& pos, const HceWeights& w, const EvalInfo
     constexpr Bitboard TRank3 = Us == WHITE ? Rank3BB : Rank6BB;
     Score s;
     if (pos.side_to_move() == Us) s += w.tempo;
-    s += w.safeCheckAvail * std::min(w.safeCheckCap, ei.safeChecks[Us]);
+    s += w.safeCheckAvail * std::min(w.safeCheckCap, ei.safeChecks[Us]);  // M4 비교용 (기본 0)
 
     const Bitboard theirPieces = pos.pieces(Them) & ~pos.pieces(Them, PAWN, KING);
     s += w.threatPawnOnPiece * popcount(ei.attackedBy[Us][PAWN] & theirPieces);
@@ -549,7 +554,7 @@ inline Value evaluate_hce(const Position& pos, PawnCache& pawns, HceBreakdown* b
     piece_attacks<BLACK, QUEEN>(pos, w, ei);
 
     Score cat[CAT_NB][COLOR_NB];
-    // 킹 안전을 먼저 계산 (safeChecks 를 주도권에서 사용)
+    // 킹 안전 먼저 (safeChecks 통계를 채운다)
     cat[CAT_KING_SAFETY][WHITE] = king_safety<WHITE>(pos, w, ei);
     cat[CAT_KING_SAFETY][BLACK] = king_safety<BLACK>(pos, w, ei);
     cat[CAT_INITIATIVE][WHITE] = initiative<WHITE>(pos, w, ei);

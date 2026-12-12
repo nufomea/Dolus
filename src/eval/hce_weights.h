@@ -64,6 +64,15 @@ inline const char* category_name(int c) {
 
 // 모든 값은 centipawn. "벌점" 항목은 양수로 저장하고 계산에서 뺀다.
 struct HceWeights {
+    // M4 가중치 (체크 가능성 고정 벌점 방식) — test match 의 hce_m4 프리셋
+    static HceWeights m4() {
+        HceWeights w;
+        w.checkUnitN = w.checkUnitB = w.checkUnitR = w.checkUnitQ = 0;
+        w.safeCheckN = {80, 40}; w.safeCheckB = {50, 25}; w.safeCheckR = {90, 45}; w.safeCheckQ = {70, 35};
+        w.safeCheckAvail = {8, 4};
+        return w;
+    }
+
     double catMul[CAT_NB] = {1.50, 1.40, 1.30, 1.20, 1.15, 1.10, 1.05, 1.00, 0.90};
 
     // 8. 기물 점수 (동적)
@@ -78,7 +87,11 @@ struct HceWeights {
     // 1. 킹 안전
     int attackUnitN = 2, attackUnitB = 2, attackUnitR = 3, attackUnitQ = 5;
     int kingAttackScale = 2, kingAttackMax = 500;  // 벌점 = min(max, scale·units²), eg 는 1/4
-    Score safeCheckN{80, 40}, safeCheckB{50, 25}, safeCheckR{90, 45}, safeCheckQ{70, 35};
+    // 안전한 체크 칸은 고정 벌점이 아니라 킹 공격 단위에 더한다 (공격자 2개 이상일 때만 비선형 벌점에 반영).
+    // 후속 공격이 없는 '의미 없는 체크' 가능성은 0점이 된다.
+    int checkUnitN = 3, checkUnitB = 2, checkUnitR = 3, checkUnitQ = 3;
+    // M4 방식(체크 가능성 자체에 고정 벌점) 재현·비교용. 기본 0 = 사용 안 함. M4 값: N{80,40} B{50,25} R{90,45} Q{70,35}
+    Score safeCheckN{0, 0}, safeCheckB{0, 0}, safeCheckR{0, 0}, safeCheckQ{0, 0};
     Score escape0{60, 30}, escape1{30, 15}, escape2{10, 5};
     Score kingOpenFile{25, 0}, kingSemiOpenFile{12, 0};
     Score weakDiagonal{20, 0};
@@ -89,7 +102,7 @@ struct HceWeights {
 
     // 2. 주도권
     Score tempo{15, 5};
-    Score safeCheckAvail{8, 4};
+    Score safeCheckAvail{0, 0};  // M4 비교용 (M4 값 {8,4}). 킹 안전과 중복 계산이라 기본 0
     int safeCheckCap = 4;
     Score threatPawnOnPiece{45, 40}, threatMinorOnMajor{35, 30}, threatRookOnQueen{30, 25};
     Score pawnPushThreat{10, 8};
@@ -173,6 +186,7 @@ private:
         DOLUS_S(bishopBlockedPair); DOLUS_S(rookOpenPerPawn); DOLUS_S(rookPawnAdj);
         DOLUS_I(attackUnitN); DOLUS_I(attackUnitB); DOLUS_I(attackUnitR); DOLUS_I(attackUnitQ);
         DOLUS_I(kingAttackScale); DOLUS_I(kingAttackMax);
+        DOLUS_I(checkUnitN); DOLUS_I(checkUnitB); DOLUS_I(checkUnitR); DOLUS_I(checkUnitQ);
         DOLUS_S(safeCheckN); DOLUS_S(safeCheckB); DOLUS_S(safeCheckR); DOLUS_S(safeCheckQ);
         DOLUS_S(escape0); DOLUS_S(escape1); DOLUS_S(escape2); DOLUS_S(kingOpenFile); DOLUS_S(kingSemiOpenFile);
         DOLUS_S(weakDiagonal); DOLUS_S(shieldPawn); DOLUS_S(storm1); DOLUS_S(storm2); DOLUS_S(storm3);

@@ -23,6 +23,7 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -86,7 +87,7 @@ public:
     explicit Worker(TranspositionTable& tt) : tt_(tt) { clear_history(); }
 
     eval::EvalContext& eval_context() { return eval_; }
-    void request_stop() { stop_.store(true, std::memory_order_relaxed); }
+    void request_stop() { stop_->store(true, std::memory_order_relaxed); }
     void set_features(const SearchFeatures& f) { feat_ = f; }
     const SearchFeatures& features() const { return feat_; }
 
@@ -96,16 +97,22 @@ public:
         for (auto& k : killers_) k[0] = k[1] = MOVE_NONE;
     }
 
-    // startFen 에서 moves 를 둔 포지션을 탐색한다 (반복 판정을 위해 전체 기록을 재생)
-    SearchResult search(const std::string& startFen, const std::vector<Move>& moves, const SearchLimits& limits,
-                        const IterCallback& onIter, const StopPoll& poll) {
+    // ---------------------------------------------------------------- 탐색 진입
+    // 1) prepare: 포지션 재생(반복 판정용 전체 기록), 평가 준비 확인, 루트 수 생성.
+    //    res.ok == false 이면 오류, rootMoves 가 비면 (메이트/스테일메이트) res 가 최종 결과.
+    // 2) think: 반복 심화. 메인(id 0)만 시간·노드·외부 중단을 검사하고 진행 정보를 알린다.
+    // 3) result: 최선 루트 수로 결과 구성.
+    // Lazy SMP 에서는 ThreadPool(threads.h)이 쓰레드마다 이 세 단계를 부른다.
+    SearchResult prepare(const std::string& startFen, const std::vector<Move>& moves, const SearchLimits& limits,
+                         const StopPoll& poll) {
         SearchResult res;
         stats_.reset();
-        stop_ = false;
         limits_ = limits;
         poll_ = poll;
-        nodes_ = 0;
+        nodes_.store(0, std::memory_order_relaxed);
         nmpMinPly_ = 0;
+        completedDepth_ = 0;
+        verifyNodeLimit_ = 0;
         for (auto& k : killers_) k[0] = k[1] = MOVE_NONE;
 
         history_.clear();
@@ -133,7 +140,6 @@ public:
         }
 
         tm_.init(limits, pos_.side_to_move());
-        tt_.new_search();
         sw_.start();
 
         // 루트 수: 첫 반복 전에는 MovePicker 순서(TT 수 → 캡처 → …)를 그대로 쓴다
@@ -155,21 +161,71 @@ public:
             res.best = MOVE_NONE;
             res.score_stm = pos_.checkers() ? -VALUE_MATE : VALUE_DRAW;
             res.stats = stats_;
-            return res;
         }
+        return res;
+    }
 
-        iterative_deepening(onIter);
+    void think(const IterCallback& onIter) { iterative_deepening(onIter); }
 
+    SearchResult result() {
+        SearchResult res;
+        res.stm = pos_.side_to_move();
         const RootMove& best = rootMoves_[0];
         res.best = best.move;
         res.ponder = best.pv.size() > 1 ? best.pv[1] : MOVE_NONE;
         res.score_stm = best.score == -VALUE_INF ? best.prevScore : best.score;
         if (res.score_stm == -VALUE_INF) res.score_stm = 0;
-        stats_.nodes = nodes_;
+        stats_.nodes = nodes();
         stats_.time_ms = sw_.elapsed_ms();
         res.last = stats_.iterations.empty() ? IterationInfo{} : stats_.iterations.back();
         res.stats = stats_;
         return res;
+    }
+
+    // 단일 쓰레드 탐색 (prepare → think → result)
+    SearchResult search(const std::string& startFen, const std::vector<Move>& moves, const SearchLimits& limits,
+                        const IterCallback& onIter, const StopPoll& poll) {
+        stop_->store(false, std::memory_order_relaxed);
+        SearchResult res = prepare(startFen, moves, limits, poll);
+        if (!res.ok || rootMoves_.empty()) return res;
+        tt_.new_search();
+        think(onIter);
+        return result();
+    }
+
+    // ---------------------------------------------------------------- Lazy SMP 지원
+    void set_thread(int id, std::atomic<bool>* sharedStop, const std::vector<std::unique_ptr<Worker>>* peers) {
+        id_ = id;
+        stop_ = sharedStop ? sharedStop : &ownStop_;
+        peers_ = peers;
+    }
+    int id() const { return id_; }
+    uint64_t nodes() const { return nodes_.load(std::memory_order_relaxed); }
+    int completed_depth() const { return completedDepth_; }
+    const std::vector<RootMove>& root_moves() const { return rootMoves_; }
+    const Position& position() const { return pos_; }
+    SearchStats& stats() { return stats_; }
+    int64_t elapsed_ms() const { return sw_.elapsed_ms(); }
+
+    // ---------------------------------------------------------------- 근사 최선수 검증 (root_select.h)
+    // 루트 수 m 을 창 (alpha, beta) 로 depth 만큼 탐색해 차례 기준 점수를 돌려준다.
+    // nodeBudget 노드(0 = 무제한), deadlineMs(경과 ms, 0 = 없음)를 넘으면 중단하고 ok=false.
+    Value verify_root_move(Move m, Value alpha, Value beta, int depth, uint64_t nodeBudget, int64_t deadlineMs, bool& ok) {
+        stop_->store(false, std::memory_order_relaxed);
+        verifyNodeLimit_ = nodeBudget ? nodes() + nodeBudget : 0;
+        verifyDeadline_ = deadlineMs;
+        verifying_ = true;
+        rootDepth_ = std::max(1, depth + 1);
+        ss_[0].currentMove = m;
+        ss_[0].movedPiece = pos_.piece_on(from_sq(m));
+        pos_.do_move(m, sst_[0]);
+        const Value v = -negamax(-beta, -alpha, depth, 1, true, false);
+        pos_.undo_move(m);
+        verifying_ = false;
+        verifyNodeLimit_ = 0;
+        ok = !stopped();
+        stop_->store(false, std::memory_order_relaxed);
+        return v;
     }
 
 private:
@@ -182,6 +238,14 @@ private:
         bool haveCompleted = false;
 
         for (int depth = 1; depth <= maxDepth; ++depth) {
+            if (stopped()) break;
+            // 헬퍼 쓰레드는 깊이를 엇갈리게 건너뛰어 탐색 다양성을 만든다 (Lazy SMP)
+            if (id_ != 0 && depth > 1) {
+                static constexpr int SkipSize[20] = {1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4};
+                static constexpr int SkipPhase[20] = {0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7};
+                const int i = (id_ - 1) % 20;
+                if (((depth + SkipPhase[i]) / SkipSize[i]) % 2) continue;
+            }
             const int64_t iterStart = sw_.elapsed_ms();
             rootDepth_ = depth;
             const Move prevBestMove = rootMoves_[0].move;
@@ -239,7 +303,9 @@ private:
                 return a.score != b.score ? a.score > b.score : a.nodes > b.nodes;
             });
             haveCompleted = true;
+            completedDepth_ = depth;
             lastIterMs = sw_.elapsed_ms() - iterStart;
+            if (id_ != 0) continue;  // 헬퍼: 보고·종료 판단은 메인만
 
             IterationInfo info;
             info.depth = depth;
@@ -247,9 +313,9 @@ private:
             info.score_stm = rootMoves_[0].score;
             info.stm = pos_.side_to_move();
             info.bound = BOUND_EXACT;
-            info.nodes = nodes_;
+            info.nodes = total_nodes();
             info.time_ms = sw_.elapsed_ms();
-            info.nps = info.time_ms > 0 ? nodes_ * 1000 / uint64_t(info.time_ms) : nodes_;
+            info.nps = info.time_ms > 0 ? info.nodes * 1000 / uint64_t(info.time_ms) : info.nodes;
             info.hashfull = tt_.hashfull();
             info.tt_hit_rate = stats_.tt_hit_rate();
             info.pv = rootMoves_[0].pv;
@@ -271,7 +337,7 @@ private:
         Value best = -VALUE_INF;
         for (size_t i = 0; i < rootMoves_.size(); ++i) {
             RootMove& rm = rootMoves_[i];
-            const uint64_t nodesBefore = nodes_;
+            const uint64_t nodesBefore = nodes();
             const Move m = rm.move;
             const bool givesCheck = pos_.gives_check(m);
             const int ext = (feat_.check_ext && givesCheck && pos_.see_ge(m, 0)) ? 1 : 0;
@@ -286,7 +352,7 @@ private:
                 if (v > alpha && v < beta && !stopped()) v = -negamax(-beta, -alpha, depth - 1 + ext, 1, true, false);
             }
             pos_.undo_move(m);
-            rm.nodes += nodes_ - nodesBefore;
+            rm.nodes += nodes() - nodesBefore;
             if (stopped()) return best;
 
             if (i == 0 || v > alpha) {
@@ -304,16 +370,31 @@ private:
         return best;
     }
 
-    bool stopped() const { return stop_.load(std::memory_order_relaxed); }
+    bool stopped() const { return stop_->load(std::memory_order_relaxed); }
 
-    // 노드마다: 노드 제한. 1024 노드마다: 시간 제한과 외부 중단 요청.
-    // 이미 중단된 뒤에는 세지 않는다 (노드 제한을 정확히 지키기 위함). 호출자는 곧바로 stopped() 를 확인한다.
+    // 전체 쓰레드 노드 합 (메인 쓰레드가 제한 검사에 사용)
+    uint64_t total_nodes() const {
+        if (!peers_) return nodes();
+        uint64_t n = 0;
+        for (const auto& w : *peers_) n += w->nodes();
+        return n;
+    }
+
+    // 노드마다(1 쓰레드) 또는 256 노드마다(여러 쓰레드): 노드 제한. 1024 노드마다: 시간 제한과 외부 중단 요청.
+    // 제한 검사는 메인 쓰레드만 한다. 이미 중단된 뒤에는 세지 않는다 (1 쓰레드에서 노드 제한을 정확히 지킴).
     void count_node(int ply) {
         if (stopped()) return;
-        ++nodes_;
+        const uint64_t n = nodes_.load(std::memory_order_relaxed) + 1;
+        nodes_.store(n, std::memory_order_relaxed);
         if (ply > stats_.seldepth) stats_.seldepth = ply;
-        if (limits_.nodes && nodes_ >= limits_.nodes) request_stop();
-        if ((nodes_ & 1023) == 0) {
+        if (id_ != 0) return;
+        if (verifying_) {
+            if (verifyNodeLimit_ && n >= verifyNodeLimit_) request_stop();
+            if ((n & 1023) == 0 && verifyDeadline_ && sw_.elapsed_ms() >= verifyDeadline_) request_stop();
+            return;
+        }
+        if (limits_.nodes && (!peers_ || (n & 255) == 0) && total_nodes() >= limits_.nodes) request_stop();
+        if ((n & 1023) == 0) {
             if (tm_.hard_reached()) request_stop();
             if (poll_ && poll_()) request_stop();
         }
@@ -592,8 +673,15 @@ private:
     StopPoll poll_;
     util::Stopwatch sw_;
     SearchStats stats_;
-    std::atomic<bool> stop_{false};
-    uint64_t nodes_ = 0;
+    std::atomic<bool> ownStop_{false};
+    std::atomic<bool>* stop_ = &ownStop_;                       // Lazy SMP 에서는 풀의 공유 플래그
+    const std::vector<std::unique_ptr<Worker>>* peers_ = nullptr;  // 노드 합계용 (메인)
+    int id_ = 0;                                                // 0 = 메인 쓰레드
+    std::atomic<uint64_t> nodes_{0};
+    int completedDepth_ = 0;
+    bool verifying_ = false;
+    uint64_t verifyNodeLimit_ = 0;
+    int64_t verifyDeadline_ = 0;
     int rootDepth_ = 0;
     int nmpMinPly_ = 0;
     Move pv_[MAX_PLY + 2][MAX_PLY + 2];

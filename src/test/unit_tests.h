@@ -777,6 +777,106 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"smp", "Lazy SMP: 합법 최선수·메이트·노드 제한·외부 중단", [](std::string& msg) {
+        search::Engine e;
+        search::EngineOptions o = e.options();
+        o.eval_mode = eval::EvalMode::HCE;
+        o.hash_mb = 8;
+        o.threads = 3;
+        e.set_options(o);
+        DOLUS_CHECK(e.threads() == 3);
+        for (const std::string& f : base_fens()) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set(f, si));
+            if (!has_legal_move(pos)) continue;
+            search::SearchLimits lim;
+            lim.depth = 7;
+            const search::SearchResult r = e.go(f, {}, lim);
+            DOLUS_CHECK_MSG(r.ok && MoveList<LEGAL>(pos).contains(r.best), f);
+            DOLUS_CHECK(r.stats.per_thread_nodes.size() == 3);
+            uint64_t sum = 0;
+            for (uint64_t n : r.stats.per_thread_nodes) sum += n;
+            DOLUS_CHECK(sum == r.stats.nodes);
+        }
+        search::SearchLimits deep;  // 충분히 긴 탐색에서는 헬퍼도 일한다
+        deep.depth = 10;
+        search::SearchResult rd = e.go(StartFEN, {}, deep);
+        DOLUS_CHECK(rd.stats.per_thread_nodes[1] > 0 && rd.stats.per_thread_nodes[2] > 0);
+        search::SearchLimits m;
+        m.depth = 8;
+        search::SearchResult r = e.go("k7/8/2K5/8/8/8/8/7R w - - 0 1", {}, m);
+        DOLUS_CHECK_MSG(r.score_stm == mate_in(3), std::to_string(r.score_stm));
+        r = e.go("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", {}, m);
+        DOLUS_CHECK(game::to_uci(r.best) == "d1d8" && r.score_stm == mate_in(1));
+        search::SearchLimits n;
+        n.nodes = 50000;
+        r = e.go(StartFEN, {}, n);
+        DOLUS_CHECK_MSG(r.stats.nodes <= 50000 + 256 * 3 + 64, "nodes " + std::to_string(r.stats.nodes));
+        search::SearchLimits inf;
+        inf.infinite = true;
+        int polls = 0;
+        r = e.go(StartFEN, {}, inf, {}, [&] { return ++polls > 20; });  // 약 2만 노드 뒤 외부 중단
+        DOLUS_CHECK(r.ok && r.best != MOVE_NONE);
+        return true;
+    }});
+
+    t.push_back({"smp", "근사 최선수 랜덤 선택: 끔·후보 범위·ply 상한·메이트 유지", [](std::string& msg) {
+        search::Engine e;
+        search::EngineOptions o = e.options();
+        o.eval_mode = eval::EvalMode::HCE;
+        o.hash_mb = 8;
+        o.random_seed = 12345;
+        e.set_options(o);
+        search::SearchLimits lim;
+        lim.depth = 5;
+        // 끔: 원래 최선수
+        search::SearchResult r = e.go(StartFEN, {}, lim);
+        DOLUS_CHECK(r.stats.chosen == r.stats.original_best && r.stats.candidates == 1);
+        // 켬: 여러 번 두면 최선수가 아닌 수도 나온다. 고른 수의 점수는 최선 − margin 이상
+        o.selection.random_margin_cp = 100;
+        o.selection.random_max_candidates = 4;
+        o.selection.verify_budget_pct = 100;
+        e.set_options(o);
+        std::set<Move> chosen;
+        for (int i = 0; i < 12; ++i) {
+            e.clear_hash();
+            r = e.go(StartFEN, {}, lim);
+            StateInfo si;
+            Position pos;
+            pos.set(StartFEN, si);
+            DOLUS_CHECK(MoveList<LEGAL>(pos).contains(r.best));
+            DOLUS_CHECK(r.stats.candidates >= 1 && r.stats.candidates <= 4);
+            chosen.insert(r.best);
+        }
+        DOLUS_CHECK_MSG(chosen.size() >= 2, "고른 수 종류 " + std::to_string(chosen.size()));
+        // weighted 모드도 동작
+        o.selection.weighted = true;
+        e.set_options(o);
+        r = e.go(StartFEN, {}, lim);
+        DOLUS_CHECK(r.ok && r.best != MOVE_NONE);
+        // ply 상한: 시작 포지션 이후 ply 가 상한 이상이면 랜덤 없음
+        o.selection.weighted = false;
+        o.selection.random_until_ply = 2;
+        e.set_options(o);
+        StateInfo s0;
+        Position p0;
+        p0.set(StartFEN, s0);
+        std::vector<Move> mv = {game::parse_move(p0, "e4")};
+        StateInfo s1;
+        p0.do_move(mv[0], s1);
+        mv.push_back(game::parse_move(p0, "e5"));
+        r = e.go(StartFEN, mv, lim);
+        DOLUS_CHECK(r.stats.candidates == 1 && r.stats.chosen == r.stats.original_best);
+        // 메이트 수순은 바꾸지 않는다
+        o.selection.random_until_ply = 0;
+        e.set_options(o);
+        lim.depth = 4;
+        r = e.go("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", {}, lim);
+        DOLUS_CHECK(game::to_uci(r.best) == "d1d8");
+        return true;
+    }});
+
     t.push_back({"search", "TT 메이트 점수 왕복", [](std::string& msg) {
         for (int ply = 0; ply < 60; ply += 7)
             for (Value v : {Value(0), Value(123), Value(-456), mate_in(5 + ply), mated_in(8 + ply)}) {

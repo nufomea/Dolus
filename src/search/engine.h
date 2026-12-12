@@ -25,63 +25,73 @@
 
 namespace dolus::search {
 
-// 엔진 퍼사드: TT + 옵션 + 탐색기. 상위 계층(game, train, test, cli)의 유일한 탐색 진입점.
-// M6 에서 내부가 Lazy SMP 쓰레드 풀로 바뀌어도 이 인터페이스는 유지된다.
+// 엔진 퍼사드: TT + 옵션 + Lazy SMP 쓰레드 풀. 상위 계층(game, train, test, cli)의 유일한 탐색 진입점.
 class Engine {
 public:
-    Engine() : worker_(std::make_unique<Worker>(tt_)) {
+    Engine() : pool_(tt_) {
         tt_.resize(opt_.hash_mb);
+        pool_.seed_rng(opt_.random_seed);
         apply_options();
     }
 
     const EngineOptions& options() const { return opt_; }
 
-    // 해시 크기가 바뀌면 TT 재할당, 평가 모드나 HCE 비중이 바뀌면 TT 비우기
+    // 해시 크기가 바뀌면 TT 재할당, 평가 모드·HCE 비중·가중치가 바뀌면 TT 비우기
     void set_options(const EngineOptions& o) {
         const bool resize = o.hash_mb != opt_.hash_mb;
-        const bool evalChanged = o.eval_mode != opt_.eval_mode || o.hce_weight != opt_.hce_weight;
+        const bool evalChanged = o.eval_mode != opt_.eval_mode || o.hce_weight != opt_.hce_weight
+                              || o.hce_weights != opt_.hce_weights;
+        const bool reseed = o.random_seed != opt_.random_seed;
         opt_ = o;
         if (resize) tt_.resize(opt_.hash_mb);
-        if (evalChanged) clear_hash();
+        if (reseed) pool_.seed_rng(opt_.random_seed);
         apply_options();
+        if (evalChanged) clear_hash();
     }
 
-    bool ready(std::string* why = nullptr) const { return eval::eval_ready(worker_->eval_context(), why); }
+    bool ready(std::string* why = nullptr) { return eval::eval_ready(pool_.main().eval_context(), why); }
 
     // 새 대국: 히스토리·킬러는 항상 비우고, TT 는 keep_tt 가 꺼져 있을 때만 비운다
     void new_game() {
-        worker_->clear_history();
+        pool_.for_each([](Worker& w) { w.clear_history(); });
         if (!opt_.keep_tt) clear_hash();
     }
     // TT·평가 캐시·히스토리 모두 비움 (벤치 결정성)
     void clear_hash() {
         tt_.clear();
-        worker_->eval_context().clear();
-        worker_->clear_history();
+        pool_.for_each([](Worker& w) {
+            w.eval_context().clear();
+            w.clear_history();
+        });
     }
     int hashfull() const { return tt_.hashfull(); }
+    int threads() const { return pool_.size(); }
 
     SearchResult go(const std::string& startFen, const std::vector<Move>& moves, const SearchLimits& limits,
                     const IterCallback& onIter = {}, const StopPoll& poll = {}) {
-        last_ = worker_->search(startFen, moves, limits, onIter, poll);
+        last_ = pool_.go(startFen, moves, limits, opt_.selection, onIter, poll);
         return last_;
     }
 
-    void stop() { worker_->request_stop(); }
+    void stop() { pool_.stop(); }
     const SearchResult& last_result() const { return last_; }
-    eval::EvalContext& eval_context() { return worker_->eval_context(); }
+    eval::EvalContext& eval_context() { return pool_.main().eval_context(); }
 
 private:
     void apply_options() {
-        eval::EvalContext& ctx = worker_->eval_context();
-        ctx.mode = opt_.eval_mode;
-        ctx.hce_weight = opt_.hce_weight;
-        worker_->set_features(opt_.features);
+        pool_.set_size(opt_.threads);
+        pool_.for_each([this](Worker& w) {
+            eval::EvalContext& ctx = w.eval_context();
+            ctx.mode = opt_.eval_mode;
+            ctx.hce_weight = opt_.hce_weight;
+            ctx.weights = opt_.hce_weights ? opt_.hce_weights.get() : &eval::g_hceWeights;
+            w.set_features(opt_.features);
+        });
     }
 
     EngineOptions opt_;
     TranspositionTable tt_;
-    std::unique_ptr<Worker> worker_;
+    ThreadPool pool_;
     SearchResult last_;
 };
 

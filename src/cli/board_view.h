@@ -23,25 +23,35 @@ namespace dolus::cli {
 
 using namespace core;
 
-// ASCII 보드. 백 기물은 대문자, 흑 기물은 소문자. flipped = 흑이 아래.
+// ASCII 보드. 백 기물은 대문자, 흑 기물은 소문자, 빈 칸은 '.'. flipped = 흑이 아래.
+// 칸은 3글자이고, 마지막 수의 출발 칸은 "[ ]", 도착 칸은 "[P]" 처럼 괄호로 감싼다. 좌표는 네 변에 표시.
+//      a  b  c  d  e  f  g  h
+//   +------------------------+
+// 4 | .  .  .  . [P] .  .  . | 4
+// 2 | P  P  P  P [ ] P  P  P | 2
 inline void print_board(std::ostream& out, const Position& pos, bool flipped, Move lastMove = MOVE_NONE) {
     const Square lf = lastMove ? from_sq(lastMove) : SQ_NONE, lt = lastMove ? to_sq(lastMove) : SQ_NONE;
-    out << "   +-----------------+\n";
+    std::string files = "     ";
+    for (int j = 0; j < 8; ++j) {
+        files += ' ';
+        files += char('a' + (flipped ? 7 - j : j));
+        files += ' ';
+    }
+    out << files << "\n   +------------------------+\n";
     for (int i = 0; i < 8; ++i) {
         const int r = flipped ? i : 7 - i;
-        out << ' ' << char('1' + r) << " | ";
+        out << ' ' << char('1' + r) << " |";
         for (int j = 0; j < 8; ++j) {
             const int f = flipped ? 7 - j : j;
             const Square s = make_square(f, r);
             const Piece pc = pos.piece_on(s);
-            char c = pc == NO_PIECE ? ((f + r) % 2 ? '.' : ':') : " PNBRQK  pnbrqk"[pc];
-            out << c << ((s == lf || s == lt) ? '*' : ' ');
+            const bool mark = s == lf || s == lt;
+            const char c = pc == NO_PIECE ? (mark ? ' ' : '.') : " PNBRQK  pnbrqk"[pc];
+            out << (mark ? '[' : ' ') << c << (mark ? ']' : ' ');
         }
-        out << "|\n";
+        out << "| " << char('1' + r) << "\n";
     }
-    out << "   +-----------------+\n     ";
-    for (int j = 0; j < 8; ++j) out << char('a' + (flipped ? 7 - j : j)) << ' ';
-    out << "\n   차례: " << (pos.side_to_move() == WHITE ? "백" : "흑");
+    out << "   +------------------------+\n" << files << "\n   차례: " << (pos.side_to_move() == WHITE ? "백" : "흑");
     if (pos.checkers()) out << " (체크)";
     out << "\n";
 }

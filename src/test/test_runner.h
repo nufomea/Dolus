@@ -39,7 +39,7 @@ inline void print_test_help(std::ostream& out) {
            "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, search, perft)\n"
            "test bench [깊이]            고정 포지션 벤치 (노드 서명, NPS)\n"
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n"
-           "                             엔진 대국 (A·B 프리셋: v1 = M3 탐색, v2 = 현재 탐색). 평가는 HCE\n"
+           "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = 현재, hce_m4 = 현재 탐색 + M4 HCE 가중치)\n"
            "test all                     perft-suite + unit + bench 서명\n";
 }
 
@@ -96,12 +96,13 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             o.hash_mb = 16;
             if (name == "v1") o.features = search::SearchFeatures::v1();
             else if (name == "v2") o.features = search::SearchFeatures();
+            else if (name == "hce_m4") o.hce_weights = std::make_shared<eval::HceWeights>(eval::HceWeights::m4());
             else return false;
             return true;
         };
         game::MatchConfig cfg;
         if (args.size() < 4 || !preset(args[2], cfg.a) || !preset(args[3], cfg.b)) {
-            out << "사용법: test match <v1|v2> <v1|v2> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n";
+            out << "사용법: test match <v1|v2|hce_m4> <v1|v2|hce_m4> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n";
             return 1;
         }
         cfg.nameA = args[2];

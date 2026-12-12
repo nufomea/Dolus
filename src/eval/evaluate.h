@@ -80,6 +80,7 @@ struct EvalContext {
     EvalCache cache;
     EvalMode mode = EvalMode::NNUE;
     double hce_weight = 0.3;  // HYBRID: (1-w)·NNUE + w·HCE
+    const HceWeights* weights = &g_hceWeights;  // HCE 가중치 (엔진 비교 시 엔진마다 다르게 줄 수 있음)
     void clear() {
         pawns.clear();
         cache.clear();
@@ -103,14 +104,14 @@ inline Value evaluate(const Position& pos, EvalContext& ctx) {
     if (ctx.cache.probe(pos.key(), v)) return v;
     switch (ctx.mode) {
     case EvalMode::HCE:
-        v = evaluate_hce(pos, ctx.pawns);
+        v = evaluate_hce(pos, ctx.pawns, nullptr, *ctx.weights);
         break;
     case EvalMode::NNUE:
         v = 0;  // TODO(M7): nnue::evaluate(pos, acc) (차례 기준)
         break;
     case EvalMode::HYBRID: {
         const Value nn = 0;  // TODO(M7)
-        const Value hc = evaluate_hce(pos, ctx.pawns);
+        const Value hc = evaluate_hce(pos, ctx.pawns, nullptr, *ctx.weights);
         v = Value(std::lround((1.0 - ctx.hce_weight) * nn + ctx.hce_weight * hc));
         break;
     }

@@ -17,6 +17,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "../search/limits.h"
 #include "../util/kvconfig.h"
@@ -27,12 +28,15 @@ namespace dolus::cli {
 struct Settings {
     search::EngineOptions engine;
     search::SearchLimits limits;   // 대국 기본 제한
-    search::SelectionPolicy policy;
     bool live_stats = true;
     int clock_min = 0, clock_inc_sec = 0;  // 0 = 시계 없음
     std::string path = "dolus.cfg";
 
-    Settings() { limits.time_ms = 3000; }
+    Settings() {
+        limits.time_ms = 3000;
+        // 기본 쓰레드 = 코어 수 / 2 (모바일 빅코어 추정, DESIGN §4.5)
+        engine.threads = std::max(1, int(std::thread::hardware_concurrency()) / 2);
+    }
 
     bool load() {
         util::KvConfig kv;
@@ -50,6 +54,12 @@ struct Settings {
         clock_min = int(kv.get_int("clock_min", clock_min));
         clock_inc_sec = int(kv.get_int("clock_inc_sec", clock_inc_sec));
         live_stats = kv.get_bool("live_stats", live_stats);
+        auto& sel = engine.selection;
+        sel.random_margin_cp = int(kv.get_int("random_margin", sel.random_margin_cp));
+        sel.random_until_ply = int(kv.get_int("random_until_ply", sel.random_until_ply));
+        sel.random_max_candidates = int(kv.get_int("random_candidates", sel.random_max_candidates));
+        sel.weighted = kv.get("random_mode", sel.weighted ? "weighted" : "uniform") == "weighted";
+        sel.temperature = kv.get_double("random_temp", sel.temperature);
         return true;
     }
 
@@ -67,6 +77,12 @@ struct Settings {
         kv.set("clock_min", clock_min);
         kv.set("clock_inc_sec", clock_inc_sec);
         kv.set("live_stats", live_stats);
+        const auto& sel = engine.selection;
+        kv.set("random_margin", sel.random_margin_cp);
+        kv.set("random_until_ply", sel.random_until_ply);
+        kv.set("random_candidates", sel.random_max_candidates);
+        kv.set("random_mode", std::string(sel.weighted ? "weighted" : "uniform"));
+        kv.set("random_temp", sel.temperature);
         return kv.save(path, "Dolus 3.0 설정");
     }
 
@@ -91,6 +107,13 @@ struct Settings {
             else if (key == "clock_min") clock_min = std::stoi(value);
             else if (key == "clock_inc_sec") clock_inc_sec = std::stoi(value);
             else if (key == "live_stats") live_stats = value == "true" || value == "on" || value == "1";
+            else if (key == "random_margin") engine.selection.random_margin_cp = std::max(0, std::stoi(value));
+            else if (key == "random_until_ply") engine.selection.random_until_ply = std::max(0, std::stoi(value));
+            else if (key == "random_candidates") engine.selection.random_max_candidates = std::max(2, std::stoi(value));
+            else if (key == "random_mode") {
+                if (value != "uniform" && value != "weighted") throw std::invalid_argument("uniform|weighted");
+                engine.selection.weighted = value == "weighted";
+            } else if (key == "random_temp") engine.selection.temperature = std::max(0.01, std::stod(value));
             else throw std::invalid_argument("알 수 없는 키");
         } catch (const std::exception& e) {
             if (err) *err = e.what();
@@ -102,7 +125,7 @@ struct Settings {
     void print(std::ostream& out) const {
         out << "eval_mode      " << eval::eval_mode_name(engine.eval_mode) << "\n"
             << "hce_weight     " << engine.hce_weight << "   (hybrid 전용)\n"
-            << "threads        " << engine.threads << "   (M6 전까지 1 쓰레드로 동작)\n"
+            << "threads        " << engine.threads << "   (Lazy SMP)\n"
             << "hash_mb        " << engine.hash_mb << "\n"
             << "keep_tt        " << (engine.keep_tt ? "true" : "false") << "\n"
             << "net_path       " << engine.net_path << "\n"
@@ -111,7 +134,12 @@ struct Settings {
             << "limit_depth    " << limits.depth << "\n"
             << "clock_min      " << clock_min << "\n"
             << "clock_inc_sec  " << clock_inc_sec << "\n"
-            << "live_stats     " << (live_stats ? "true" : "false") << "\n";
+            << "live_stats     " << (live_stats ? "true" : "false") << "\n"
+            << "random_margin  " << engine.selection.random_margin_cp << "   (cp, 0 = 끔)\n"
+            << "random_until_ply " << engine.selection.random_until_ply << " (0 = 항상)\n"
+            << "random_candidates " << engine.selection.random_max_candidates << "\n"
+            << "random_mode    " << (engine.selection.weighted ? "weighted" : "uniform") << "\n"
+            << "random_temp    " << engine.selection.temperature << "\n";
     }
 };
 
