@@ -172,10 +172,29 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
                 o.eval_mode = eval::EvalMode::NNUE;
                 return true;
             }
-            if (name == "v1") o.features = search::SearchFeatures::v1();
-            else if (name == "v2") o.features = search::SearchFeatures();
-            else if (name == "hce_m4") o.hce_weights = std::make_shared<eval::HceWeights>(eval::HceWeights::m4());
+            // 프리셋 뒤에 +기법 / -기법 으로 Phase 2 스위치 (예: v2+rfp+iir, v2-lmp)
+            std::string base = name;
+            std::vector<std::pair<std::string, bool>> mods;
+            const size_t cut = name.find_first_of("+-");
+            if (cut != std::string::npos) {
+                base = name.substr(0, cut);
+                size_t i = cut;
+                while (i < name.size()) {
+                    const bool on = name[i] == '+';
+                    const size_t j = name.find_first_of("+-", i + 1);
+                    mods.push_back({name.substr(i + 1, j == std::string::npos ? std::string::npos : j - i - 1), on});
+                    i = j == std::string::npos ? name.size() : j;
+                }
+            }
+            if (base == "v1") o.features = search::SearchFeatures::v1();
+            else if (base == "v2") o.features = search::SearchFeatures();
+            else if (base == "hce_m4") o.hce_weights = std::make_shared<eval::HceWeights>(eval::HceWeights::m4());
             else return false;
+            for (const auto& [f, on] : mods)
+                if (!o.features.set_phase2(f, on)) {
+                    out << "알 수 없는 기법: " << f << " (rfp, iir, lmp, futility, see)\n";
+                    return false;
+                }
             return true;
         };
         game::MatchConfig cfg;

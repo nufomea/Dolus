@@ -61,6 +61,12 @@ struct Settings {
         sel.random_max_candidates = int(kv.get_int("random_candidates", sel.random_max_candidates));
         sel.weighted = kv.get("random_mode", sel.weighted ? "weighted" : "uniform") == "weighted";
         sel.temperature = kv.get_double("random_temp", sel.temperature);
+        auto& f = engine.features;
+        f.rfp = kv.get_bool("prune_rfp", f.rfp);
+        f.iir = kv.get_bool("prune_iir", f.iir);
+        f.lmp = kv.get_bool("prune_lmp", f.lmp);
+        f.futility = kv.get_bool("prune_futility", f.futility);
+        f.see_prune = kv.get_bool("prune_see", f.see_prune);
         return true;
     }
 
@@ -84,6 +90,12 @@ struct Settings {
         kv.set("random_candidates", sel.random_max_candidates);
         kv.set("random_mode", std::string(sel.weighted ? "weighted" : "uniform"));
         kv.set("random_temp", sel.temperature);
+        const auto& f = engine.features;
+        kv.set("prune_rfp", f.rfp);
+        kv.set("prune_iir", f.iir);
+        kv.set("prune_lmp", f.lmp);
+        kv.set("prune_futility", f.futility);
+        kv.set("prune_see", f.see_prune);
         return kv.save(path, "Dolus 3.0 설정");
     }
 
@@ -115,6 +127,10 @@ struct Settings {
                 if (value != "uniform" && value != "weighted") throw std::invalid_argument("uniform|weighted");
                 engine.selection.weighted = value == "weighted";
             } else if (key == "random_temp") engine.selection.temperature = std::max(0.01, std::stod(value));
+            else if (key.rfind("prune_", 0) == 0) {  // [Phase 2] 가지치기 스위치 (rfp, iir, lmp, futility, see)
+                if (!engine.features.set_phase2(key.substr(6), value == "true" || value == "on" || value == "1"))
+                    throw std::invalid_argument("prune_rfp|prune_iir|prune_lmp|prune_futility|prune_see");
+            }
             else throw std::invalid_argument("알 수 없는 키");
         } catch (const std::exception& e) {
             if (err) *err = e.what();
@@ -122,6 +138,8 @@ struct Settings {
         }
         return true;
     }
+
+    static const char* onoff(bool b) { return b ? "true" : "false"; }
 
     void print(std::ostream& out) const {
         out << "eval_mode      " << eval::eval_mode_name(engine.eval_mode) << "\n"
@@ -140,7 +158,12 @@ struct Settings {
             << "random_until_ply " << engine.selection.random_until_ply << " (0 = 항상)\n"
             << "random_candidates " << engine.selection.random_max_candidates << "\n"
             << "random_mode    " << (engine.selection.weighted ? "weighted" : "uniform") << "\n"
-            << "random_temp    " << engine.selection.temperature << "\n";
+            << "random_temp    " << engine.selection.temperature << "\n"
+            << "prune_rfp      " << onoff(engine.features.rfp) << "   ([Phase 2] 가지치기 스위치)\n"
+            << "prune_iir      " << onoff(engine.features.iir) << "\n"
+            << "prune_lmp      " << onoff(engine.features.lmp) << "\n"
+            << "prune_futility " << onoff(engine.features.futility) << "\n"
+            << "prune_see      " << onoff(engine.features.see_prune) << "\n";
     }
 };
 

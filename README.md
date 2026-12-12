@@ -4,9 +4,9 @@
 NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합니다.
 
 - 기획서: [docs/DESIGN.md](docs/DESIGN.md)
-- 현재 단계: **M9 완료** (NNUE 학습 모드 B: 얕은 탐색 자기대국 → 학습 → 게이트(SPRT)로 best 채택; Chess960 규칙 지원(FEN·캐슬링·perft960); NNUE 학습 모드 A: 무작위 포지션·Chess960 시작 배치 자기대국 → 학습 → 양자화, 중단·재개 비트 일치; NNUE 추론: 증분·지연 갱신 accumulator, 루트 캐시, 양자화 int16, 망 파일 입출력·체크섬, AVX2/NEON; Lazy SMP 멀티쓰레드 탐색, 근사 최선수 랜덤 선택, 보드·수 생성·perft, 표기법·대국 규칙·PGN, 탐색 v2(Aspiration·NMP+검증·LMR·히스토리·단계식 수 정렬·체크 연장), HCE, 대국·분석 CLI, 벤치·엔진 대국 SPRT). `train` 으로 망을 학습한 뒤 `net runs/<name>/nets/best.nnue` 로 불러 NNUE 모드로 둡니다(또는 `set eval_mode hce`). 평가값은 엔진 내부에서 차례 기준이고 화면에는 백 기준으로 표시합니다.
+- 현재 단계: **M10 완료** (UCI 프로토콜(GUI 연결, UCI_Chess960), 대국 종료 시 수순 출력, [Phase 2] 가지치기 실험; NNUE 학습 모드 B: 얕은 탐색 자기대국 → 학습 → 게이트(SPRT)로 best 채택; Chess960 규칙 지원(FEN·캐슬링·perft960); NNUE 학습 모드 A: 무작위 포지션·Chess960 시작 배치 자기대국 → 학습 → 양자화, 중단·재개 비트 일치; NNUE 추론: 증분·지연 갱신 accumulator, 루트 캐시, 양자화 int16, 망 파일 입출력·체크섬, AVX2/NEON; Lazy SMP 멀티쓰레드 탐색, 근사 최선수 랜덤 선택, 보드·수 생성·perft, 표기법·대국 규칙·PGN, 탐색 v2(Aspiration·NMP+검증·LMR·히스토리·단계식 수 정렬·체크 연장), HCE, 대국·분석 CLI, 벤치·엔진 대국 SPRT). `train` 으로 망을 학습한 뒤 `net runs/<name>/nets/best.nnue` 로 불러 NNUE 모드로 둡니다(또는 `set eval_mode hce`). 평가값은 엔진 내부에서 차례 기준이고 화면에는 백 기준으로 표시합니다.
 
-## 실행 (M9)
+## 실행 (M10)
 ```
 ./dolus3                          # 대화형. NNUE 망이 생길 때까지 먼저 `set eval_mode hce`, `save`
                                   #   → play / analyze / analyze fen <FEN>
@@ -24,10 +24,18 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ./dolus3 train start b1 threads 4 # 자기대국 → 학습 → (2세대마다) 게이트, 합격한 망만 runs/b1/nets/best.nnue
 ./dolus3 test match nnue:runs/b1/nets/best.nnue nnue:runs/a1/nets/best.nnue games 400 nodes 5000 conc 4 960 on sprt 0 10
 ./dolus3 test match v2 v1 games 400 time 50 conc 4 sprt 0 10   # 탐색 v2 대 v1 SPRT
+./dolus3 uci                      # UCI 모드 (GUI 엔진 등록 시 실행 파일만 지정하면 자동으로 UCI 로 동작)
+./dolus3 test uci                 # UCI 자기 시험
+./dolus3 test match v2+rfp v2 games 800 time 20 conc 4 adj on sprt 0 10   # Phase 2 기법 SPRT
 ./dolus3 test perft 5             # 시작 포지션 perft
 ./dolus3 test divide 3 <FEN>      # 수별 perft
 ./dolus3                          # 대화형: help, test ..., quit
 ```
+
+## GUI 연결 (UCI)
+- Cute Chess, Arena, 모바일 체스 GUI 등에 실행 파일(`dolus3`)을 UCI 엔진으로 등록합니다. 별도 인자는 필요 없습니다(표준 입력이 터미널이 아니면 배너 없이 시작하고 `uci`에 응답).
+- 망: GUI 옵션 `EvalFile`에 `.nnue` 경로를 지정합니다(기본값은 `dolus.cfg`의 `net_path`). 망이 없으면 `info string` 경고 후 HCE로 둡니다.
+- Chess960은 GUI가 `UCI_Chess960`을 켜면 캐슬을 "킹 → 룩 칸"으로 주고받습니다.
 
 ## 빌드
 - Cxxdroid: `src/main.cpp`를 열고 플래그 `-O3 -std=c++17 -pthread`로 실행합니다.

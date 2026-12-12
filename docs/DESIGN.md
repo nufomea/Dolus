@@ -834,12 +834,20 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 - `new random`: 학습과 같은 분포(무작위 포지션 70% + Chess960 배치·8수 30%)의 시작 포지션.
 
 ### 7.3 UCI
+- 진입: 메뉴에서 `uci` 또는 `./dolus3 uci`. GUI가 실행하면 표준 입력이 터미널이 아니므로 시작 배너와 `dolus>` 프롬프트를 내보내지 않습니다. 그래서 GUI가 보낸 첫 `uci`에 바로 응답합니다(v1.1).
 - `uci` 응답: `id name Dolus 3.0`, 옵션 목록:
-  - `Hash`, `Threads`, `EvalFile`, `EvalMode`(nnue/hce/hybrid), `HceWeight`(0~100, %)
+  - `Hash`(1~4096MB), `Threads`(1~256), `EvalFile`, `EvalMode`(nnue/hce/hybrid), `HceWeight`(0~100, %)
   - `RandomMargin`, `RandomPlies`, `KeepTT`, `ClearHash`(button)
-- 지원 명령: `isready`, `ucinewgame`, `position startpos|fen … moves …`, `go`(wtime/btime/winc/binc/movestogo/depth/nodes/movetime/infinite), `stop`, `quit`
-- `go infinite`는 규약대로 `stop`까지 탐색합니다(메이트를 찾아도 중단하지 않음, `stop_on_mate=false`).
-- `info` 출력: `depth seldepth score cp|mate nodes nps time hashfull pv`. UCI 규약에 따라 점수는 **차례 기준**으로 변환합니다.
+  - `Move Overhead`(ms, 기본 20): 시계 대국에서 남겨 둘 입출력 지연 여유
+  - `UCI_Chess960`: 켜면 캐슬 수를 "킹 → 자기 룩 칸"(예: `g1h1`)으로 내보냅니다. 입력은 켜짐과 무관하게 두 표기를 모두 받습니다.
+  - 옵션 초깃값은 `dolus.cfg`에서 읽고, `setoption`은 그 세션에만 적용합니다(저장하지 않음).
+- 지원 명령: `isready`, `ucinewgame`, `position startpos|fen … moves …`, `go`(wtime/btime/winc/binc/movestogo/depth/nodes/movetime/infinite), `stop`, `quit`, 디버그 `d`(현재 FEN). `ponder`·`searchmoves`는 무시하고 일반 탐색합니다.
+- 탐색은 별도 쓰레드에서 돌립니다. 탐색 중에도 `isready`(즉시 `readyok`), `stop`, `quit`에 응답합니다.
+- 제한 없는 `go`와 `go infinite`는 규약대로 `stop`까지 탐색합니다. 메이트를 찾아도 중단하지 않고(`stop_on_mate=false`), 탐색이 먼저 끝나도 `stop`을 받을 때까지 `bestmove`를 보내지 않습니다.
+- `info` 출력: `depth seldepth score cp|mate [lowerbound|upperbound] nodes nps hashfull time pv`. 점수는 **차례 기준**입니다. `bestmove`에는 PV 둘째 수를 `ponder`로 붙입니다.
+- **망이 없을 때(v1.1 확정)**: `EvalMode`가 nnue/hybrid인데 망이 없거나 읽지 못하면, UCI에서만 `info string`으로 알린 뒤 HCE로 탐색합니다. GUI 대국이 깨지지 않게 하기 위해서입니다. 대화형 CLI는 결정 사항 10번대로 탐색을 거부합니다.
+- 종료: 입력 쓰레드가 표준 입력을 읽는 중에 `quit`하면 일반 종료가 stdio 정리에서 멈출 수 있습니다. 그래서 출력을 비운 뒤 `_Exit`로 바로 끝냅니다.
+- 검증: `test uci`(그리고 `test all`)가 명령 시나리오 11개를 돌려 기대 출력을 확인합니다. 시나리오는 uciok, readyok, 메이트 점수, 표준·Chess960 캐슬 표기, 시계 대국, 망 없음 대체, infinite/stop입니다.
 
 ### 7.4 학습 명령 (`train …`)
 | 명령 | 기능 |

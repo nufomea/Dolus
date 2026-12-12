@@ -318,6 +318,10 @@ private:
             report_end();
             return true;
         }
+        if (c == "save") {  // 세션에서 바꾼 제한·엔진 옵션을 dolus.cfg 에 저장
+            std::cout << (settings_.save() ? "저장: " : "저장 실패: ") << settings_.path << "\n";
+            return true;
+        }
         if (c == "movelist" || c == "line") {
             print_move_list();
             return true;
@@ -553,7 +557,7 @@ private:
         std::cout <<
             "대국/분석 명령\n"
             "  e2e4, e7e8q, Nf3, O-O       수 입력 (UCI 좌표 또는 SAN)\n"
-            "  new [w|b|both|none] [fen <FEN>]  새 대국 (엔진 담당 색)\n"
+            "  new [w|b|both|none] [fen <FEN> | random]  새 대국 (엔진 담당 색; random = 학습 분포 시작 포지션)\n"
             "  go                          엔진이 대신 두기 (현재 차례)\n"
             "  hint                        최선수 제안 (두지 않음)\n"
             "  swap                        엔진과 사람의 색 교체\n"
@@ -568,7 +572,7 @@ private:
             "  stats [live on|off]         마지막 탐색 통계 / 실시간 반복 정보\n"
             "  history                     수별 평가치 이력\n"
             "  eval                        HCE 카테고리 분해 + 현재 모드 평가\n"
-            "  board, moves, fen, pgn [file], movelist(수순), clearhash, quit\n";
+            "  board, moves, fen, pgn [file], movelist(수순), clearhash, save(설정 저장), quit\n";
     }
 
     search::Engine& engine_;

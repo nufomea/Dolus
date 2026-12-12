@@ -494,6 +494,11 @@ private:
         if (!inCheck) staticEval = ttEval != VALUE_NONE ? ttEval : eval::evaluate(pos_, eval_);
         ss.staticEval = staticEval;
 
+        // [Phase 2] Reverse futility pruning
+        if (feat_.rfp && !pvNode && !inCheck && depth <= 6 && std::abs(beta) < MATE_IN_MAX_PLY
+            && staticEval - 80 * depth >= beta)
+            return staticEval;
+
         // Null Move + 검증 탐색 (추크츠방 방지)
         if (feat_.null_move && !pvNode && !inCheck && depth >= 3 && staticEval >= beta && ply >= nmpMinPly_
             && ss_[ply - 1].currentMove != MOVE_NULL && pos_.non_pawn_material(us) > 0 && std::abs(beta) < MATE_IN_MAX_PLY) {
@@ -521,6 +526,9 @@ private:
             }
         }
 
+        // [Phase 2] IIR: TT 수가 없으면 한 단계 얕게
+        if (feat_.iir && depth >= 4 && ttMove == MOVE_NONE) --depth;
+
         Move counter = MOVE_NONE;
         if (feat_.history) {
             const Move prev = ss_[ply - 1].currentMove;
@@ -534,11 +542,29 @@ private:
         Value best = -VALUE_INF;
         Move bestMove = MOVE_NONE;
 
-        for (Move m; (m = mp.next_move()) != MOVE_NONE;) {
+        bool skipQuiets = false;
+        const bool prune = !inCheck && (feat_.lmp || feat_.futility || feat_.see_prune);
+        for (Move m; (m = mp.next_move(skipQuiets)) != MOVE_NONE;) {
             if (!pos_.is_legal(m)) continue;
-            ++moveCount;
             const bool givesCheck = pos_.gives_check(m);
             const bool tactical = is_tactical(m);
+            // [Phase 2] 낮은 깊이 가지치기: 이미 메이트가 아닌 수가 하나 있을 때만
+            if (prune && moveCount > 0 && best > -MATE_IN_MAX_PLY) {
+                if (!tactical && !givesCheck) {
+                    if (feat_.lmp && !pvNode && depth <= 8 && moveCount >= 3 + depth * depth) {
+                        skipQuiets = true;
+                        continue;
+                    }
+                    if (feat_.futility && depth <= 6 && staticEval + 100 + 100 * depth <= alpha) {
+                        skipQuiets = true;
+                        continue;
+                    }
+                    if (feat_.see_prune && depth <= 6 && !pos_.see_ge(m, -50 * depth)) continue;
+                } else if (feat_.see_prune && depth <= 6 && !givesCheck && !pos_.see_ge(m, -100 * depth)) {
+                    continue;
+                }
+            }
+            ++moveCount;
             const Piece moved = pos_.piece_on(from_sq(m));
             const PieceType captured = is_capture(m) ? (is_ep(m) ? PAWN : type_of(pos_.piece_on(to_sq(m)))) : NO_PIECE_TYPE;
             const bool seeOk = (feat_.check_ext && givesCheck) || (feat_.lmr && tactical) ? pos_.see_ge(m, 0) : true;
