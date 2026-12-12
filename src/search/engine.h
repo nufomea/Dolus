@@ -48,12 +48,16 @@ public:
 
     bool ready(std::string* why = nullptr) const { return eval::eval_ready(worker_->eval_context(), why); }
 
+    // 새 대국: 히스토리·킬러는 항상 비우고, TT 는 keep_tt 가 꺼져 있을 때만 비운다
     void new_game() {
+        worker_->clear_history();
         if (!opt_.keep_tt) clear_hash();
     }
+    // TT·평가 캐시·히스토리 모두 비움 (벤치 결정성)
     void clear_hash() {
         tt_.clear();
         worker_->eval_context().clear();
+        worker_->clear_history();
     }
     int hashfull() const { return tt_.hashfull(); }
 
@@ -72,6 +76,7 @@ private:
         eval::EvalContext& ctx = worker_->eval_context();
         ctx.mode = opt_.eval_mode;
         ctx.hce_weight = opt_.hce_weight;
+        worker_->set_features(opt_.features);
     }
 
     EngineOptions opt_;

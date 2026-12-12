@@ -36,8 +36,11 @@ inline void print_test_help(std::ostream& out) {
     out << "test perft <깊이> [FEN]      현재(또는 지정) 포지션 perft\n"
            "test divide <깊이> [FEN]     수별 perft\n"
            "test perft-suite [최대깊이]  data/perft_suite.epd 검증\n"
-           "test unit [그룹]             단위 테스트 (core, movegen, rules, perft)\n"
-           "test all                     perft-suite + unit\n";
+           "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, search, perft)\n"
+           "test bench [깊이]            고정 포지션 벤치 (노드 서명, NPS)\n"
+           "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n"
+           "                             엔진 대국 (A·B 프리셋: v1 = M3 탐색, v2 = 현재 탐색). 평가는 HCE\n"
+           "test all                     perft-suite + unit + bench 서명\n";
 }
 
 // args[0] == "test"
@@ -77,11 +80,72 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
     }
     if (cmd == "unit")
         return run_unit_tests(args.size() > 2 ? args[2] : "", out) == 0 ? 0 : 1;
+    if (cmd == "bench") {
+        const int depth = args.size() > 2 ? std::stoi(args[2]) : BenchDepth;
+        const BenchResult br = run_bench(depth, data_path("bench.epd"), out);
+        if (!br.ok) return 1;
+        if (depth == BenchDepth && BenchSignature != 0 && br.nodes != BenchSignature) {
+            out << "서명 불일치: 기준 " << BenchSignature << " (탐색·평가가 바뀌었으면 BenchSignature 갱신)\n";
+            return 1;
+        }
+        return 0;
+    }
+    if (cmd == "match") {
+        auto preset = [](const std::string& name, search::EngineOptions& o) {
+            o.eval_mode = eval::EvalMode::HCE;
+            o.hash_mb = 16;
+            if (name == "v1") o.features = search::SearchFeatures::v1();
+            else if (name == "v2") o.features = search::SearchFeatures();
+            else return false;
+            return true;
+        };
+        game::MatchConfig cfg;
+        if (args.size() < 4 || !preset(args[2], cfg.a) || !preset(args[3], cfg.b)) {
+            out << "사용법: test match <v1|v2> <v1|v2> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n";
+            return 1;
+        }
+        cfg.nameA = args[2];
+        cfg.nameB = args[3];
+        cfg.limits.time_ms = 100;
+        for (size_t i = 4; i + 1 < args.size(); i += 2) {
+            const std::string& k = args[i];
+            if (k == "games") cfg.games = std::stoi(args[i + 1]);
+            else if (k == "time") cfg.limits.time_ms = std::stoll(args[i + 1]);
+            else if (k == "nodes") { cfg.limits.nodes = std::stoull(args[i + 1]); cfg.limits.time_ms = 0; }
+            else if (k == "conc") cfg.concurrency = std::stoi(args[i + 1]);
+            else if (k == "seed") cfg.seed = std::stoull(args[i + 1]);
+            else if (k == "sprt" && i + 2 < args.size()) {
+                cfg.sprt = true;
+                cfg.sprt_params.elo0 = std::stod(args[i + 1]);
+                cfg.sprt_params.elo1 = std::stod(args[i + 2]);
+                ++i;
+            }
+        }
+        out << cfg.nameA << " 대 " << cfg.nameB << ": 최대 " << cfg.games << "판, 수당 "
+            << (cfg.limits.nodes ? std::to_string(cfg.limits.nodes) + " 노드" : std::to_string(cfg.limits.time_ms) + " ms")
+            << ", 동시 " << cfg.concurrency << "\n";
+        auto report = [&](const game::SprtState& st) {
+            char buf[200];
+            std::snprintf(buf, sizeof(buf), "+%d =%d -%d  (%d판)  Elo %+.1f  LLR %.2f [%.2f, %.2f]", st.w, st.d, st.l,
+                          st.games(), st.elo(), st.llr(), st.lower(), st.upper());
+            return std::string(buf);
+        };
+        const game::SprtState st = game::run_match(cfg, [&](const game::MatchProgress& p) {
+            out << "  " << report(p.state) << "  " << p.last_game << "\n" << std::flush;
+        });
+        out << "결과: " << report(st);
+        if (cfg.sprt) out << "  → " << (st.decide() > 0 ? "H1 채택 (A가 더 강함)" : st.decide() < 0 ? "H0 채택" : "판정 없음");
+        out << "\n";
+        return 0;
+    }
     if (cmd == "all") {
         const bool a = run_perft_suite(data_path("perft_suite.epd"), 0, out);
         const bool b = run_unit_tests("", out) == 0;
-        out << "test all: " << (a && b ? "전부 통과" : "실패 있음") << "\n";
-        return a && b ? 0 : 1;
+        const BenchResult br = run_bench(BenchDepth, data_path("bench.epd"), out, false);
+        const bool c = br.ok && (BenchSignature == 0 || br.nodes == BenchSignature);
+        if (br.ok && !c) out << "벤치 서명 불일치: 기준 " << BenchSignature << "\n";
+        out << "test all: " << (a && b && c ? "전부 통과" : "실패 있음") << "\n";
+        return a && b && c ? 0 : 1;
     }
     out << "알 수 없는 테스트 명령: " << cmd << "\n";
     print_test_help(out);

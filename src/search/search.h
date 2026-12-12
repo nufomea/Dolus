@@ -19,6 +19,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -59,14 +60,41 @@ struct SearchResult {
 using IterCallback = std::function<void(const IterationInfo&)>;
 using StopPoll = std::function<bool()>;  // 외부 중단 요청 (예: 사용자 "stop" 입력)
 
-// 단일 쓰레드 탐색기 (M3 v1: Negamax + Alpha-Beta(PVS) + QS + TT + IDS)
-// M5 에서 Aspiration, Null Move(검증), LMR, 단계식 MovePicker, 히스토리가 추가된다.
+// ply 별 탐색 스택
+struct StackEntry {
+    Move currentMove = MOVE_NONE;
+    Piece movedPiece = NO_PIECE;
+    Value staticEval = VALUE_NONE;
+};
+
+// LMR 감소량 표: lmr[d][m] = 0.75 + ln(d)·ln(m)/2.25 (DESIGN §4.2)
+struct LmrTable {
+    int8_t r[64][64] = {};
+    LmrTable() {
+        for (int d = 1; d < 64; ++d)
+            for (int m = 1; m < 64; ++m) r[d][m] = int8_t(0.75 + std::log(double(d)) * std::log(double(m)) / 2.25);
+    }
+    int get(int d, int m) const { return r[std::min(d, 63)][std::min(m, 63)]; }
+};
+inline const LmrTable lmrTable;
+
+// 단일 쓰레드 탐색기 (M5 v2)
+// IDS + Aspiration, PVS Negamax, NMP(+검증), LMR, 체크 연장, 단계식 MovePicker, 킬러·히스토리·카운터무브, QS.
+// 기법마다 SearchFeatures 스위치가 있어 v1(모두 끔)과 비교할 수 있다.
 class Worker {
 public:
-    explicit Worker(TranspositionTable& tt) : tt_(tt) {}
+    explicit Worker(TranspositionTable& tt) : tt_(tt) { clear_history(); }
 
     eval::EvalContext& eval_context() { return eval_; }
     void request_stop() { stop_.store(true, std::memory_order_relaxed); }
+    void set_features(const SearchFeatures& f) { feat_ = f; }
+    const SearchFeatures& features() const { return feat_; }
+
+    // 새 대국·해시 비우기 때 호출 (결정적 벤치를 위해서도 필요)
+    void clear_history() {
+        hist_.clear();
+        for (auto& k : killers_) k[0] = k[1] = MOVE_NONE;
+    }
 
     // startFen 에서 moves 를 둔 포지션을 탐색한다 (반복 판정을 위해 전체 기록을 재생)
     SearchResult search(const std::string& startFen, const std::vector<Move>& moves, const SearchLimits& limits,
@@ -77,6 +105,7 @@ public:
         limits_ = limits;
         poll_ = poll;
         nodes_ = 0;
+        nmpMinPly_ = 0;
         for (auto& k : killers_) k[0] = k[1] = MOVE_NONE;
 
         history_.clear();
@@ -107,21 +136,24 @@ public:
         tt_.new_search();
         sw_.start();
 
-        // 루트 수 (MVV-LVA 로 초기 정렬)
+        // 루트 수: 첫 반복 전에는 MovePicker 순서(TT 수 → 캡처 → …)를 그대로 쓴다
         rootMoves_.clear();
-        std::vector<ExtMove> ordered;
-        for (const ExtMove& em : MoveList<LEGAL>(pos_)) ordered.push_back({em.move, score_move(em.move, MOVE_NONE, 0)});
-        std::stable_sort(ordered.begin(), ordered.end(), [](const ExtMove& a, const ExtMove& b) { return a.score > b.score; });
-        for (const ExtMove& em : ordered) {
-            RootMove rm;
-            rm.move = em.move;
-            rm.pv = {em.move};
-            rootMoves_.push_back(rm);
+        {
+            bool found;
+            TTEntry* tte = tt_.probe(pos_.key(), found);
+            MovePicker mp(pos_, found ? tte->move() : MOVE_NONE, hist_ptr(), MOVE_NONE, MOVE_NONE, MOVE_NONE);
+            for (Move m; (m = mp.next_move()) != MOVE_NONE;) {
+                if (!pos_.is_legal(m)) continue;
+                RootMove rm;
+                rm.move = m;
+                rm.pv = {m};
+                rootMoves_.push_back(rm);
+            }
         }
+        res.stm = pos_.side_to_move();
         if (rootMoves_.empty()) {
             res.best = MOVE_NONE;
             res.score_stm = pos_.checkers() ? -VALUE_MATE : VALUE_DRAW;
-            res.stm = pos_.side_to_move();
             res.stats = stats_;
             return res;
         }
@@ -133,7 +165,6 @@ public:
         res.ponder = best.pv.size() > 1 ? best.pv[1] : MOVE_NONE;
         res.score_stm = best.score == -VALUE_INF ? best.prevScore : best.score;
         if (res.score_stm == -VALUE_INF) res.score_stm = 0;
-        res.stm = pos_.side_to_move();
         stats_.nodes = nodes_;
         stats_.time_ms = sw_.elapsed_ms();
         res.last = stats_.iterations.empty() ? IterationInfo{} : stats_.iterations.back();
@@ -142,7 +173,9 @@ public:
     }
 
 private:
-    // ------------------------------------------------------------ IDS
+    const HistoryTables* hist_ptr() const { return feat_.history ? &hist_ : nullptr; }
+
+    // ------------------------------------------------------------ IDS + Aspiration
     void iterative_deepening(const IterCallback& onIter) {
         const int maxDepth = limits_.depth > 0 ? std::min(limits_.depth, MAX_PLY - 1) : MAX_PLY - 1;
         int64_t lastIterMs = 0;
@@ -151,60 +184,60 @@ private:
         for (int depth = 1; depth <= maxDepth; ++depth) {
             const int64_t iterStart = sw_.elapsed_ms();
             rootDepth_ = depth;
+            const Move prevBestMove = rootMoves_[0].move;
             for (RootMove& rm : rootMoves_) {
                 rm.prevScore = rm.score;
-                rm.score = -VALUE_INF;
+                rm.nodes = 0;
+            }
+            const Value prevBest = rootMoves_[0].prevScore;
+
+            Value alpha = -VALUE_INF, beta = VALUE_INF, delta = 25;
+            if (feat_.aspiration && depth >= 4 && haveCompleted && std::abs(prevBest) < MATE_IN_MAX_PLY) {
+                alpha = std::max(prevBest - delta, -VALUE_INF);
+                beta = std::min(prevBest + delta, VALUE_INF);
             }
 
-            Value alpha = -VALUE_INF;
-            const Value beta = VALUE_INF;
-            int completed = 0;
-            for (size_t i = 0; i < rootMoves_.size(); ++i) {
-                RootMove& rm = rootMoves_[i];
-                const uint64_t nodesBefore = nodes_;
-                pos_.do_move(rm.move, sst_[0]);
-                Value v;
-                if (i == 0) {
-                    v = -negamax(-beta, -alpha, depth - 1, 1, true);
-                } else {
-                    v = -negamax(-alpha - 1, -alpha, depth - 1, 1, false);
-                    if (v > alpha && !stopped()) v = -negamax(-beta, -alpha, depth - 1, 1, true);
-                }
-                pos_.undo_move(rm.move);
-                rm.nodes = nodes_ - nodesBefore;
+            Value v = 0;
+            while (true) {
+                for (RootMove& rm : rootMoves_) rm.score = -VALUE_INF;
+                v = root_search(alpha, beta, depth);
                 if (stopped()) break;
-                ++completed;
-                if (i == 0 || v > alpha) {
-                    rm.score = v;
-                    rm.pv.assign(1, rm.move);
-                    for (int k = 1; k < pvLen_[1]; ++k) rm.pv.push_back(pv_[1][k]);
-                    alpha = v;
+                if (v <= alpha && alpha > -VALUE_INF) {         // fail low: 아래쪽을 넓힌다
+                    ++stats_.asp_fail_low;
+                    delta += delta;
+                    alpha = delta > 1000 ? -VALUE_INF : std::max(v - delta, -VALUE_INF);
+                } else if (v >= beta && beta < VALUE_INF) {    // fail high: 위쪽을 넓힌다
+                    ++stats_.asp_fail_high;
+                    delta += delta;
+                    beta = delta > 1000 ? VALUE_INF : std::min(v + delta, VALUE_INF);
                 } else {
-                    rm.score = -VALUE_INF;  // 최선이 아님 (상한만 앎)
+                    break;
                 }
             }
 
             if (stopped()) {
-                // 중단된 반복: 완료된 수 중 이전 최선보다 좋은 것이 있으면 채택
-                if (haveCompleted && completed > 0) {
-                    auto it = std::max_element(rootMoves_.begin(), rootMoves_.begin() + completed,
-                                               [](const RootMove& a, const RootMove& b) { return a.score < b.score; });
-                    if (it->score > rootMoves_[0].prevScore && it->score != -VALUE_INF) {
-                        std::rotate(rootMoves_.begin(), it, it + 1);
-                    } else {
-                        restore_prev_scores();
-                    }
+                // 중단된 반복: 이번 반복에서 점수가 나온 수가 이전 최선보다 좋으면 채택, 아니면 이전 최선 유지
+                auto it = std::max_element(rootMoves_.begin(), rootMoves_.end(),
+                                           [](const RootMove& a, const RootMove& b) { return a.score < b.score; });
+                if (haveCompleted && it->score != -VALUE_INF && it->score > prevBest) {
+                    std::rotate(rootMoves_.begin(), it, it + 1);
+                    const Value sc = rootMoves_[0].score;
+                    for (RootMove& rm : rootMoves_) rm.score = rm.prevScore;
+                    rootMoves_[0].score = sc;
                 } else {
-                    restore_prev_scores();
+                    auto pb = std::find_if(rootMoves_.begin(), rootMoves_.end(),
+                                           [&](const RootMove& r) { return r.move == prevBestMove; });
+                    std::rotate(rootMoves_.begin(), pb, pb + 1);
+                    for (RootMove& rm : rootMoves_) rm.score = rm.prevScore;
+                    if (!haveCompleted) rootMoves_[0].score = 0;  // 깊이 1 도 못 끝냄: 정렬된 첫 수
                 }
-                if (!haveCompleted)  // 깊이 1조차 끝나지 않음: 정렬된 첫 수를 그대로 둔다
-                    rootMoves_[0].score = 0;
                 break;
             }
 
-            // 완료: 점수 순으로 정렬 (최선이 맨 앞)
-            std::stable_sort(rootMoves_.begin(), rootMoves_.end(),
-                             [](const RootMove& a, const RootMove& b) { return a.score > b.score; });
+            // 완료: 점수 순, 같으면 서브트리 노드 수 순 (최선이 맨 앞)
+            std::stable_sort(rootMoves_.begin(), rootMoves_.end(), [](const RootMove& a, const RootMove& b) {
+                return a.score != b.score ? a.score > b.score : a.nodes > b.nodes;
+            });
             haveCompleted = true;
             lastIterMs = sw_.elapsed_ms() - iterStart;
 
@@ -231,16 +264,44 @@ private:
                 break;
             if (!limits_.infinite && !tm_.should_start_next(lastIterMs)) break;
         }
-        // infinite 분석은 외부 stop 까지 대기 없이 바로 끝난다 (최대 깊이 도달 시)
     }
 
-    void restore_prev_scores() {
-        for (RootMove& rm : rootMoves_)
-            if (rm.score == -VALUE_INF) rm.score = rm.prevScore;
-        // 이전 반복 순서(최선 우선)를 유지하기 위해 prevScore 기준 재정렬
-        std::stable_sort(rootMoves_.begin(), rootMoves_.end(),
-                         [](const RootMove& a, const RootMove& b) { return a.prevScore > b.prevScore; });
-        for (RootMove& rm : rootMoves_) rm.score = rm.prevScore;
+    // 루트 PVS. fail high 이면 그 수를 맨 앞으로 옮기고 곧바로 반환한다.
+    Value root_search(Value alpha, Value beta, int depth) {
+        Value best = -VALUE_INF;
+        for (size_t i = 0; i < rootMoves_.size(); ++i) {
+            RootMove& rm = rootMoves_[i];
+            const uint64_t nodesBefore = nodes_;
+            const Move m = rm.move;
+            const bool givesCheck = pos_.gives_check(m);
+            const int ext = (feat_.check_ext && givesCheck && pos_.see_ge(m, 0)) ? 1 : 0;
+            ss_[0].currentMove = m;
+            ss_[0].movedPiece = pos_.piece_on(from_sq(m));
+            pos_.do_move(m, sst_[0]);
+            Value v;
+            if (i == 0) {
+                v = -negamax(-beta, -alpha, depth - 1 + ext, 1, true, false);
+            } else {
+                v = -negamax(-alpha - 1, -alpha, depth - 1 + ext, 1, false, true);
+                if (v > alpha && v < beta && !stopped()) v = -negamax(-beta, -alpha, depth - 1 + ext, 1, true, false);
+            }
+            pos_.undo_move(m);
+            rm.nodes += nodes_ - nodesBefore;
+            if (stopped()) return best;
+
+            if (i == 0 || v > alpha) {
+                rm.score = v;
+                rm.pv.assign(1, m);
+                for (int k = 1; k < pvLen_[1]; ++k) rm.pv.push_back(pv_[1][k]);
+            }
+            if (v > best) best = v;
+            if (v >= beta) {
+                std::rotate(rootMoves_.begin(), rootMoves_.begin() + i, rootMoves_.begin() + i + 1);
+                return v;
+            }
+            if (v > alpha) alpha = v;
+        }
+        return best;
     }
 
     bool stopped() const { return stop_.load(std::memory_order_relaxed); }
@@ -258,44 +319,47 @@ private:
         }
     }
 
-    // ------------------------------------------------------------ 수 정렬 (M3 단순판, M5 에서 movepick.h 로 교체)
-    int score_move(Move m, Move ttMove, int ply) const {
-        if (m == ttMove) return 1 << 30;
-        if (is_capture(m) || is_promotion(m)) {
-            const PieceType victim = is_ep(m) ? PAWN : type_of(pos_.piece_on(to_sq(m)));
-            const PieceType attacker = type_of(pos_.piece_on(from_sq(m)));
-            int s = (1 << 24) + PieceValue[victim] * 16 - PieceValue[attacker] / 16;
-            if (is_promotion(m)) s += PieceValue[promotion_type(m)] * 8;
-            return s;
-        }
-        if (ply < MAX_PLY) {
-            if (m == killers_[ply][0]) return 1 << 22;
-            if (m == killers_[ply][1]) return (1 << 22) - 1;
-        }
-        return 0;
-    }
-
-    static ExtMove* pick_best(ExtMove* begin, ExtMove* end) {
-        ExtMove* best = begin;
-        for (ExtMove* it = begin + 1; it < end; ++it)
-            if (it->score > best->score) best = it;
-        std::swap(*begin, *best);
-        return begin;
-    }
-
     void update_pv(int ply, Move m) {
         pv_[ply][ply] = m;
         for (int k = ply + 1; k < pvLen_[ply + 1]; ++k) pv_[ply][k] = pv_[ply + 1][k];
         pvLen_[ply] = std::max(pvLen_[ply + 1], ply + 1);
     }
 
-    // ------------------------------------------------------------ 주 탐색
-    Value negamax(Value alpha, Value beta, Depth depth, int ply, bool pvNode) {
+    // 컷을 낸 수 보상, 먼저 시도한 수 감점
+    struct TriedCapture {
+        Piece moved;
+        Square to;
+        PieceType captured;
+    };
+    void update_histories(int ply, Move best, Piece bestPiece, PieceType bestCaptured, int depth,
+                          const Move* quiets, int nq, const TriedCapture* caps, int nc) {
+        const Color us = pos_.side_to_move();
+        const int bonus = history_bonus(depth);
+        if (!is_tactical(best)) {
+            if (!is_capture(best) && !is_promotion(best) && killers_[ply][0] != best) {
+                killers_[ply][1] = killers_[ply][0];
+                killers_[ply][0] = best;
+            }
+            if (!feat_.history) return;
+            hist_.butterfly.update(us, best, bonus);
+            for (int i = 0; i < nq; ++i) hist_.butterfly.update(us, quiets[i], -bonus);
+            const Move prev = ss_[ply - 1].currentMove;
+            if (prev != MOVE_NONE && prev != MOVE_NULL) hist_.counter.set(ss_[ply - 1].movedPiece, to_sq(prev), best);
+        } else if (feat_.history) {
+            hist_.capture.update(bestPiece, to_sq(best), bestCaptured, bonus);
+        }
+        if (!feat_.history) return;
+        for (int i = 0; i < nc; ++i) hist_.capture.update(caps[i].moved, caps[i].to, caps[i].captured, -bonus);
+    }
+
+    // ------------------------------------------------------------ 주 탐색 (ply ≥ 1)
+    Value negamax(Value alpha, Value beta, Depth depth, int ply, bool pvNode, bool cutNode) {
         pvLen_[ply] = ply;
         if (depth <= 0) return qsearch(alpha, beta, ply, pvNode);
         count_node(ply);
         if (stopped()) return 0;
-        if (ply >= MAX_PLY - 2) return eval::evaluate(pos_, eval_);
+        const bool inCheck = pos_.checkers();
+        if (ply >= MAX_PLY - 2) return inCheck ? VALUE_DRAW : eval::evaluate(pos_, eval_);
         if (pos_.is_draw(ply)) return VALUE_DRAW;
 
         // mate distance pruning
@@ -308,35 +372,108 @@ private:
         TTEntry* tte = tt_.probe(pos_.key(), found);
         ++stats_.tt_probes;
         Move ttMove = MOVE_NONE;
+        Value ttEval = VALUE_NONE;
         if (found) {
             ++stats_.tt_hits;
             ttMove = tte->move();
-            if (ttMove && (!pos_.is_pseudo_legal(ttMove) || !pos_.is_legal(ttMove))) ttMove = MOVE_NONE;
+            ttEval = tte->eval();
             const Value ttValue = value_from_tt(tte->value(), ply);
             if (!pvNode && tte->depth() >= depth && ttValue != VALUE_NONE
                 && (tte->bound() & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER))) {
                 ++stats_.tt_cuts;
+                // TT 컷을 낸 조용한 수도 킬러·히스토리에 반영
+                if (ttMove && ttValue >= beta && !is_tactical(ttMove) && pos_.is_pseudo_legal(ttMove))
+                    update_histories(ply, ttMove, NO_PIECE, NO_PIECE_TYPE, depth, nullptr, 0, nullptr, 0);
                 return ttValue;
             }
         }
 
-        MoveList<LEGAL> list(pos_);
-        if (list.size() == 0) return pos_.checkers() ? mated_in(ply) : VALUE_DRAW;
-        ExtMove moves[MAX_MOVES];
-        int n = 0;
-        for (const ExtMove& em : list) moves[n++] = {em.move, score_move(em.move, ttMove, ply)};
+        StackEntry& ss = ss_[ply];
+        const Color us = pos_.side_to_move();
+        Value staticEval = VALUE_NONE;
+        if (!inCheck) staticEval = ttEval != VALUE_NONE ? ttEval : eval::evaluate(pos_, eval_);
+        ss.staticEval = staticEval;
 
+        // Null Move + 검증 탐색 (추크츠방 방지)
+        if (feat_.null_move && !pvNode && !inCheck && depth >= 3 && staticEval >= beta && ply >= nmpMinPly_
+            && ss_[ply - 1].currentMove != MOVE_NULL && pos_.non_pawn_material(us) > 0 && std::abs(beta) < MATE_IN_MAX_PLY) {
+            const int R = 3 + depth / 4 + std::min(3, int(staticEval - beta) / 200);
+            ++stats_.nmp_tries;
+            ss.currentMove = MOVE_NULL;
+            ss.movedPiece = NO_PIECE;
+            pos_.do_null_move(sst_[ply]);
+            Value v = -negamax(-beta, -beta + 1, depth - 1 - R, ply + 1, false, !cutNode);
+            pos_.undo_null_move();
+            if (stopped()) return 0;
+            if (v >= beta) {
+                if (v >= MATE_IN_MAX_PLY) v = beta;  // 증명되지 않은 메이트는 돌려주지 않음
+                // 검증: 같은 노드를 depth-R 로, 그 아래 일부 구간은 NMP 금지
+                const int saved = nmpMinPly_;
+                nmpMinPly_ = ply + std::max(1, 3 * (depth - R) / 4);
+                const Value v2 = negamax(beta - 1, beta, depth - R, ply, false, false);
+                nmpMinPly_ = saved;
+                if (stopped()) return 0;
+                if (v2 >= beta) {
+                    ++stats_.nmp_cuts;
+                    return v;
+                }
+                ++stats_.nmp_verify_fail;
+            }
+        }
+
+        Move counter = MOVE_NONE;
+        if (feat_.history) {
+            const Move prev = ss_[ply - 1].currentMove;
+            if (prev != MOVE_NONE && prev != MOVE_NULL) counter = hist_.counter.get(ss_[ply - 1].movedPiece, to_sq(prev));
+        }
+        MovePicker mp(pos_, ttMove, hist_ptr(), killers_[ply][0], killers_[ply][1], counter);
+
+        Move quietsTried[64];
+        TriedCapture capsTried[32];
+        int nq = 0, nc = 0, moveCount = 0;
         Value best = -VALUE_INF;
         Move bestMove = MOVE_NONE;
-        for (int i = 0; i < n; ++i) {
-            const Move m = pick_best(moves + i, moves + n)->move;
+
+        for (Move m; (m = mp.next_move()) != MOVE_NONE;) {
+            if (!pos_.is_legal(m)) continue;
+            ++moveCount;
+            const bool givesCheck = pos_.gives_check(m);
+            const bool tactical = is_tactical(m);
+            const Piece moved = pos_.piece_on(from_sq(m));
+            const PieceType captured = is_capture(m) ? (is_ep(m) ? PAWN : type_of(pos_.piece_on(to_sq(m)))) : NO_PIECE_TYPE;
+            const bool seeOk = (feat_.check_ext && givesCheck) || (feat_.lmr && tactical) ? pos_.see_ge(m, 0) : true;
+            const int ext = (feat_.check_ext && givesCheck && ply < 2 * rootDepth_ && seeOk) ? 1 : 0;
+            const Depth newDepth = depth - 1 + ext;
+
+            // LMR 감소량 (조용한 수 또는 나쁜 캡처)
+            int r = 0;
+            if (feat_.lmr && depth >= 3 && moveCount > 1 + int(pvNode) && (!tactical || !seeOk)) {
+                r = lmrTable.get(depth, moveCount);
+                r -= int(pvNode);
+                r -= int(givesCheck);
+                r += int(cutNode);
+                if (!tactical && feat_.history) r -= hist_.butterfly.get(us, m) / 8192;
+                r = std::clamp(r, 0, std::max(0, newDepth - 1));
+            }
+
+            ss.currentMove = m;
+            ss.movedPiece = moved;
             pos_.do_move(m, sst_[ply]);
             Value v;
-            if (i == 0) {
-                v = -negamax(-beta, -alpha, depth - 1, ply + 1, pvNode);
+            if (moveCount == 1) {
+                v = -negamax(-beta, -alpha, newDepth, ply + 1, pvNode, pvNode ? false : !cutNode);
             } else {
-                v = -negamax(-alpha - 1, -alpha, depth - 1, ply + 1, false);
-                if (pvNode && v > alpha && v < beta) v = -negamax(-beta, -alpha, depth - 1, ply + 1, true);
+                if (r > 0) {
+                    ++stats_.lmr_count;
+                    v = -negamax(-alpha - 1, -alpha, newDepth - r, ply + 1, false, true);
+                    if (v > alpha && !stopped()) {
+                        ++stats_.lmr_research;
+                        v = -negamax(-alpha - 1, -alpha, newDepth, ply + 1, false, !cutNode);
+                    }
+                } else {
+                    v = -negamax(-alpha - 1, -alpha, newDepth, ply + 1, false, !cutNode);
+                }
+                if (pvNode && v > alpha && v < beta && !stopped()) v = -negamax(-beta, -alpha, newDepth, ply + 1, true, false);
             }
             pos_.undo_move(m);
             if (stopped()) return 0;
@@ -348,20 +485,24 @@ private:
                     if (pvNode) update_pv(ply, m);
                     if (v >= beta) {
                         ++stats_.beta_cutoffs;
-                        if (i == 0) ++stats_.first_move_cutoffs;
-                        if (!is_capture(m) && !is_promotion(m) && killers_[ply][0] != m) {
-                            killers_[ply][1] = killers_[ply][0];
-                            killers_[ply][0] = m;
-                        }
+                        if (moveCount == 1) ++stats_.first_move_cutoffs;
+                        update_histories(ply, m, moved, captured, depth, quietsTried, nq, capsTried, nc);
                         break;
                     }
                     alpha = v;
                 }
             }
+            if (!tactical) {
+                if (nq < 64) quietsTried[nq++] = m;
+            } else if (is_capture(m) && nc < 32) {
+                capsTried[nc++] = {moved, to_sq(m), captured};
+            }
         }
 
+        if (moveCount == 0) return inCheck ? mated_in(ply) : VALUE_DRAW;
+
         const Bound b = best >= beta ? BOUND_LOWER : (pvNode && bestMove) ? BOUND_EXACT : BOUND_UPPER;
-        tte->save(pos_.key(), value_to_tt(best, ply), pvNode, b, depth, bestMove, VALUE_NONE, tt_.generation());
+        tte->save(pos_.key(), value_to_tt(best, ply), pvNode, b, depth, bestMove, staticEval, tt_.generation());
         return best;
     }
 
@@ -391,14 +532,8 @@ private:
             ttEval = tte->eval();
         }
 
-        Value best, staticEval = VALUE_NONE;
-        ExtMove moves[MAX_MOVES];
-        int n = 0;
-        if (inCheck) {
-            best = -VALUE_INF;
-            for (const ExtMove& em : MoveList<LEGAL>(pos_)) moves[n++] = {em.move, score_move(em.move, ttMove, ply)};
-            if (n == 0) return mated_in(ply);
-        } else {
+        Value best = -VALUE_INF, staticEval = VALUE_NONE;
+        if (!inCheck) {
             staticEval = ttEval != VALUE_NONE ? ttEval : eval::evaluate(pos_, eval_);
             best = staticEval;
             if (best >= beta) {
@@ -407,22 +542,21 @@ private:
                 return best;
             }
             alpha = std::max(alpha, best);
-            for (const ExtMove& em : MoveList<CAPTURES>(pos_)) {
-                const Move m = em.move;
-                if (!pos_.is_legal(m)) continue;
+        }
+
+        MovePicker mp(pos_, ttMove, hist_ptr());
+        Move bestMove = MOVE_NONE;
+        int moveCount = 0;
+        for (Move m; (m = mp.next_move()) != MOVE_NONE;) {
+            if (!pos_.is_legal(m)) continue;
+            ++moveCount;
+            if (!inCheck) {
                 if (!pos_.see_ge(m, 0)) continue;  // 손해 보는 캡처 제외
                 if (!is_promotion(m)) {            // delta pruning
                     const Value gain = is_ep(m) ? PieceValue[PAWN] : PieceValue[type_of(pos_.piece_on(to_sq(m)))];
                     if (staticEval + gain + 200 < alpha) continue;
                 }
-                moves[n++] = {m, score_move(m, ttMove, ply)};
             }
-        }
-
-        Move bestMove = MOVE_NONE;
-        const Value origAlpha = alpha;
-        for (int i = 0; i < n; ++i) {
-            const Move m = pick_best(moves + i, moves + n)->move;
             pos_.do_move(m, sst_[ply]);
             const Value v = -qsearch(-beta, -alpha, ply + 1, pvNode);
             pos_.undo_move(m);
@@ -437,7 +571,8 @@ private:
                 }
             }
         }
-        (void)origAlpha;
+        if (inCheck && moveCount == 0) return mated_in(ply);
+
         const Bound b = best >= beta ? BOUND_LOWER : (pvNode && bestMove) ? BOUND_EXACT : BOUND_UPPER;
         tte->save(pos_.key(), value_to_tt(best, ply), pvNode, b, DEPTH_QS, bestMove, staticEval, tt_.generation());
         return best;
@@ -445,9 +580,12 @@ private:
 
     TranspositionTable& tt_;
     eval::EvalContext eval_;
+    SearchFeatures feat_;
+    HistoryTables hist_;
     Position pos_;
     std::deque<StateInfo> history_;
     StateInfo sst_[MAX_PLY + 4];
+    StackEntry ss_[MAX_PLY + 4];
     std::vector<RootMove> rootMoves_;
     SearchLimits limits_;
     TimeManager tm_;
@@ -457,6 +595,7 @@ private:
     std::atomic<bool> stop_{false};
     uint64_t nodes_ = 0;
     int rootDepth_ = 0;
+    int nmpMinPly_ = 0;
     Move pv_[MAX_PLY + 2][MAX_PLY + 2];
     int pvLen_[MAX_PLY + 2] = {};
     Move killers_[MAX_PLY + 2][2] = {};

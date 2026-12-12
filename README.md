@@ -4,15 +4,17 @@
 NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합니다.
 
 - 기획서: [docs/DESIGN.md](docs/DESIGN.md)
-- 현재 단계: **M4 완료** (보드·수 생성·perft, 표기법·대국 규칙·PGN, 탐색 v1, HCE 전체 카테고리, 대국·분석 CLI). NNUE(M7) 전까지는 `set eval_mode hce` 로 HCE 모드를 써야 엔진이 둡니다. 나머지 헤더에는 아직 책임, 포함할 내용, 의존(include)만 정의되어 있습니다.
+- 현재 단계: **M5 완료** (보드·수 생성·perft, 표기법·대국 규칙·PGN, 탐색 v2(Aspiration·NMP+검증·LMR·히스토리·단계식 수 정렬·체크 연장), HCE, 대국·분석 CLI, 벤치·엔진 대국 SPRT). NNUE(M7) 전까지는 `set eval_mode hce` 로 HCE 모드를 써야 엔진이 둡니다. 평가값은 엔진 내부에서 차례 기준이고 화면에는 백 기준으로 표시합니다.
 
-## 실행 (M4)
+## 실행 (M5)
 ```
 ./dolus3                          # 대화형. NNUE 망이 생길 때까지 먼저 `set eval_mode hce`, `save`
                                   #   → play / analyze / analyze fen <FEN>
                                   #   세션 안: help, e4/Nf3/e2e4, go, hint, undo, flip, resign,
                                   #            limit time 3000, eval, stats, pgn, stop(분석 중단)
-./dolus3 test all                 # perft 스위트 + 단위 테스트
+./dolus3 test all                 # perft 스위트 + 단위 테스트 + 벤치 서명
+./dolus3 bench                    # 벤치 (깊이 9, 노드 서명·NPS)
+./dolus3 test match v2 v1 games 400 time 50 conc 4 sprt 0 10   # 탐색 v2 대 v1 SPRT
 ./dolus3 test perft 5             # 시작 포지션 perft
 ./dolus3 test divide 3 <FEN>      # 수별 perft
 ./dolus3                          # 대화형: help, test ..., quit

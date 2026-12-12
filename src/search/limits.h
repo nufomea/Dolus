@@ -51,6 +51,17 @@ struct SelectionPolicy {
     double temperature = 1.0;
 };
 
+// 탐색 기법 스위치 (M5). v1 비교·회귀 확인과 Phase 2 실험에 쓴다. 기본은 모두 켬.
+struct SearchFeatures {
+    bool aspiration = true;
+    bool null_move = true;   // 검증 탐색 포함
+    bool lmr = true;
+    bool history = true;     // 버터플라이·캡처 히스토리, 카운터무브 (끄면 MVV-LVA + 킬러)
+    bool check_ext = true;
+
+    static SearchFeatures v1() { return {false, false, false, false, false}; }
+};
+
 struct EngineOptions {
     int threads = 1;  // Lazy SMP 는 M6. 그 전까지는 1 쓰레드로 동작
     size_t hash_mb = 32;
@@ -58,6 +69,7 @@ struct EngineOptions {
     double hce_weight = 0.3;                          // HYBRID 의 HCE 비중
     bool keep_tt = true;                              // 대국 간 TT 유지
     bool phase2_pruning = false;
+    SearchFeatures features;
     std::string net_path = "nets/dolus.nnue";
 };
 

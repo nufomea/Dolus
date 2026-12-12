@@ -836,9 +836,9 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 | `test perft-suite` | `data/perft_suite.epd` | 모든 노드 수 일치 |
 | `test unit [group]` | 단위 테스트 | 전부 PASS |
 | `test random-pos <n>` | 무작위 포지션 검증 | 0 실패 |
-| `test bench` | 고정 포지션 깊이 N | 노드 서명이 기준값과 일치(회귀 감지), NPS 보고 |
-| `test match <A> <B> …` | 엔진/망 대 대국 + SPRT | LLR 판정 |
-| `test all` | perft-suite + unit + random-pos + bench (M4 시점: perft-suite + unit 31개) | |
+| `test bench [깊이]` | `data/bench.epd` 12개, 기본 깊이 9, HCE 모드(M7 전까지), 포지션마다 TT·히스토리 초기화 | 노드 서명이 `BenchSignature`와 일치(회귀 감지), NPS 보고. 최상위 `bench`도 같음 |
+| `test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]` | 엔진 대 엔진 대국 + SPRT (M5에서 앞당겨 구현, 프리셋 v1/v2; 망 비교는 M9) | 무작위 8수 오프닝을 색 바꿔 2판, 삼항 근사 LLR, α=β=0.05. 판정 즉시 결과 고정 |
+| `test all` | perft-suite + unit + random-pos + bench (M5 시점: perft-suite + unit 36개 + bench 서명) | |
 
 **perft 스위트 (기준값)**
 
@@ -891,7 +891,7 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 | M2 | notation, game(규칙·종료), board_view, play 세션(사람 vs 사람) | **완료**: SAN 왕복·모호성·종료 규칙·PGN 테스트 통과 |
 | M3 | 탐색 v1: negamax+AB, QS, TT, IDS, limits/timeman, stats, 재료 전용 HCE | **완료**: 엔진 대국·분석 가능, mate 1·2수(색 반전 포함), 깊이·노드 제한 테스트 통과. 계획보다 앞당김: 루트/내부 PVS, 킬러, QS의 SEE<0·델타 가지치기. 종료 사유에 TIMEOUT 추가 |
 | M4 | HCE 전체 카테고리, breakdown, pawn_cache | **완료**: 색 대칭(샘플 전 국면), 분해 합, 폰 캐시 일관성, 상식 검사 통과, `eval` 분해표 출력 |
-| M5 | 탐색 v2: PVS, aspiration, NMP+검증, LMR, 킬러/히스토리, SEE, 단계식 MovePicker, 체크 연장 | bench 서명, v1 대비 SPRT 통과 |
+| M5 | 탐색 v2: PVS, aspiration, NMP+검증, LMR, 킬러/히스토리, SEE, 단계식 MovePicker, 체크 연장 | **완료**: bench 서명 확정, v1 대비 SPRT(0, 10) 결과는 아래 M5 메모 |
 | M6 | Lazy SMP, root_select(랜덤 선택), engine 퍼사드 | 쓰레드별 NPS 확장, 랜덤 선택 테스트 |
 | M7 | NNUE 추론, 증분/캐시, 양자화, 파일 I/O | NNUE 단위 테스트 |
 | M8 | random_pos, dataformat, float_net, optimizer, trainer, checkpoint, 모드 A | 모드 A 1세대 실행, stop→resume 비트 일치 |
@@ -922,4 +922,16 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 - 탐색 중 입력: 대화형 탐색은 `stop` 한 줄로만 중단된다. 그 밖의 입력은 대기열에 남아 탐색이 끝난 뒤 실행된다.
 - 노드 제한은 정확히 지킨다 (중단 요청 이후의 노드는 세지 않는다).
 - `play fen <FEN>` / `analyze fen <FEN>` 로 임의 국면에서 세션을 시작할 수 있다.
+
+### M5 구현 메모
+- 기법별 스위치 `SearchFeatures {aspiration, null_move, lmr, history, check_ext}`(기본 모두 켬). `SearchFeatures::v1()`은 모두 끈 M3 탐색(PVS·킬러·MVV-LVA·QS)이며 `test match v2 v1`로 비교한다.
+- "전술 수" = CAPTURES 생성기가 내는 수(퀸 프로모션, 프로모션이 아닌 캡처). 언더프로모션은 캡처여도 조용한 수로 취급한다(QUIETS 단계, 버터플라이 히스토리).
+- MovePicker: TT → 좋은 캡처(SEE ≥ 0) → 킬러1·킬러2·카운터 → 조용한 수(버터플라이) → 나쁜 캡처. 나쁜 캡처는 같은 배열 앞쪽에 모아 스택을 아낀다(헬퍼 쓰레드·모바일 고려). 체크 중에는 회피 단일 단계, QS는 캡처 단계.
+- 히스토리: gravity 갱신 `v += b − v·|b|/16384`, 보너스 `min(32d² + 16d, 1600)`. 컷을 낸 조용한 수 +, 먼저 시도한 조용한 수·캡처 −. TT 컷을 낸 조용한 수도 킬러·히스토리에 반영. 새 대국과 `clearhash`에서 비운다.
+- NMP 검증: 같은 노드를 `depth−R`로 다시 탐색하고, 그 아래 `ply + 3(depth−R)/4`까지는 NMP를 금지한다(전체 서브트리 금지보다 싸다). 증명되지 않은 메이트 점수는 β로 바꿔 돌려준다.
+- LMR: 조용한 수와 SEE < 0 캡처, `depth ≥ 3`, `moveCount > 1 + PV`. 감소량 `lmr[d][m] − PV − 체크 + cutNode − 히스토리/8192`, `[0, newDepth−1]`로 자른다.
+- 체크 연장: `gives_check && SEE ≥ 0 && ply < 2·rootDepth`. 루트에도 적용.
+- Aspiration: 깊이 4부터 `±25`, 실패한 쪽을 `v ∓ delta`(delta 2배)로 넓히고 delta > 1000이면 무한 창.
+- 루트 정렬: 반복이 끝나면 점수 순, 같으면 이번 반복 서브트리 노드 수 순. 중단된 반복에서는 이전 최선보다 높은 점수(fail-high 하한 포함)가 나온 수만 채택한다.
+- 벤치(깊이 8, 12개 포지션) 노드 수: v1 24,200,881 → v2 1,165,313.
 

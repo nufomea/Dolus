@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <set>
@@ -33,6 +34,8 @@
 #include "../train/checkpoint.h"
 #include "../util/rng.h"
 #include "perft.h"
+#include "bench.h"
+#include "../game/match.h"
 
 namespace dolus::test {
 
@@ -679,6 +682,98 @@ inline std::vector<TestCase> all_tests() {
         const search::SearchResult r = run_search("k7/8/2K5/8/8/8/8/7R w - - 0 1", lim);
         DOLUS_CHECK(r.ok && r.score_stm == mate_in(3));
         DOLUS_CHECK_MSG(r.last.depth <= 4, "depth " + std::to_string(r.last.depth));
+        return true;
+    }});
+
+    t.push_back({"search", "MovePicker: 합법수를 정확히 한 번씩 (TT·킬러·카운터 임의 지정)", [](std::string& msg) {
+        util::Rng rng(7);
+        search::HistoryTables hist;
+        hist.clear();
+        for (const std::string& f : sample_fens()) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set(f, si));
+            MoveList<LEGAL> legal(pos);
+            std::vector<Move> all(legal.begin() == legal.end() ? 0 : legal.size());
+            for (size_t i = 0; i < legal.size(); ++i) all[i] = legal.begin()[i].move;
+            auto pick = [&]() -> Move {  // 합법수, 다른 포지션의 수, 쓰레기 값 섞기
+                const uint64_t k = rng.uniform(4);
+                if (k == 0 && !all.empty()) return all[rng.uniform(all.size())];
+                if (k == 1) return Move(rng.uniform(65536));
+                return MOVE_NONE;
+            };
+            for (int trial = 0; trial < 3; ++trial) {
+                for (int h = 0; h < 50; ++h)
+                    hist.butterfly.update(pos.side_to_move(), Move(rng.uniform(4096)), int(rng.uniform(3000)) - 1500);
+                for (int mode = 0; mode < 2; ++mode) {  // 히스토리 사용/미사용
+                    search::MovePicker mp(pos, pick(), mode ? &hist : nullptr, pick(), pick(), pick());
+                    std::set<Move> seen;
+                    for (Move m; (m = mp.next_move()) != MOVE_NONE;) {
+                        DOLUS_CHECK_MSG(pos.is_pseudo_legal(m), f + " " + move_to_uci(m));
+                        DOLUS_CHECK_MSG(seen.insert(m).second, f + " 중복 " + move_to_uci(m));
+                    }
+                    std::set<Move> legalSet;
+                    for (Move m : seen)
+                        if (pos.is_legal(m)) legalSet.insert(m);
+                    if (legalSet != std::set<Move>(all.begin(), all.end())) {
+                        std::string d;
+                        for (Move m : all) if (!legalSet.count(m)) d += " 누락 " + move_to_uci(m);
+                        for (Move m : legalSet) if (std::find(all.begin(), all.end(), m) == all.end()) d += " 추가 " + move_to_uci(m);
+                        msg = f + d;
+                        return false;
+                    }
+                }
+                // QS: 체크 중이면 회피 전부, 아니면 CAPTURES 와 같은 집합
+                search::MovePicker qp(pos, pick(), &hist);
+                std::set<Move> qs;
+                for (Move m; (m = qp.next_move()) != MOVE_NONE;) DOLUS_CHECK_MSG(qs.insert(m).second, f);
+                std::set<Move> expect;
+                if (pos.checkers()) {
+                    for (const ExtMove& em : MoveList<EVASIONS>(pos)) expect.insert(em.move);
+                } else {
+                    for (const ExtMove& em : MoveList<CAPTURES>(pos)) expect.insert(em.move);
+                }
+                DOLUS_CHECK_MSG(qs == expect, f);
+            }
+        }
+        return true;
+    }});
+
+    t.push_back({"search", "히스토리 gravity 범위, SPRT 판정 방향", [](std::string& msg) {
+        int16_t e = 0;
+        for (int i = 0; i < 1000; ++i) search::history_update(e, 1600);
+        DOLUS_CHECK(e > 0 && e <= search::HISTORY_MAX);
+        for (int i = 0; i < 1000; ++i) search::history_update(e, -1600);
+        DOLUS_CHECK(e < 0 && e >= -search::HISTORY_MAX);
+        game::SprtState st;
+        st.w = 300; st.d = 100; st.l = 100;
+        DOLUS_CHECK(st.decide() == 1 && st.elo() > 100);
+        st.w = 100; st.d = 100; st.l = 300;
+        DOLUS_CHECK(st.decide() == -1 && st.elo() < -100);
+        st.w = 3; st.d = 2; st.l = 3;
+        DOLUS_CHECK(st.decide() == 0 && std::abs(st.elo()) < 1e-6);
+        return true;
+    }});
+
+    t.push_back({"search", "v1 스위치(모든 M5 기법 끔)도 메이트·합법수 정상", [](std::string& msg) {
+        search::Engine e;
+        search::EngineOptions o = e.options();
+        o.eval_mode = eval::EvalMode::HCE;
+        o.hash_mb = 4;
+        o.features = search::SearchFeatures::v1();
+        e.set_options(o);
+        search::SearchLimits lim;
+        lim.depth = 4;
+        const search::SearchResult r = e.go("k7/8/2K5/8/8/8/8/7R w - - 0 1", {}, lim);
+        DOLUS_CHECK(r.ok && r.score_stm == mate_in(3));
+        return true;
+    }});
+
+    t.push_back({"search", "벤치 결정성 (같은 입력 → 같은 노드 수)", [](std::string& msg) {
+        std::ostringstream o1, o2;
+        const std::string path = std::ifstream("data/bench.epd").good() ? "data/bench.epd" : "../data/bench.epd";
+        const BenchResult a = run_bench(5, path, o1, false), b = run_bench(5, path, o2, false);
+        DOLUS_CHECK_MSG(a.ok && b.ok && a.nodes == b.nodes, o1.str());
         return true;
     }});
 

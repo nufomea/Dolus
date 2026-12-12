@@ -48,6 +48,7 @@ struct SearchStats {
     uint64_t beta_cutoffs = 0, first_move_cutoffs = 0;
     uint64_t nmp_tries = 0, nmp_cuts = 0, nmp_verify_fail = 0;  // M5
     uint64_t lmr_count = 0, lmr_research = 0;                   // M5
+    uint64_t asp_fail_low = 0, asp_fail_high = 0;               // M5
     int seldepth = 0;
     int64_t time_ms = 0;
     std::vector<uint64_t> per_thread_nodes;                     // M6
@@ -125,7 +126,7 @@ inline std::string format_iteration_cli(const IterationInfo& it, const std::stri
 }
 
 inline std::string format_stats_cli(const SearchStats& s) {
-    char buf[512];
+    char buf[1024];
     std::snprintf(buf, sizeof(buf),
                   "탐색 통계\n"
                   "  노드          %s (QS %.1f%%)\n"
@@ -133,12 +134,18 @@ inline std::string format_stats_cli(const SearchStats& s) {
                   "  최대 깊이     %d (seldepth %d)\n"
                   "  TT            조회 %s, 적중 %.1f%%, 컷 %s\n"
                   "  베타 컷       %s, 첫 수 컷 비율 %.1f%%\n"
-                  "  유효 분기율   %.2f\n",
+                  "  유효 분기율   %.2f\n"
+                  "  Null move     시도 %s, 컷 %s, 검증 실패 %s\n"
+                  "  LMR           %s 회, 재탐색 %.1f%%\n"
+                  "  Aspiration    fail low %s, fail high %s\n",
                   format_count(s.nodes).c_str(), s.nodes ? 100.0 * double(s.qnodes) / double(s.nodes) : 0.0,
                   s.time_ms / 1000.0, format_nps(s.time_ms ? s.nodes * 1000 / uint64_t(s.time_ms) : s.nodes).c_str(),
                   s.iterations.empty() ? 0 : s.iterations.back().depth, s.seldepth,
                   format_count(s.tt_probes).c_str(), s.tt_hit_rate(), format_count(s.tt_cuts).c_str(),
-                  format_count(s.beta_cutoffs).c_str(), s.first_move_cutoff_rate(), s.ebf());
+                  format_count(s.beta_cutoffs).c_str(), s.first_move_cutoff_rate(), s.ebf(),
+                  format_count(s.nmp_tries).c_str(), format_count(s.nmp_cuts).c_str(), format_count(s.nmp_verify_fail).c_str(),
+                  format_count(s.lmr_count).c_str(), s.lmr_count ? 100.0 * double(s.lmr_research) / double(s.lmr_count) : 0.0,
+                  format_count(s.asp_fail_low).c_str(), format_count(s.asp_fail_high).c_str());
     return buf;
 }
 

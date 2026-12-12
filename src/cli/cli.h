@@ -27,7 +27,7 @@
 namespace dolus::cli {
 
 inline void print_help() {
-    std::cout << "Dolus 3.0 (M4 단계: 보드·탐색 v1·HCE)\n"
+    std::cout << "Dolus 3.0 (M5 단계: 탐색 v2·HCE)\n"
                  "  play                 대국 세션 (기본: 엔진이 흑)\n"
                  "  analyze              분석 전용 세션\n"
                  "  play|analyze fen <FEN>  지정 국면에서 시작\n"
@@ -35,6 +35,7 @@ inline void print_help() {
                  "  show                 현재 설정\n"
                  "  save                 설정을 dolus.cfg 에 저장\n"
                  "  test ...             테스트 (test 만 입력하면 도움말)\n"
+                 "  bench [깊이]         벤치마크 (노드 서명, NPS)\n"
                  "  help, quit\n"
                  "  (uci 는 M10, train 은 M8 에서 추가)\n";
 }
@@ -72,8 +73,12 @@ inline bool execute(CliState& st, const std::vector<std::string>& w, int& status
         } else std::cout << "설정 실패 (" << w[1] << "): " << err << "\n";
     } else if (c == "show") st.settings.print(std::cout);
     else if (c == "save") std::cout << (st.settings.save() ? "저장: " : "저장 실패: ") << st.settings.path << "\n";
-    else if (c == "uci" || c == "train" || c == "bench")
-        std::cout << c << " 명령은 이후 단계에서 구현됩니다 (uci: M10, train: M8, bench: M5).\n";
+    else if (c == "bench") {  // bench [깊이] == test bench [깊이]
+        std::vector<std::string> a = {"test", "bench"};
+        if (w.size() > 1) a.push_back(w[1]);
+        test::run_test_command(a);
+    } else if (c == "uci" || c == "train")
+        std::cout << c << " 명령은 이후 단계에서 구현됩니다 (uci: M10, train: M8).\n";
     else std::cout << "알 수 없는 명령: " << c << " (help 참고)\n";
     return true;
 }
