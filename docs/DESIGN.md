@@ -1,6 +1,6 @@
 # Dolus 3.0 기획서
 
-> 버전 0.4 (2026-12-12, M2~M4 구현 반영) · 상태: 구현 전 설계 확정 단계
+> 버전 0.5 (2026-12-12, 평가값 차례 기준 통일·메이트 증명 시 중단·M5 착수) · 상태: 구현 전 설계 확정 단계
 > 이 문서는 구현의 기준입니다. 구현 중 설계를 바꾸면 이 문서를 먼저 고칩니다.
 
 ---
@@ -45,7 +45,7 @@ HCE의 가중치와 세부 항목, 학습 보상은 이 컨셉을 우선합니�
 | 평가 모드 | — | **nnue(기본) / hce / hybrid(HCE 비중 w 선택)** 중 하나를 사용자가 선택. 상황에 따른 자동 전환 없음 |
 | 학습 | 깊이 1 강화학습형 보상 | **FAST(깊이 1, 원안 보상식 유지) + DEEP(얕은 탐색, HCE 비중 선택)** 2모드. 두 모드 모두 평가는 NNUE만, HCE는 정답값 계산에만 사용 |
 | 시작 포지션 | (미정) | **무작위 합법 포지션** (§6.2) |
-| NNUE 출력 | 1개 | 1개, **API·데이터는 항상 백 기준**, 학습 단위 cp/100 |
+| NNUE 출력 | 1개 | 1개, **엔진 내부·API·학습 데이터 모두 차례 기준**(사람에게 보여 줄 때만 백 기준), 학습 단위 cp/100 |
 | NNUE 재활용 | 이전 정보 재사용 | 증분 갱신(accumulator stack) + 루트 accumulator 캐시 + 평가 캐시 |
 | 추가 | — | UCI, CLI, 통계, 근사 최선수 랜덤 선택, 테스트 체계, 이어하기 |
 
@@ -121,11 +121,11 @@ L0 util     timer, rng, simd, fileio, input, kvconfig (상호 독립)
 | core/movegen.h | 템플릿 특수 생성기(§3.4), MoveList | position |
 | eval/hce_weights.h | HCE 카테고리 배수와 세부 가중치, 파일 로드/저장 | core/types, util/kvconfig |
 | eval/pawn_cache.h | 폰 구조 해시 캐시 | core/types |
-| eval/hce.h | HCE 평가(백 기준 cp), 카테고리별 분해 | core/position, hce_weights, pawn_cache |
+| eval/hce.h | HCE 평가(차례 기준 cp), 카테고리별 분해(표시용 백/흑) | core/position, hce_weights, pawn_cache |
 | eval/nnue_arch.h | 망 크기, 양자화 상수, 파일 매직/버전 | core/types |
 | eval/nnue_features.h | 특징 인덱스(관점별), 부가 특징 | core/types, nnue_arch |
 | eval/nnue_accumulator.h | Accumulator, 쓰레드별 스택, 증분/지연 갱신, 루트 캐시 | nnue_arch, nnue_features, core/position, util/simd |
-| eval/nnue.h | 양자화 망 로드/저장, 순전파(백 기준 cp) | nnue_accumulator, util/fileio |
+| eval/nnue.h | 양자화 망 로드/저장, 순전파(차례 기준 cp) | nnue_accumulator, util/fileio |
 | eval/evaluate.h | 평가 모드 선택(NNUE 또는 HCE 단일), 평가 캐시, 탐색용 stm 변환 | hce, nnue |
 | search/limits.h | SearchLimits, SelectionPolicy(랜덤 선택) | core/types |
 | search/timeman.h | soft/hard 시간 계산 | limits, util/timer |
@@ -395,7 +395,7 @@ search<NodeType>(pos, α, β, depth, ply, cutNode):
 | 항목 | 내용 |
 |---|---|
 | 깊이 | depth, seldepth |
-| 점수 | 백 기준과 차례 기준을 함께 표시, bound(정확/하한/상한) |
+| 점수 | 내부는 차례 기준. CLI는 백 기준으로 변환해 표시(UCI는 규약대로 차례 기준), bound(정확/하한/상한) |
 | 노드와 속도 | nodes, nps |
 | 시간 | 경과 ms |
 | 해시 | hashfull(‰) |
@@ -432,7 +432,7 @@ pv: e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7
 ### 5.1 수작업 평가 (HCE, `hce.h`)
 
 #### 5.1.1 공통 원칙
-- 평가값의 단위는 centipawn이고, `evaluate_hce()`는 **백 기준** 값을 반환합니다.
+- 평가값의 단위는 centipawn이고, `evaluate_hce()`는 **차례 기준** 값을 반환합니다. 내부 합산은 백−흑으로 하고 마지막에 한 번만 부호를 맞춥니다. 카테고리 분해표(`eval` 명령)는 표시용이라 백/흑/백−흑으로 보여 줍니다.
 - **Tapered eval**: 모든 세부 항목은 `(mg, eg)` 쌍으로 정의합니다.
   - `phase = N·1 + B·1 + R·2 + Q·4` (최대 24)
   - `score = (mg·phase + eg·(24-phase)) / 24`
@@ -583,10 +583,9 @@ Feature Transformer: 780 → H (H=256, 컴파일 상수)   ×2 관점 (가중치
 - **차례(side-to-move)**: 별도 입력으로 넣지 않습니다. concat 순서 `[둘 차례인 쪽 관점, 상대 관점]`에 담깁니다.
   - 이 방식은 색 대칭이 구조적으로 보장되어 학습 효율이 높습니다.
 - **출력 규약**:
-  - 망 내부는 차례 기준입니다.
-  - `nnue::evaluate()` API는 **항상 백 기준 cp**를 반환합니다: `white = (stm==WHITE) ? out : -out`.
-  - 학습 데이터와 타깃도 모두 백 기준이고, 트레이너가 내부에서 차례 기준으로 바꿉니다.
-  - 탐색(`evaluate.h`)은 백 기준 값을 차례 기준으로 바꿔 씁니다.
+  - 망은 관점 순서로 이미 차례를 구분하므로, **출력(차례 기준 cp)을 변환 없이 그대로** 씁니다.
+  - `nnue::evaluate()`, `eval::evaluate()`, 탐색, TT, 학습 데이터와 타깃이 모두 차례 기준입니다. 불필요한 백 기준 왕복 변환이 없습니다.
+  - 백 기준 변환(`search::white_view`)은 CLI에서 사람에게 보여 줄 때만 합니다. UCI `score`는 규약상 원래 차례 기준입니다.
 - **양자화**:
   - Feature Transformer: int16, QA=255
   - 출력 가중치: int16, QB=64
@@ -620,7 +619,7 @@ checksum u32
 |---|---|
 | `nnue` (기본) | NNUE만으로 평가 |
 | `hce` | 수작업 평가만으로 평가 |
-| `hybrid` | `eval = (1-w)·NNUE + w·HCE` (둘 다 백 기준 cp). w = `hce_weight`, 0.0~1.0, 기본 0.3 |
+| `hybrid` | `eval = (1-w)·NNUE + w·HCE` (둘 다 차례 기준 cp). w = `hce_weight`, 0.0~1.0, 기본 0.3 |
 
 - `hybrid`는 매 노드에서 두 평가를 모두 계산하므로 `nnue`보다 느립니다. 평가 캐시는 섞은 최종값을 저장합니다.
 - `hce_weight`를 바꾸면 TT를 비웁니다(모드 변경과 같은 이유).
@@ -653,11 +652,11 @@ log.csv            세대, 게임 수, 샘플 수, train/val loss, 게이트 결
 | flags | 1 | stm(1) · castling(4) · ep 유무(1) · HCE 기록 여부(1) |
 | ep_file | 1 | |
 | rule50 | 1 | |
-| result | 1 | int8, 백 기준 +1/0/-1 |
+| result | 1 | int8, 그 포지션의 차례 기준 +1/0/-1 |
 | plies_to_end | 2 | u16, 게임 끝까지 남은 수 |
-| search_score | 2 | int16 cp, 백 기준 (FAST는 깊이 1 점수) |
-| hce | 2 | int16 cp, 백 기준 (정답 계산용, 미사용 시 0) |
-| hce_prev_own | 2 | int16 cp, 백 기준: 같은 쪽이 직전에 둔 수 직후의 HCE |
+| search_score | 2 | int16 cp, 차례 기준 (FAST는 깊이 1 점수) |
+| hce | 2 | int16 cp, 차례 기준 (정답 계산용, 미사용 시 0) |
+| hce_prev_own | 2 | int16 cp, 차례 기준: 같은 쪽이 직전에 둔 수 직후의 HCE (s_t와 차례가 같음) |
 | ply | 2 | u16 |
 | pad | 2 | |
 
@@ -665,7 +664,7 @@ log.csv            세대, 게임 수, 샘플 수, train/val loss, 게이트 결
 - 타깃은 저장하지 않고 **구성 요소**를 저장합니다. 학습할 때 설정에 맞춰 타깃을 계산하므로 가중치를 바꿔도 데이터를 다시 만들 필요가 없습니다.
 - **손실**: 망 출력과 타깃 모두 cp/100 단위의 MSE를 기본으로 씁니다. 선택으로 Huber(δ=1.0)나 시그모이드 공간 손실(`sigmoid(x/4)`)을 쓸 수 있습니다.
 - **클리핑**: 타깃은 ±20(=2000cp)으로 자릅니다. 메이트 점수는 ±20으로 대체합니다.
-- **증강**: 확률 0.5로 색 반전을 적용합니다(포지션 flip, 타깃 부호 반전). 좌우 미러는 캐슬링 권리가 없는 샘플에만 선택적으로 적용합니다.
+- **증강**: 확률 0.5로 색 반전을 적용합니다(포지션 flip; 타깃이 차례 기준이므로 부호는 그대로). 좌우 미러는 캐슬링 권리가 없는 샘플에만 선택적으로 적용합니다.
 - **옵티마이저**: AdamW (lr 1e-3, β 0.9/0.999, wd 1e-5), 스텝 감쇠.
   - Feature Transformer는 그 배치에서 활성화된 행만 갱신하는 희소 지연 Adam입니다.
   - 가중치는 양자화 범위로 자릅니다: 출력 가중치 `|w| ≤ 32767/QB/QA·…`, FT `|w| ≤ 127/QA·…` (구현 시 상수 확정).
@@ -702,16 +701,16 @@ log.csv            세대, 게임 수, 샘플 수, train/val loss, 게이트 결
   - 루트의 모든 수에 정확한 점수가 있으므로 `random_margin`(기본 30cp) 안에서 랜덤 선택합니다.
   - 여기에 ε-무작위 수(기본 5%)를 더합니다.
 - 게임 길이 상한은 `max_plies`(기본 300)이고, 넘으면 무승부로 판정합니다.
-- **타깃 (원안 보상식 유지, 백 기준, 단위 cp/100)**
+- **타깃 (원안 보상식 유지, 차례 기준, 단위 cp/100)**
 ```
-R      = +10 (백 승) / 0 (무) / -10 (흑 승)
+R      = +10 (s_t의 차례인 쪽 승) / 0 (무) / -10 (패)
 G_t    = γ^(plies_to_end) · R                 γ = 0.99
-H_t    = hce(s_t) / 100
+H_t    = hce(s_t) / 100                       (hce는 차례 기준)
 I_t    = (hce(s_t) - hce_prev_own(s_t)) / 100    ← 개선 점수
 target = w_res·G_t + w_hce·H_t + w_imp·I_t    기본 w_res=1.0, w_hce=1.0, w_imp=0.5
 ```
   - `s_t`는 수를 둔 직후 포지션입니다. "직전 포지션"은 **같은 쪽이 직전에 둔 수 직후**(s_{t-2})입니다.
-  - 백 기준으로 쓰면 둔 쪽이 흑이어도 같은 식이 됩니다. 흑의 개선 = -(백 기준 HCE 변화)이고 백 기준으로 다시 부호를 바꾸기 때문입니다.
+  - s_t와 s_{t-2}는 차례가 같으므로 두 HCE를 그대로 빼면 됩니다. 식 전체가 선형이라 백 기준 원안 식과 관점만 다르고 의미는 같습니다(둔 쪽의 개선이 상대 차례 기준으로는 음수가 되어, 망 학습 방향이 원안과 일치).
 - 모든 수(포지션)를 학습에 씁니다(원안 유지).
 - 기본값: `games_per_gen=500`, `epochs=2`, `window_gens=4`, `batch=512`.
 - 평가 지표(log.csv): 검증 세트의 loss, 망 출력과 HCE 사이의 MAE(학습 진척 확인용). HCE 모드 엔진과의 대국은 하지 않습니다.
@@ -725,7 +724,7 @@ target = w_res·G_t + w_hce·H_t + w_imp·I_t    기본 w_res=1.0, w_hce=1.0, w_
 - 조기 판정(선택, 기본 켬):
   - 두 쪽 모두 `|score| > 1500`인 상태가 5수 연속이면 승패 판정
   - ply 80 이후 `|score| < 10`인 상태가 10수 연속이면 무승부 판정
-- **타깃 (백 기준, cp/100)**
+- **타깃 (차례 기준, cp/100)**
 ```
 S_t    = clip(search_score, ±2000) / 100
 G_t    = γ^(plies_to_end) · R / 10 · 4        ← 결과를 ±4(=400cp)로 축소, γ=0.995
@@ -904,7 +903,7 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 
 아래 항목은 지침 범위 안에서 기획자가 정한 값과 해석입니다. 바꾸고 싶으면 알려주세요.
 1. "`.h`에 구현, `.cpp`에서 사용"을 **헤더 구현 + 단일 `main.cpp`**로 해석했습니다(§2.1).
-2. NNUE는 **내부적으로 차례 기준, API와 데이터는 백 기준**으로 정했습니다. 차례 입력 특징은 관점 순서로 대체했습니다(§5.2.1).
+2. **(확정, v0.5)** 평가값은 엔진 내부·API·학습 데이터 모두 **차례 기준**이고, CLI 표시만 백 기준입니다. 차례 입력 특징은 관점 순서로 대체했습니다(§5.2.1).
 3. 깊이 제한은 반복 깊이에만 적용합니다. 체크 연장은 `ply < 2d`, QS는 제한과 별개입니다(§4.1).
 4. 무작위 시작 포지션은 기본 100%이고 `start_mix`로 바꿀 수 있습니다(§6.2).
 5. 모드 A의 γ와 가중치, 모드 B의 λ, 결과 축소(±4) 기본값(§6.3, §6.4).

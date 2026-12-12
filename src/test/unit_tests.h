@@ -525,14 +525,14 @@ inline std::vector<TestCase> all_tests() {
     }});
 
     // ================================================================ eval (HCE)
-    t.push_back({"eval", "HCE 색 대칭: hce(p) == -hce(flip(p))", [](std::string& msg) {
+    t.push_back({"eval", "HCE 색 대칭: 차례 기준 hce(p) == hce(flip(p))", [](std::string& msg) {
         eval::PawnCache pc;
         for (const std::string& f : sample_fens()) {
             StateInfo sa, sb;
             Position a, b;
             DOLUS_CHECK_MSG(a.set(f, sa) && b.set(Position::flip_fen(f), sb), f);
             const Value va = eval::evaluate_hce(a, pc), vb = eval::evaluate_hce(b, pc);
-            DOLUS_CHECK_MSG(va == -vb, f + " : " + std::to_string(va) + " vs " + std::to_string(vb));
+            DOLUS_CHECK_MSG(va == vb, f + " : " + std::to_string(va) + " vs " + std::to_string(vb));
         }
         return true;
     }});
@@ -544,7 +544,8 @@ inline std::vector<TestCase> all_tests() {
             Position pos;
             DOLUS_CHECK(pos.set(f, si));
             eval::HceBreakdown bd;
-            const Value v = eval::evaluate_hce(pos, cached, &bd);
+            const Value vs = eval::evaluate_hce(pos, cached, &bd);
+            const Value v = search::white_view(vs, pos.side_to_move());
             int sum = 0;
             for (int c = 0; c < eval::CAT_NB; ++c) {
                 sum += bd.total[c];
@@ -552,8 +553,8 @@ inline std::vector<TestCase> all_tests() {
             }
             DOLUS_CHECK_MSG(std::abs(sum - v) <= eval::CAT_NB, f + " sum " + std::to_string(sum) + " v " + std::to_string(v));
             DOLUS_CHECK(bd.sum == v);
-            DOLUS_CHECK_MSG(eval::evaluate_hce(pos, cached) == v, f);  // 캐시 적중
-            DOLUS_CHECK_MSG(eval::evaluate_hce(pos, tiny) == v, f);    // 캐시 충돌
+            DOLUS_CHECK_MSG(eval::evaluate_hce(pos, cached) == vs, f);  // 캐시 적중
+            DOLUS_CHECK_MSG(eval::evaluate_hce(pos, tiny) == vs, f);    // 캐시 충돌
         }
         return true;
     }});
@@ -585,7 +586,7 @@ inline std::vector<TestCase> all_tests() {
         StateInfo si;
         Position pos;
         DOLUS_CHECK(pos.set("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1", si));
-        DOLUS_CHECK(eval::evaluate_white(pos, ctx) > 0 && eval::evaluate_stm(pos, ctx) < 0);
+        DOLUS_CHECK(eval::evaluate(pos, ctx) < 0);  // 흑 차례, 흑 퀸 없음 → 차례 기준 음수
         return true;
     }});
 
@@ -614,9 +615,8 @@ inline std::vector<TestCase> all_tests() {
             DOLUS_CHECK_MSG(r.ok, r.error);
             DOLUS_CHECK_MSG(r.score_stm == c.score, std::string(c.fen) + " score " + std::to_string(r.score_stm));
             if (c.best) DOLUS_CHECK_MSG(game::to_uci(r.best) == c.best, std::string(c.fen) + " " + game::to_uci(r.best));
-            // 백 기준 점수 부호
             const bool whiteToMove = std::string(c.fen).find(" w ") != std::string::npos;
-            DOLUS_CHECK(r.score_white == (whiteToMove ? r.score_stm : -r.score_stm));
+            DOLUS_CHECK(r.stm == (whiteToMove ? WHITE : BLACK));
         }
         return true;
     }});

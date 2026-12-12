@@ -5,10 +5,10 @@
 //
 // 포함할 내용:
 //   - enum class EvalMode { NNUE, HCE, HYBRID } (사용자 선택, 자동 전환 없음); double hce_weight (HYBRID: (1-w)·NNUE + w·HCE, 기본 0.3)
-//   - struct EvalCache { key → Value(백 기준), 쓰레드별 }
+//   - struct EvalCache { key → Value(차례 기준), 쓰레드별 }
 //   - struct EvalContext { AccumulatorStack acc; PawnCache pawns; EvalCache cache; EvalMode mode; double hce_weight; }
-//   - Value evaluate_white(const Position&, EvalContext&)
-//   - Value evaluate_stm(const Position&, EvalContext&) (탐색용: stm==WHITE ? v : -v)
+//   - Value evaluate(const Position&, EvalContext&) → 차례(side-to-move) 기준 cp. 엔진 내부의 모든 평가값은 차례 기준이며,
+//     백 기준 변환은 사람에게 보여 줄 때(CLI)만 한다.
 //   - NNUE 모드에서 망이 없으면 HCE로 전환하지 않음: bool ready(std::string* why) 가 false → 엔진이 탐색 거부
 //
 // 사용처: search/search.h, cli/play_session.h
@@ -46,7 +46,7 @@ inline bool parse_eval_mode(const std::string& s, EvalMode& out) {
 // NNUE 추론은 M7 에서 구현된다. 그 전까지 망은 항상 "없음".
 inline bool nnue_available() { return false; }
 
-// key → 백 기준 평가값 캐시 (쓰레드별)
+// key → 차례 기준 평가값 캐시 (쓰레드별). key 에 차례가 포함되므로 그대로 안전하다.
 class EvalCache {
 public:
     explicit EvalCache(size_t entries = 16384) : table_(entries) {}
@@ -97,8 +97,8 @@ inline bool eval_ready(const EvalContext& ctx, std::string* why = nullptr) {
     return false;
 }
 
-// 백 기준 평가값
-inline Value evaluate_white(const Position& pos, EvalContext& ctx) {
+// 차례 기준 평가값 (NNUE·HCE 모두 차례 기준을 그대로 반환하므로 변환이 없다)
+inline Value evaluate(const Position& pos, EvalContext& ctx) {
     Value v = 0;
     if (ctx.cache.probe(pos.key(), v)) return v;
     switch (ctx.mode) {
@@ -106,7 +106,7 @@ inline Value evaluate_white(const Position& pos, EvalContext& ctx) {
         v = evaluate_hce(pos, ctx.pawns);
         break;
     case EvalMode::NNUE:
-        v = 0;  // TODO(M7): nnue::evaluate(pos, acc)
+        v = 0;  // TODO(M7): nnue::evaluate(pos, acc) (차례 기준)
         break;
     case EvalMode::HYBRID: {
         const Value nn = 0;  // TODO(M7)
@@ -119,10 +119,5 @@ inline Value evaluate_white(const Position& pos, EvalContext& ctx) {
     return v;
 }
 
-// 탐색용: 차례 기준
-inline Value evaluate_stm(const Position& pos, EvalContext& ctx) {
-    const Value v = evaluate_white(pos, ctx);
-    return pos.side_to_move() == WHITE ? v : -v;
-}
 
 }  // namespace dolus::eval

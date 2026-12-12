@@ -1,12 +1,12 @@
 // ======================================================================
 // Dolus 3.0 — src/eval/hce.h
 // ======================================================================
-// 책임: 수작업 평가. 반환값은 백 기준 centipawn. 전술 항목과 순환 항목은 제외.
+// 책임: 수작업 평가. 반환값은 차례 기준 centipawn. 전술 항목과 순환 항목은 제외.
 //
 // 포함할 내용:
 //   - struct EvalInfo (공격 맵, 2중 공격, 킹 존, phase 등 1회 계산 후 재사용)
 //   - 카테고리별 함수: king_safety, initiative, mobility, harmony, infiltration, center_control(+space), weakness, material(동적), pawn_structure
-//   - Value evaluate_hce(const Position&, PawnCache&) → 백 기준 cp
+//   - Value evaluate_hce(const Position&, PawnCache&) → 차례 기준 cp (분해표는 표시용으로 백/흑/백−흑)
 //   - struct HceBreakdown { Value white[CAT_NB], black[CAT_NB], total[CAT_NB]; } evaluate_breakdown(...)
 //   - int game_phase(const Position&)
 //
@@ -32,7 +32,7 @@ struct HceBreakdown {
     Value white[CAT_NB] = {};  // 배수 적용 + tapered
     Value black[CAT_NB] = {};
     Value total[CAT_NB] = {};  // 백 − 흑
-    Value sum = 0;             // 최종 평가 (백 기준)
+    Value sum = 0;             // 최종 평가 (표시용, 백 기준)
     int phase = 0;             // 0(엔드게임) ~ 24(중반)
 };
 
@@ -530,7 +530,7 @@ inline Score scaled(Score s, double mul) { return Score(int(std::lround(s.mg * m
 
 }  // namespace hce_detail
 
-// 수작업 평가. 반환값은 항상 백 기준 centipawn.
+// 수작업 평가. 반환값은 차례 기준 centipawn. 내부 합산은 백−흑으로 한 뒤 마지막에 한 번 부호를 맞춘다.
 inline Value evaluate_hce(const Position& pos, PawnCache& pawns, HceBreakdown* bd = nullptr,
                           const HceWeights& w = g_hceWeights) {
     using namespace hce_detail;
@@ -589,7 +589,7 @@ inline Value evaluate_hce(const Position& pos, PawnCache& pawns, HceBreakdown* b
         bd->sum = v;
         bd->phase = phase;
     }
-    return v;
+    return pos.side_to_move() == WHITE ? v : -v;
 }
 
 }  // namespace dolus::eval

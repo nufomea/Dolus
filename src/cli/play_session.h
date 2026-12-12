@@ -45,7 +45,7 @@ inline std::vector<std::string> split_words(const std::string& line) {
 inline void print_eval(std::ostream& out, Position& pos, search::Engine& engine) {
     eval::PawnCache pc(256);
     eval::HceBreakdown bd;
-    const Value hce = eval::evaluate_hce(pos, pc, &bd);
+    eval::evaluate_hce(pos, pc, &bd);  // 반환값(차례 기준) 대신 표시용 백 기준 합계 bd.sum 사용
     char buf[160];
     out << "HCE 카테고리 (배수·tapered 적용, 폰 단위, 백 기준)\n";
     std::snprintf(buf, sizeof(buf), "  %-14s %8s %8s %9s\n", "카테고리", "백", "흑", "백-흑");
@@ -55,13 +55,13 @@ inline void print_eval(std::ostream& out, Position& pos, search::Engine& engine)
                       bd.white[c] / 100.0, bd.black[c] / 100.0, bd.total[c] / 100.0);
         out << buf;
     }
-    std::snprintf(buf, sizeof(buf), "  HCE 합계: %s  (phase %d/24)\n", search::format_score(hce).c_str(), bd.phase);
+    std::snprintf(buf, sizeof(buf), "  HCE 합계: %s  (phase %d/24)\n", search::format_score(bd.sum).c_str(), bd.phase);
     out << buf;
     const auto mode = engine.options().eval_mode;
     out << "  엔진 평가 모드: " << eval::eval_mode_name(mode);
     std::string why;
     if (!engine.ready(&why)) out << " — " << why << "\n";
-    else out << " → " << search::format_score(eval::evaluate_white(pos, engine.eval_context())) << "\n";
+    else out << " → " << search::format_score(search::white_view(eval::evaluate(pos, engine.eval_context()), pos.side_to_move())) << "\n";
 }
 
 class PlaySession {
@@ -173,7 +173,7 @@ private:
         search::GameStatEntry e;
         e.ply = int(game_.ply_count());
         e.san = san;
-        e.score_white = r.score_white;
+        e.score_white = search::white_view(r.score_stm, r.stm);
         e.depth = r.last.depth;
         e.nodes = r.stats.nodes;
         e.time_ms = r.stats.time_ms;
@@ -206,10 +206,10 @@ private:
     void print_result_line(const std::string& who, const search::SearchResult& r, std::string san = "") {
         if (san.empty()) san = game::to_san(game_.pos(), r.best);
         const auto& s = r.stats;
-        std::cout << who << ": " << san << "  (" << search::format_score(r.score_white) << " 백 기준, d " << r.last.depth
+        std::cout << who << ": " << san << "  (" << search::format_score(search::white_view(r.score_stm, r.stm)) << " 백 기준, d " << r.last.depth
                   << ", " << search::format_count(s.nodes) << " 노드, "
                   << search::format_nps(s.time_ms ? s.nodes * 1000 / uint64_t(s.time_ms) : s.nodes) << " nps, "
-                  << s.time_ms / 1000.0 << "s)  " << eval_bar(r.score_white) << "\n";
+                  << s.time_ms / 1000.0 << "s)  " << eval_bar(search::white_view(r.score_stm, r.stm)) << "\n";
     }
 
     // ------------------------------------------------------------ 명령
@@ -346,7 +346,7 @@ private:
             else {
                 std::cout << search::format_stats_cli(lastResult_.stats);
                 for (const auto& it : lastResult_.stats.iterations)
-                    std::cout << "  d" << it.depth << "  " << search::format_score(it.score_white) << "  "
+                    std::cout << "  d" << it.depth << "  " << search::format_score(search::white_view(it.score_stm, it.stm)) << "  "
                               << search::format_count(it.nodes) << " 노드  " << it.time_ms << "ms\n";
             }
             return true;

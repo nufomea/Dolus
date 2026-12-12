@@ -7,7 +7,7 @@
 //   - class Trainer { FloatNet net; AdamW opt; LrSchedule sched; uint64_t step;
 //   -   void train_epochs(files, cfg, mode, gen, progress, stop_flag) ; float validate(files) }
 //   - 증강: 색 반전(타깃 부호 반전), 미러(캐슬링 없음만)
-//   - 백 기준 타깃 → 차례 기준 변환 후 손실 (MSE/Huber/Sigmoid)
+//   - 차례 기준 타깃과 망 출력(차례 기준)으로 바로 손실 계산 (MSE/Huber/Sigmoid), 관점 변환 없음
 //   - 쓰레드별 기울기 버퍼 후 합산
 //
 // 사용처: train/checkpoint.h, train/train_loop.h

@@ -6,7 +6,7 @@
 // 포함할 내용:
 //   - struct Network { int16_t ftW[INPUTS*HIDDEN], ftB[HIDDEN], outW[2*HIDDEN]; int32_t outB; }
 //   - bool load(path), bool save(path) (DESIGN §5.2.3 포맷, checksum 검증)
-//   - Value evaluate(const Position&, AccumulatorStack&) → 항상 백 기준 cp (내부는 차례 기준 출력을 변환)
+//   - Value evaluate(const Position&, AccumulatorStack&) → 차례 기준 cp (망 출력 그대로, 변환 없음)
 //   - inline Network* g_network (엔진 공유, 읽기 전용)
 //
 // 사용처: eval/evaluate.h, train/float_net.h(양자화 내보내기)

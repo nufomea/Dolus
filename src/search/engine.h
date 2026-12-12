@@ -7,7 +7,7 @@
 //   - class Engine { set_options(EngineOptions); load_net(path); new_game() (keep_tt면 TT 유지); clear_hash();
 //   -   SearchResult go(const Position&, const std::vector<Key>& history, SearchLimits, SelectionPolicy, std::function<void(const IterationInfo&)> on_iter);
 //   -   void stop(); const SearchStats& last_stats() }
-//   - struct SearchResult { Move best, ponder; Value score_white; IterationInfo last; SearchStats stats; }
+//   - struct SearchResult { Move best, ponder; Value score_stm; Color stm; IterationInfo last; SearchStats stats; }
 //
 // 사용처: game/match.h, train/selfplay.h, test/bench.h, cli/*
 // 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::search, 상대 경로 include.

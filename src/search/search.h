@@ -50,8 +50,8 @@ struct SearchResult {
     std::string error;
     Move best = MOVE_NONE;
     Move ponder = MOVE_NONE;
-    Value score_stm = 0;
-    Value score_white = 0;
+    Value score_stm = 0;  // 차례 기준 (표시할 때만 stats.h 의 white_view 로 변환)
+    Color stm = WHITE;
     IterationInfo last;
     SearchStats stats;
 };
@@ -121,7 +121,7 @@ public:
         if (rootMoves_.empty()) {
             res.best = MOVE_NONE;
             res.score_stm = pos_.checkers() ? -VALUE_MATE : VALUE_DRAW;
-            res.score_white = pos_.side_to_move() == WHITE ? res.score_stm : -res.score_stm;
+            res.stm = pos_.side_to_move();
             res.stats = stats_;
             return res;
         }
@@ -133,7 +133,7 @@ public:
         res.ponder = best.pv.size() > 1 ? best.pv[1] : MOVE_NONE;
         res.score_stm = best.score == -VALUE_INF ? best.prevScore : best.score;
         if (res.score_stm == -VALUE_INF) res.score_stm = 0;
-        res.score_white = pos_.side_to_move() == WHITE ? res.score_stm : -res.score_stm;
+        res.stm = pos_.side_to_move();
         stats_.nodes = nodes_;
         stats_.time_ms = sw_.elapsed_ms();
         res.last = stats_.iterations.empty() ? IterationInfo{} : stats_.iterations.back();
@@ -212,7 +212,7 @@ private:
             info.depth = depth;
             info.seldepth = stats_.seldepth;
             info.score_stm = rootMoves_[0].score;
-            info.score_white = pos_.side_to_move() == WHITE ? info.score_stm : -info.score_stm;
+            info.stm = pos_.side_to_move();
             info.bound = BOUND_EXACT;
             info.nodes = nodes_;
             info.time_ms = sw_.elapsed_ms();
@@ -293,7 +293,7 @@ private:
         if (depth <= 0) return qsearch(alpha, beta, ply, pvNode);
         count_node(ply);
         if (stopped()) return 0;
-        if (ply >= MAX_PLY - 2) return eval::evaluate_stm(pos_, eval_);
+        if (ply >= MAX_PLY - 2) return eval::evaluate(pos_, eval_);
         if (pos_.is_draw(ply)) return VALUE_DRAW;
 
         // mate distance pruning
@@ -371,7 +371,7 @@ private:
         if (stopped()) return 0;
         if (pos_.is_draw(ply)) return VALUE_DRAW;
         const bool inCheck = pos_.checkers();
-        if (ply >= MAX_PLY - 2) return inCheck ? VALUE_DRAW : eval::evaluate_stm(pos_, eval_);
+        if (ply >= MAX_PLY - 2) return inCheck ? VALUE_DRAW : eval::evaluate(pos_, eval_);
 
         bool found;
         TTEntry* tte = tt_.probe(pos_.key(), found);
@@ -397,7 +397,7 @@ private:
             for (const ExtMove& em : MoveList<LEGAL>(pos_)) moves[n++] = {em.move, score_move(em.move, ttMove, ply)};
             if (n == 0) return mated_in(ply);
         } else {
-            staticEval = ttEval != VALUE_NONE ? ttEval : eval::evaluate_stm(pos_, eval_);
+            staticEval = ttEval != VALUE_NONE ? ttEval : eval::evaluate(pos_, eval_);
             best = staticEval;
             if (best >= beta) {
                 if (!found)

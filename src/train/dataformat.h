@@ -4,7 +4,7 @@
 // 책임: 학습 샘플 포맷과 데이터 파일 입출력 (DESIGN §6.1).
 //
 // 포함할 내용:
-//   - struct PackedSample (40B, static_assert): occupancy, pieces[16], flags(stm·castling·ep·HCE 기록 여부), ep_file, rule50, result(백 기준), plies_to_end, search_score, hce, hce_prev_own, ply
+//   - struct PackedSample (40B, static_assert): occupancy, pieces[16], flags(stm·castling·ep·HCE 기록 여부), ep_file, rule50, result·search_score·hce·hce_prev_own 은 모두 그 포지션의 차례 기준, plies_to_end, ply
 //   - pack(const Position&, ...) / unpack(PackedSample, Position&, StateInfo&)
 //   - class DataWriter { open_append(path), append_game(samples), committed_count() }
 //   - class DataReader { open(path) (꼬리 부분 무시), size(), read(i), shuffle 인덱스 }

@@ -4,7 +4,7 @@
 // 책임: 탐색·대국 통계 수집과 출력 포맷.
 //
 // 포함할 내용:
-//   - struct IterationInfo { depth, seldepth; Value score_stm, score_white; Bound bound; uint64_t nodes, nps; int64_t time_ms; int hashfull; std::vector<Move> pv; }
+//   - struct IterationInfo { depth, seldepth; Value score_stm; Color stm; Bound bound; uint64_t nodes, nps; int64_t time_ms; int hashfull; std::vector<Move> pv; }
 //   - struct SearchStats { tt_probes, tt_hits, tt_cuts, first_move_cutoffs, cutoffs, nmp_tries, nmp_cuts, nmp_verify_fail, lmr_count, lmr_research, qnodes, per_thread_nodes, ebf; 선택 결과(chosen, original_best, candidates) }
 //   - struct GameStats { 수별 eval/depth/nodes/time 이력 }
 //   - format_cli(...), format_uci_info(...), format_eval_graph(...)
@@ -31,7 +31,7 @@ struct IterationInfo {
     int depth = 0;
     int seldepth = 0;
     Value score_stm = 0;    // 차례 기준
-    Value score_white = 0;  // 백 기준
+    Color stm = WHITE;      // 루트 차례 (표시용 변환에만 사용)
     Bound bound = BOUND_EXACT;
     uint64_t nodes = 0;
     uint64_t nps = 0;
@@ -72,14 +72,17 @@ struct SearchStats {
 struct GameStatEntry {
     int ply = 0;
     std::string san;
-    Value score_white = 0;
+    Value score_white = 0;  // 표시용 기록
     int depth = 0;
     uint64_t nodes = 0;
     int64_t time_ms = 0;
 };
 
 // ---------------------------------------------------------------- 포맷
-// 백 기준 점수: "+0.45", 메이트는 "#3" / "#-3"
+// 표시 전용: 차례 기준 → 백 기준
+inline Value white_view(Value v, Color stm) { return stm == WHITE ? v : -v; }
+
+// 점수 문자열 (호출자가 넘긴 관점 그대로; CLI 는 백 기준을 넘긴다): "+0.45", 메이트는 "#3" / "#-3"
 inline std::string format_score(Value white) {
     char buf[32];
     if (white >= MATE_IN_MAX_PLY) {
@@ -115,7 +118,7 @@ inline std::string format_iteration_cli(const IterationInfo& it, const std::stri
     char buf[256];
     const char* bound = it.bound == BOUND_LOWER ? " (하한)" : it.bound == BOUND_UPPER ? " (상한)" : "";
     std::snprintf(buf, sizeof(buf), "d %d/%d  %s%s (백)  nodes %s  nps %s  %.2fs  hash %.1f%%  tt %.0f%%",
-                  it.depth, it.seldepth, format_score(it.score_white).c_str(), bound,
+                  it.depth, it.seldepth, format_score(white_view(it.score_stm, it.stm)).c_str(), bound,
                   format_count(it.nodes).c_str(), format_nps(it.nps).c_str(), it.time_ms / 1000.0,
                   it.hashfull / 10.0, it.tt_hit_rate);
     return std::string(buf) + "\n  pv: " + pvText;
