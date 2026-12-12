@@ -17,6 +17,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <sstream>
 #include <thread>
 
 #include "../search/limits.h"
@@ -142,5 +143,32 @@ struct Settings {
             << "random_temp    " << engine.selection.temperature << "\n";
     }
 };
+
+// NNUE 망 파일을 공유 망으로 불러온다. 성공하면 결과를 출력하고 true.
+inline bool load_net_file(const std::string& path, std::ostream& out) {
+    std::string err;
+    if (!eval::load_shared_network(path, &err)) {
+        out << "망 불러오기 실패: " << err << "\n";
+        return false;
+    }
+    const auto net = eval::current_network();
+    out << "NNUE 망: " << path << " (H=" << eval::HIDDEN << ", SCALE=" << net->scale << ", 출력 연산 "
+        << (net->dotFits32 ? util::SIMD_NAME : "int64") << ")\n";
+    return true;
+}
+
+// 설정의 net_path 가 지금 불러온 망과 다르면 불러온다. 파일이 없으면 조용히 넘어간다(quiet 일 때).
+inline void sync_net_with_settings(const Settings& s, std::ostream& out, bool quiet) {
+    const std::string& p = s.engine.net_path;
+    if (p.empty() || p == eval::current_network_path()) return;
+    if (!util::file_exists(p)) {
+        if (!quiet) out << "망 파일 없음: " << p << "\n";
+        return;
+    }
+    if (quiet) {
+        std::ostringstream sink;
+        if (!load_net_file(p, sink)) out << sink.str();
+    } else load_net_file(p, out);
+}
 
 }  // namespace dolus::cli

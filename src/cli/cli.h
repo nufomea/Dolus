@@ -27,7 +27,7 @@
 namespace dolus::cli {
 
 inline void print_help() {
-    std::cout << "Dolus 3.0 (M5 단계: 탐색 v2·HCE)\n"
+    std::cout << "Dolus 3.0 (M7 단계: 탐색 v2·HCE·NNUE 추론)\n"
                  "  play                 대국 세션 (기본: 엔진이 흑)\n"
                  "  analyze              분석 전용 세션\n"
                  "  play|analyze fen <FEN>  지정 국면에서 시작\n"
@@ -36,6 +36,7 @@ inline void print_help() {
                  "  save                 설정을 dolus.cfg 에 저장\n"
                  "  test ...             테스트 (test 만 입력하면 도움말)\n"
                  "  bench [깊이]         벤치마크 (노드 서명, NPS)\n"
+                 "  net [file]           NNUE 망 불러오기 / 현재 망 보기\n"
                  "  help, quit\n"
                  "  (uci 는 M10, train 은 M8 에서 추가)\n";
 }
@@ -70,7 +71,15 @@ inline bool execute(CliState& st, const std::vector<std::string>& w, int& status
         else if (st.settings.apply_set(w[1], w[2], &err)) {
             apply_engine_settings(st);
             std::cout << w[1] << " = " << w[2] << "\n";
+            if (w[1] == "net_path") sync_net_with_settings(st.settings, std::cout, false);
         } else std::cout << "설정 실패 (" << w[1] << "): " << err << "\n";
+    } else if (c == "net") {  // net [file]
+        if (w.size() > 1) {
+            if (load_net_file(w[1], std::cout)) st.settings.engine.net_path = w[1];
+        } else {
+            const std::string p = eval::current_network_path();
+            std::cout << "NNUE 망: " << (p.empty() ? "없음" : p) << " (설정 net_path: " << st.settings.engine.net_path << ")\n";
+        }
     } else if (c == "show") st.settings.print(std::cout);
     else if (c == "save") std::cout << (st.settings.save() ? "저장: " : "저장 실패: ") << st.settings.path << "\n";
     else if (c == "bench") {  // bench [깊이] == test bench [깊이]
@@ -88,6 +97,7 @@ inline int run_cli(int argc, char** argv) {
     auto st = std::make_unique<CliState>();
     st->settings.load();
     apply_engine_settings(*st);
+    sync_net_with_settings(st->settings, std::cout, true);  // net_path 가 있으면 시작 시 불러온다
     int status = 0;
     if (argc > 1) {
         std::vector<std::string> w(argv + 1, argv + argc);
@@ -96,6 +106,7 @@ inline int run_cli(int argc, char** argv) {
     }
     util::AsyncInput::instance().start();
     std::cout << "Dolus 3.0 — help 로 명령 목록 보기\n";
+    if (!eval::current_network_path().empty()) std::cout << "NNUE 망: " << eval::current_network_path() << "\n";
     std::string why;
     if (!st->engine.ready(&why)) std::cout << "참고: " << why << "\n";
     std::string line;

@@ -69,6 +69,12 @@ public:
 
     SearchResult go(const std::string& startFen, const std::vector<Move>& moves, const SearchLimits& limits,
                     const IterCallback& onIter = {}, const StopPoll& poll = {}) {
+        // 공유 NNUE 망이 바뀌었으면 TT 를 비운다 (저장된 staticEval·점수가 이전 망의 값)
+        const void* net = eval::current_network().get();
+        if (net != lastNet_) {
+            if (opt_.eval_mode != eval::EvalMode::HCE) clear_hash();
+            lastNet_ = net;
+        }
         last_ = pool_.go(startFen, moves, limits, opt_.selection, onIter, poll);
         return last_;
     }
@@ -93,6 +99,7 @@ private:
     TranspositionTable tt_;
     ThreadPool pool_;
     SearchResult last_;
+    const void* lastNet_ = nullptr;
 };
 
 }  // namespace dolus::search

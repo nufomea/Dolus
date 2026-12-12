@@ -1,6 +1,6 @@
 # Dolus 3.0 기획서
 
-> 버전 0.6 (2026-12-12, M6 Lazy SMP·근사 최선수 랜덤 선택, HCE 안전한 체크 항목 수정, 보드 표시 개선) · 상태: 구현 전 설계 확정 단계
+> 버전 0.7 (2026-12-12, M7 NNUE 추론·증분 갱신·루트 캐시·양자화·망 파일 입출력) · 상태: 구현 전 설계 확정 단계
 > 이 문서는 구현의 기준입니다. 구현 중 설계를 바꾸면 이 문서를 먼저 고칩니다.
 
 ---
@@ -590,6 +590,8 @@ Feature Transformer: 780 → H (H=256, 컴파일 상수)   ×2 관점 (가중치
   - Feature Transformer: int16, QA=255
   - 출력 가중치: int16, QB=64
   - 최종값 = `out / (QA·QB) · SCALE`, SCALE=400 → cp
+  - 정수 계산 순서(M7): `sum = Σ clamp(acc,0,QA)²·w` (단위 QA²·QB) → `out = sum / QA + outB` (outB 단위 QA·QB) → `cp = out · SCALE / (QA·QB)`. 결과는 메이트 범위 밖(±MATE_IN_MAX_PLY−1)으로 자른다.
+  - SCALE은 파일 헤더 값을 쓴다(망마다 다를 수 있음). QA·QB·H는 엔진 상수와 같아야 불러온다.
 - 학습 단위: 망 출력 1.0 = **100cp**. 즉 cp/100로 학습하고, 내보낼 때 스케일을 맞춥니다.
 - 이후 확장 후보(아키텍처 버전 필드로 구분): 킹 버킷(HalfKA), 출력 버킷(재료 수 기준).
 
@@ -610,6 +612,9 @@ magic "DLS3NNUE" | version u32 | arch_hash u32 | H u32 | QA u32 | QB u32 | SCALE
 ft_weights int16[780·H] | ft_bias int16[H] | out_weights int16[2H] | out_bias int32
 checksum u32
 ```
+- 모든 값은 리틀엔디언, checksum은 앞의 모든 바이트의 CRC-32(IEEE). H=256이면 파일 크기 400,936바이트.
+- 불러올 때 magic, 버전, arch_hash(구조 식별값), H/QA/QB, 파일 크기, 체크섬을 차례로 검사하고 하나라도 어긋나면 거부한다(기존 망 유지).
+- 저장은 `atomic_save`(임시 파일 → fsync → rename)로 해서 중단돼도 반쯤 쓴 파일이 남지 않는다.
 
 ### 5.3 평가 디스패처 (`evaluate.h`)
 
@@ -836,9 +841,11 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 | `test perft-suite` | `data/perft_suite.epd` | 모든 노드 수 일치 |
 | `test unit [group]` | 단위 테스트 | 전부 PASS |
 | `test random-pos <n>` | 무작위 포지션 검증 | 0 실패 |
-| `test bench [깊이]` | `data/bench.epd` 12개, 기본 깊이 9, HCE 모드(M7 전까지), 포지션마다 TT·히스토리 초기화 | 노드 서명이 `BenchSignature`와 일치(회귀 감지), NPS 보고. 최상위 `bench`도 같음 |
+| `test bench [깊이]` | `data/bench.epd` 12개, 기본 깊이 9, HCE 모드, 포지션마다 TT·히스토리 초기화 | 노드 서명이 `BenchSignature`와 일치(회귀 감지), NPS 보고. 최상위 `bench`도 같음 |
+| `test bench-nnue [깊이]` | 같은 벤치를 NNUE 모드로 (고정 시드 무작위 시험 망) | 노드 서명이 `NnueBenchSignature`와 일치 |
+| `test nnue-gen <file> [seed]` | 무작위 시험 망 파일 생성 | — |
 | `test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]` | 엔진 대 엔진 대국 + SPRT (M5에서 앞당겨 구현, 프리셋 v1/v2; 망 비교는 M9) | 무작위 8수 오프닝을 색 바꿔 2판, 삼항 근사 LLR, α=β=0.05. 판정 즉시 결과 고정 |
-| `test all` | perft-suite + unit + random-pos + bench (M5 시점: perft-suite + unit 36개 + bench 서명) | |
+| `test all` | perft-suite + unit + random-pos + bench (M7 시점: perft-suite + unit 46개 + bench·bench-nnue 서명) | |
 
 **perft 스위트 (기준값)**
 
@@ -859,7 +866,8 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 | `movegen` | CAPTURES ∪ QUIETS == NON_EVASIONS (중복 없음), 체크 중 EVASIONS == LEGAL, QUIET_CHECKS ⊂ 체크 주는 수 |
 | `rules` | 50수, 기물 불충분 4종, 3회 동형(캐슬링/앙파상 권리 차이 반영), 스테일메이트, 체크메이트 |
 | `notation` | SAN 왕복(모호성 표기, 프로모션, 캐슬) |
-| `eval` | HCE 대칭 `hce(p) == -hce(flip(p))`, NNUE 대칭(오차 ≤ 1cp), 증분 갱신 == 처음부터 계산, 양자화 오차 범위 |
+| `eval` | HCE 대칭 `hce(p) == -hce(flip(p))`, 분해 합, 폰 캐시, 평가 모드·망 없음 거부 |
+| `nnue` | CRC-32·LE 입출력·원자적 저장, 특징 인덱스(관점 반전), 증분(지연) 갱신 == 재계산(무작위 대국·무르기·null move), 루트 캐시 == 재계산, 색 반전 대칭(정확히 일치), 정수 ≈ 부동소수(±2cp)·int32 == int64 경로, 파일 왕복·손상/구조 불일치/잘림 거부, NNUE·hybrid·2쓰레드 탐색과 망 교체 |
 | `search` | 메이트 인 N 퍼즐(정답 수와 mate 점수), TT mate 보정 왕복, 제한(노드/깊이/시간) 준수 |
 | `train` | PackedSample 왕복, 체크포인트 저장→로드 왕복(비트 일치), 데이터 꼬리 잘림 복구, 무작위 포지션 규칙 |
 
@@ -893,7 +901,7 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 | M4 | HCE 전체 카테고리, breakdown, pawn_cache | **완료**: 색 대칭(샘플 전 국면), 분해 합, 폰 캐시 일관성, 상식 검사 통과, `eval` 분해표 출력 |
 | M5 | 탐색 v2: PVS, aspiration, NMP+검증, LMR, 킬러/히스토리, SEE, 단계식 MovePicker, 체크 연장 | **완료**: bench 서명 2,312,395(깊이 9), v1 대비 SPRT(0, 10) H1 채택 (+64 =3 −11, 약 +288 Elo) |
 | M6 | Lazy SMP, root_select(랜덤 선택), engine 퍼사드 | **완료**: 쓰레드별 NPS 확장(아래 M6 메모), SMP·랜덤 선택 단위 테스트 |
-| M7 | NNUE 추론, 증분/캐시, 양자화, 파일 I/O | NNUE 단위 테스트 |
+| M7 | NNUE 추론, 증분/캐시, 양자화, 파일 I/O | **완료**: NNUE 단위 테스트 8개(증분 == 재계산, 루트 캐시, 색 반전 대칭, 정수 ≈ 부동소수 ±2cp, 파일 왕복·손상 거부, 탐색 연동), NNUE 벤치 서명 1,546,688 |
 | M8 | random_pos, dataformat, float_net, optimizer, trainer, checkpoint, 모드 A | 모드 A 1세대 실행, stop→resume 비트 일치 |
 | M9 | 모드 B, match/SPRT, 게이트 | 모드 B 게이트 통과 망 생성 |
 | M10 | UCI, 설정 저장, [Phase 2] 가지치기 실험, 다듬기 | GUI 연결 확인 |
@@ -947,3 +955,15 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 - NPS 확장(HCE, 3초, 4코어 컨테이너): 1 쓰레드 1.1~1.2M → 2 쓰레드 2.1~2.4M → 4 쓰레드 4.2~5.1M. 같은 시간에 도달 깊이 12 → 13~14.
 - HCE 안전한 체크 수정 검증: 새 가중치 대 M4 가중치(`test match v2 hce_m4`, 50ms/수) 411판 +180 =76 −155, **+21 Elo (95% 구간 −9 ~ +52)**. SPRT(0, 5)는 판정 전에 중단했으며 기력 저하는 보이지 않는다.
 
+### M7 구현 메모
+- 파일: `util/fileio.h`(LE BinWriter/BinReader, CRC-32, atomic_save, make_dirs 등), `util/simd.h`, `eval/nnue_arch.h`(상수·arch_hash), `eval/nnue_features.h`(관점별 인덱스), `eval/nnue_accumulator.h`(Network 배치, Accumulator, 스택, 루트 캐시), `eval/nnue.h`(순전파·파일 입출력·공유 망·시험 망).
+- 특징 인덱스(관점 p): 기물 `(우리0/상대1 ·6 + 종류−1)·64 + (p가 흑이면 sq^56)`, 캐슬링 `768 + {우리K, 우리Q, 상대K, 상대Q}`, 앙파상 `772 + 파일`. 앙파상은 실제 합법 캡처가 있을 때만 켜진다(Position의 epSquare 규약과 같음).
+- Accumulator 스택: 탐색 쓰레드마다 `MAX_PLY+4`칸. `make_move/make_null`(search.h)이 수를 둔 뒤 `push`(상태 포인터와 키만 기록), 무를 때 `pop`. 평가할 때 마지막으로 계산된 조상부터 DirtyPieces·캐슬링·앙파상 차이를 차례로 반영한다(지연 갱신). 경로의 변경 수가 기물 수보다 많으면 그 노드만 처음부터 계산한다. 기물 1개 이동은 `dst = src + add − sub` 한 번으로 처리한다.
+- 스택 최상단의 상태 포인터·키가 평가 대상과 다르면(탐색 밖 호출: CLI `eval` 등) 루트 캐시로 다시 맞춘다. 같은 주소의 StateInfo가 다른 포지션에 재사용되는 경우를 키로 구분한다.
+- 루트 캐시: 쓰레드마다 마지막 루트의 accumulator와 기물별 비트보드를 보관한다. 새 루트는 비트보드 차이(+캐슬링·앙파상 차이)만 반영하고, 차이가 기물 수 이상이거나 망이 바뀌었으면 처음부터 계산한다. `clearhash`에서 비운다.
+- 출력층 SIMD: AVX2·NEON은 int32 누적(`c·w`를 int32로 곱한 뒤 `c`를 한 번 더 곱함). 망을 불러올 때 `Σ QA²·|outW|`가 int32에 들어가는지 검사해 넘으면 int64 스칼라 경로로 바꾼다(정확성 보장, 학습 쪽 가중치 제약 없음). FT 갱신은 단순 루프(컴파일러 자동 벡터화). NEON 경로는 이 환경에서 aarch64·armv7 교차 컴파일만 확인했다 → 휴대폰에서 `test all`의 "int32/int64 경로 일치" 테스트로 검증한다.
+- 공유 망: `eval::set_network / current_network`(shared_ptr). 각 쓰레드의 EvalContext는 탐색 준비(prepare) 때 스냅숏을 쥔다. 망이 바뀌면 Engine이 다음 `go`에서 TT를 비우고(NNUE·hybrid 모드), 각 쓰레드는 평가 캐시·루트 캐시를 비운다. `EvalContext::set_fixed_network`로 엔진마다 다른 망을 고정할 수 있다(M9 게이트 대국용).
+- CLI: 최상위 `net [file]`, 세션 `net [file]`, `set net_path <file>`(바로 불러옴). 시작 시 `net_path`(기본 `nets/dolus.nnue`) 파일이 있으면 불러온다. 세션 `eval`은 현재 모드 평가와 함께 NNUE 단독 평가를 보여 준다.
+- 시험 망: `make_random_network(seed)`(학습 안 된 망, 기물 종류별 약한 편향). `test nnue-gen <file> [seed]`로 파일을 만들 수 있다. 기력은 의미가 없고 입출력·증분·탐색 연동 시험용이다.
+- 벤치: `test bench`는 HCE(서명 1,851,304), `test bench-nnue`는 시험 망 seed 7로 NNUE 경로(서명 1,546,688). 깊이 9 NPS(4코어 컨테이너, 1 쓰레드): HCE 1.3M, NNUE AVX2 2.6~4.2M, NNUE 스칼라 빌드 1.9M. 스칼라·AVX2·clang 빌드 모두 같은 서명.
+- 미결(M8에서 확정): 학습 단위(출력 1.0 = 100cp)와 SCALE=400의 관계. 추론은 파일 헤더의 SCALE을 그대로 쓰므로, 내보낼 때 SCALE=100으로 저장하거나 출력 가중치를 100/400배로 조정하는 방식 중 하나를 M8에서 정한다.

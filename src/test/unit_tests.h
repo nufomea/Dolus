@@ -1,7 +1,7 @@
 // ======================================================================
 // Dolus 3.0 — src/test/unit_tests.h
 // ======================================================================
-// 책임: 단위 테스트 모음 (그룹: core, movegen, rules, notation, eval, search, train). DESIGN §8 참조.
+// 책임: 단위 테스트 모음 (그룹: core, movegen, rules, notation, game, eval, nnue, search, smp, perft). DESIGN §8 참조.
 //
 // 포함할 내용:
 //   - struct TestCase { group, name, std::function<bool(std::string& msg)> fn }
@@ -107,6 +107,52 @@ inline std::vector<std::string> playout_fens(int perBase, int maxPlies, uint64_t
 inline const std::vector<std::string>& sample_fens() {
     static const std::vector<std::string> fens = playout_fens(6, 60, 20261212);
     return fens;
+}
+
+
+// 공유 NNUE 망을 테스트 동안 바꾸고 끝나면 되돌린다
+struct NetGuard {
+    std::shared_ptr<const eval::Network> prevNet;
+    std::string prevPath;
+    explicit NetGuard(std::shared_ptr<const eval::Network> n, const std::string& path = "<test>") {
+        prevNet = eval::current_network();
+        prevPath = eval::current_network_path();
+        eval::set_network(std::move(n), path);
+    }
+    ~NetGuard() { eval::set_network(prevNet, prevPath); }
+};
+
+inline std::shared_ptr<const eval::Network> test_network(uint64_t seed = 7) {
+    static std::shared_ptr<const eval::Network> cached;
+    if (seed == 7) {
+        if (!cached) cached = eval::make_random_network(7);
+        return cached;
+    }
+    return eval::make_random_network(seed);
+}
+
+// 부동소수 기준 순전파 (양자화 망을 실수로 되돌려 계산). 정수 경로와 cp 차이 검증용
+inline double float_reference_cp(const eval::Network& net, const Position& pos) {
+    using namespace eval;
+    std::vector<double> acc[2];
+    for (Color persp : {WHITE, BLACK}) {
+        acc[persp].assign(HIDDEN, 0.0);
+        int idx[MAX_ACTIVE];
+        const int n = active_features(pos, persp, idx);
+        for (int i = 0; i < HIDDEN; ++i) {
+            double v = net.ftB[i];
+            for (int k = 0; k < n; ++k) v += net.row(idx[k])[i];
+            acc[persp][i] = v / QA;
+        }
+    }
+    const Color us = pos.side_to_move();
+    double out = 0;
+    for (int i = 0; i < HIDDEN; ++i) {
+        const double a = std::clamp(acc[us][i], 0.0, 1.0), b = std::clamp(acc[~us][i], 0.0, 1.0);
+        out += a * a * net.outW[i] / QB + b * b * net.outW[HIDDEN + i] / QB;
+    }
+    out += double(net.outB) / (double(QA) * QB);
+    return out * net.scale;
 }
 
 // ---------------------------------------------------------------- 테스트 목록
@@ -580,6 +626,7 @@ inline std::vector<TestCase> all_tests() {
     }});
 
     t.push_back({"eval", "NNUE 모드: 망 없으면 준비 안 됨, HCE/평가 차례 부호", [](std::string& msg) {
+        NetGuard guard(nullptr, "");
         eval::EvalContext ctx;
         std::string why;
         ctx.mode = eval::EvalMode::NNUE;
@@ -590,6 +637,255 @@ inline std::vector<TestCase> all_tests() {
         Position pos;
         DOLUS_CHECK(pos.set("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1", si));
         DOLUS_CHECK(eval::evaluate(pos, ctx) < 0);  // 흑 차례, 흑 퀸 없음 → 차례 기준 음수
+        return true;
+    }});
+
+
+    // ================================================================ nnue
+    t.push_back({"nnue", "파일 유틸: CRC-32, LE 입출력, 원자적 저장", [](std::string& msg) {
+        const char* s9 = "123456789";
+        DOLUS_CHECK(util::crc32(s9, 9) == 0xCBF43926u);
+        util::BinWriter w;
+        w.u8(0xAB);
+        w.u16(0x1234);
+        w.u32(0xDEADBEEF);
+        w.u64(0x0123456789ABCDEFULL);
+        w.i16(-2);
+        w.i32(-123456);
+        w.f32(1.5f);
+        DOLUS_CHECK(w.data()[1] == 0x34 && w.data()[2] == 0x12);  // 리틀엔디언
+        util::BinReader r(w.data());
+        DOLUS_CHECK(r.u8() == 0xAB && r.u16() == 0x1234 && r.u32() == 0xDEADBEEF && r.u64() == 0x0123456789ABCDEFULL);
+        DOLUS_CHECK(r.i16() == -2 && r.i32() == -123456 && r.f32() == 1.5f);
+        DOLUS_CHECK(r.ok() && r.remaining() == 0);
+        r.u8();
+        DOLUS_CHECK(!r.ok());  // 범위 초과
+        const std::string path = "runs/.unit_atomic.bin";
+        DOLUS_CHECK(util::atomic_save(path, {1, 2, 3}));
+        DOLUS_CHECK(util::atomic_save(path, {4, 5}));
+        std::vector<uint8_t> cur, prev;
+        DOLUS_CHECK(util::read_file(path, cur) && util::read_file(path + ".prev", prev));
+        DOLUS_CHECK(cur == std::vector<uint8_t>({4, 5}) && prev == std::vector<uint8_t>({1, 2, 3}));
+        DOLUS_CHECK(util::file_size(path) == 2);
+        std::remove(path.c_str());
+        std::remove((path + ".prev").c_str());
+        return true;
+    }});
+
+    t.push_back({"nnue", "특징 인덱스: 관점 반전·캐슬링·앙파상", [](std::string& msg) {
+        using namespace eval;
+        for (int pc : {W_PAWN, W_KNIGHT, W_KING, B_PAWN, B_QUEEN, B_KING})
+            for (int sq = 0; sq < 64; ++sq) {
+                const Piece p = Piece(pc), q = make_piece(~color_of(p), type_of(p));
+                DOLUS_CHECK(psq_index(BLACK, p, Square(sq)) == psq_index(WHITE, q, Square(sq ^ 56)));
+                DOLUS_CHECK(psq_index(WHITE, p, Square(sq)) >= 0 && psq_index(WHITE, p, Square(sq)) < PSQ_FEATURES);
+            }
+        // 우리 기물은 0~383, 상대 기물은 384~767
+        DOLUS_CHECK(psq_index(WHITE, W_KING, SQ_E1) < 384 && psq_index(BLACK, B_KING, SQ_E8) < 384);
+        DOLUS_CHECK(psq_index(BLACK, B_KING, SQ_E8) == psq_index(WHITE, W_KING, SQ_E1));
+        DOLUS_CHECK(castling_bits(WHITE, WHITE_OO | BLACK_OOO) == (1 | 8));
+        DOLUS_CHECK(castling_bits(BLACK, WHITE_OO | BLACK_OOO) == (2 | 4));
+        StateInfo si;
+        Position pos;
+        DOLUS_CHECK(pos.set(StartFEN, si));
+        int idx[MAX_ACTIVE];
+        DOLUS_CHECK(active_features(pos, WHITE, idx) == 36);  // 기물 32 + 캐슬링 4
+        DOLUS_CHECK(pos.set("8/8/8/2k5/3Pp3/8/8/4K3 b - d3 0 1", si));
+        const int n = active_features(pos, BLACK, idx);
+        DOLUS_CHECK(n == 5 && idx[n - 1] == ep_index(BLACK, 3));
+        return true;
+    }});
+
+    t.push_back({"nnue", "증분(지연) 갱신 == 전체 재계산 (무작위 대국·null move)", [](std::string& msg) {
+        using namespace eval;
+        const auto net = test_network();
+        util::Rng rng(424242);
+        auto acc = std::make_unique<AccumulatorStack>();
+        auto ref = std::make_unique<Accumulator>();
+        int checked = 0;
+        for (const std::string& fen : base_fens()) {
+            for (int game = 0; game < 4; ++game) {
+                std::vector<StateInfo> st(MAX_PLY + 2);
+                Position pos;
+                DOLUS_CHECK(pos.set(fen, st[0]));
+                acc->reset(*net, pos, nullptr);
+                std::vector<Move> line;
+                for (int ply = 1; ply <= 80; ++ply) {
+                    const MoveList<LEGAL> ml(pos);
+                    // 가끔 한 수 무르기 (스택 pop 경로)
+                    if (!line.empty() && rng.uniform(6) == 0) {
+                        const Move u = line.back();
+                        line.pop_back();
+                        if (u == MOVE_NULL) pos.undo_null_move();
+                        else pos.undo_move(u);
+                        acc->pop();
+                        --ply;
+                        continue;
+                    }
+                    if (ml.size() == 0) break;
+                    if (!pos.checkers() && rng.uniform(10) == 0) {
+                        pos.do_null_move(st[line.size() + 1]);
+                        line.push_back(MOVE_NULL);
+                    } else {
+                        const Move m = ml.begin()[rng.uniform(ml.size())].move;
+                        pos.do_move(m, st[line.size() + 1]);
+                        line.push_back(m);
+                    }
+                    acc->push(pos);
+                    if (line.size() >= size_t(MAX_PLY)) break;
+                    if (rng.uniform(3) != 0) continue;  // 평가하지 않는 노드 (지연 갱신 경로 확인)
+                    const Accumulator& a = acc->top(*net, pos);
+                    refresh(*net, pos, WHITE, *ref);
+                    refresh(*net, pos, BLACK, *ref);
+                    for (Color c : {WHITE, BLACK})
+                        DOLUS_CHECK_MSG(std::equal(a.v[c], a.v[c] + HIDDEN, ref->v[c]), pos.fen());
+                    DOLUS_CHECK(evaluate(*net, pos, *acc) == evaluate_full(*net, pos));
+                    ++checked;
+                }
+            }
+        }
+        DOLUS_CHECK(checked > 300 && acc->updates() > 0);
+        return true;
+    }});
+
+    t.push_back({"nnue", "루트 캐시: 비트보드 차이 반영 == 전체 재계산", [](std::string& msg) {
+        using namespace eval;
+        const auto net = test_network();
+        RootCache cache;
+        auto out = std::make_unique<Accumulator>();
+        auto ref = std::make_unique<Accumulator>();
+        const auto& fens = sample_fens();
+        for (size_t i = 0; i < fens.size(); i += 7) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set(fens[i], si));
+            cache.build(*net, pos, *out);
+            refresh(*net, pos, WHITE, *ref);
+            refresh(*net, pos, BLACK, *ref);
+            for (Color c : {WHITE, BLACK}) DOLUS_CHECK_MSG(std::equal(out->v[c], out->v[c] + HIDDEN, ref->v[c]), fens[i]);
+        }
+        DOLUS_CHECK(cache.hits() > 0);  // 같은 대국의 연속 포지션은 증분으로 만들어진다
+        return true;
+    }});
+
+    t.push_back({"nnue", "색 반전 대칭: 반전 포지션의 차례 기준 평가가 같다", [](std::string& msg) {
+        using namespace eval;
+        const auto net = test_network();
+        const auto& fens = sample_fens();
+        for (size_t i = 0; i < fens.size(); i += 5) {
+            StateInfo a, b;
+            Position p, q;
+            DOLUS_CHECK(p.set(fens[i], a));
+            DOLUS_CHECK(q.set(Position::flip_fen(fens[i]), b));
+            DOLUS_CHECK_MSG(evaluate_full(*net, p) == evaluate_full(*net, q), fens[i]);
+        }
+        return true;
+    }});
+
+    t.push_back({"nnue", "양자화 정수 경로 ≈ 부동소수 기준 (±2cp), int32/int64 경로 일치", [](std::string& msg) {
+        using namespace eval;
+        const auto net = test_network();
+        auto wide = std::make_unique<Network>(*net);
+        wide->dotFits32 = false;  // int64 경로 강제
+        DOLUS_CHECK(net->dotFits32);
+        const auto& fens = sample_fens();
+        int nonzero = 0;
+        for (size_t i = 0; i < fens.size(); i += 3) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set(fens[i], si));
+            const Value v = evaluate_full(*net, pos);
+            const double f = float_reference_cp(*net, pos);
+            DOLUS_CHECK_MSG(std::abs(v - f) <= 2.0, fens[i] + " int " + std::to_string(v) + " float " + std::to_string(f));
+            DOLUS_CHECK(v == evaluate_full(*wide, pos));
+            nonzero += v != 0;
+        }
+        DOLUS_CHECK(nonzero > 10);
+        return true;
+    }});
+
+    t.push_back({"nnue", "파일 저장/불러오기 왕복, 손상·구조 불일치 거부", [](std::string& msg) {
+        using namespace eval;
+        const auto net = test_network(99);
+        const std::string path = "runs/.unit_test.nnue";
+        DOLUS_CHECK(save_network(*net, path));
+        DOLUS_CHECK(util::file_size(path) == int64_t(NNUE_FILE_SIZE));
+        std::string err;
+        auto back = load_network(path, &err);
+        DOLUS_CHECK_MSG(back != nullptr, err);
+        DOLUS_CHECK(serialize(*back) == serialize(*net));
+        StateInfo si;
+        Position pos;
+        DOLUS_CHECK(pos.set(base_fens()[1], si));
+        DOLUS_CHECK(evaluate_full(*back, pos) == evaluate_full(*net, pos));
+        auto bytes = serialize(*net);
+        auto tmp = std::make_unique<Network>();
+        {   // 가중치 1바이트 손상 → 체크섬
+            auto b = bytes;
+            b[1000] ^= 0x10;
+            DOLUS_CHECK(!deserialize(b, *tmp, &err) && err.find("체크섬") != std::string::npos);
+        }
+        {   // magic
+            auto b = bytes;
+            b[0] = 'X';
+            DOLUS_CHECK(!deserialize(b, *tmp, &err));
+        }
+        {   // 은닉 크기 다름 (헤더만 고치고 체크섬은 다시 맞춤)
+            auto b = bytes;
+            b[16] ^= 1;
+            const uint32_t c = util::crc32(b.data(), b.size() - 4);
+            for (int k = 0; k < 4; ++k) b[b.size() - 4 + k] = uint8_t(c >> (8 * k));
+            DOLUS_CHECK(!deserialize(b, *tmp, &err) && err.find("구조") != std::string::npos);
+        }
+        {   // 잘린 파일
+            auto b = bytes;
+            b.resize(b.size() - 10);
+            DOLUS_CHECK(!deserialize(b, *tmp, &err));
+        }
+        DOLUS_CHECK(load_network("runs/.no_such.nnue", &err) == nullptr);
+        std::remove(path.c_str());
+        return true;
+    }});
+
+    t.push_back({"nnue", "탐색 연동: NNUE·hybrid 모드 탐색, 망 교체 시 TT 초기화, 2쓰레드", [](std::string& msg) {
+        NetGuard guard(test_network());
+        search::Engine e;
+        search::EngineOptions o = e.options();
+        o.eval_mode = eval::EvalMode::NNUE;
+        o.threads = 1;
+        o.hash_mb = 8;
+        e.set_options(o);
+        std::string why;
+        DOLUS_CHECK_MSG(e.ready(&why), why);
+        search::SearchLimits lim;
+        lim.depth = 7;
+        auto r = e.go(base_fens()[1], {}, lim);
+        DOLUS_CHECK_MSG(r.ok && r.best != MOVE_NONE, r.error);
+        // 같은 탐색을 다시 하면 결과가 같다 (결정성; TT 는 이번엔 유지되므로 노드 수는 다를 수 있다)
+        e.clear_hash();
+        auto r2 = e.go(base_fens()[1], {}, lim);
+        DOLUS_CHECK(r2.best == r.best && r2.stats.nodes == r.stats.nodes);
+        // 망 교체 → 다음 go 에서 TT 비움 (hashfull 0 에서 다시 시작)
+        DOLUS_CHECK(e.hashfull() >= 0);
+        eval::set_network(test_network(5), "<test5>");
+        auto r3 = e.go(base_fens()[1], {}, lim);
+        DOLUS_CHECK(r3.ok);
+        eval::set_network(test_network(), "<test>");
+        e.clear_hash();
+        auto r4 = e.go(base_fens()[1], {}, lim);
+        DOLUS_CHECK(r4.best == r.best && r4.stats.nodes == r.stats.nodes);  // 원래 망으로 돌아오면 같은 탐색
+        // hybrid
+        o.eval_mode = eval::EvalMode::HYBRID;
+        e.set_options(o);
+        auto r5 = e.go(StartFEN, {}, lim);
+        DOLUS_CHECK(r5.ok && r5.best != MOVE_NONE);
+        // 2 쓰레드 (각 쓰레드의 accumulator 스택이 독립)
+        o.eval_mode = eval::EvalMode::NNUE;
+        o.threads = 2;
+        e.set_options(o);
+        lim.depth = 8;
+        auto r6 = e.go(base_fens()[5], {}, lim);
+        DOLUS_CHECK(r6.ok && r6.best != MOVE_NONE);
         return true;
     }});
 

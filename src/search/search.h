@@ -138,6 +138,7 @@ public:
             res.error = why;
             return res;
         }
+        eval_.begin_search(pos_);  // NNUE: 루트 accumulator (루트 캐시로 차이만 반영)
 
         tm_.init(limits, pos_.side_to_move());
         sw_.start();
@@ -218,9 +219,9 @@ public:
         rootDepth_ = std::max(1, depth + 1);
         ss_[0].currentMove = m;
         ss_[0].movedPiece = pos_.piece_on(from_sq(m));
-        pos_.do_move(m, sst_[0]);
+        make_move(m, sst_[0]);
         const Value v = -negamax(-beta, -alpha, depth, 1, true, false);
-        pos_.undo_move(m);
+        unmake_move(m);
         verifying_ = false;
         verifyNodeLimit_ = 0;
         ok = !stopped();
@@ -229,6 +230,24 @@ public:
     }
 
 private:
+    // 수 두기/무르기 + NNUE accumulator 스택 동기화 (push 는 상태 포인터만 기록, 계산은 평가 시점)
+    void make_move(Move m, StateInfo& st) {
+        pos_.do_move(m, st);
+        eval_.push(pos_);
+    }
+    void unmake_move(Move m) {
+        pos_.undo_move(m);
+        eval_.pop();
+    }
+    void make_null(StateInfo& st) {
+        pos_.do_null_move(st);
+        eval_.push(pos_);
+    }
+    void unmake_null() {
+        pos_.undo_null_move();
+        eval_.pop();
+    }
+
     const HistoryTables* hist_ptr() const { return feat_.history ? &hist_ : nullptr; }
 
     // ------------------------------------------------------------ IDS + Aspiration
@@ -343,7 +362,7 @@ private:
             const int ext = (feat_.check_ext && givesCheck && pos_.see_ge(m, 0)) ? 1 : 0;
             ss_[0].currentMove = m;
             ss_[0].movedPiece = pos_.piece_on(from_sq(m));
-            pos_.do_move(m, sst_[0]);
+            make_move(m, sst_[0]);
             Value v;
             if (i == 0) {
                 v = -negamax(-beta, -alpha, depth - 1 + ext, 1, true, false);
@@ -351,7 +370,7 @@ private:
                 v = -negamax(-alpha - 1, -alpha, depth - 1 + ext, 1, false, true);
                 if (v > alpha && v < beta && !stopped()) v = -negamax(-beta, -alpha, depth - 1 + ext, 1, true, false);
             }
-            pos_.undo_move(m);
+            unmake_move(m);
             rm.nodes += nodes() - nodesBefore;
             if (stopped()) return best;
 
@@ -482,9 +501,9 @@ private:
             ++stats_.nmp_tries;
             ss.currentMove = MOVE_NULL;
             ss.movedPiece = NO_PIECE;
-            pos_.do_null_move(sst_[ply]);
+            make_null(sst_[ply]);
             Value v = -negamax(-beta, -beta + 1, depth - 1 - R, ply + 1, false, !cutNode);
-            pos_.undo_null_move();
+            unmake_null();
             if (stopped()) return 0;
             if (v >= beta) {
                 if (v >= MATE_IN_MAX_PLY) v = beta;  // 증명되지 않은 메이트는 돌려주지 않음
@@ -539,7 +558,7 @@ private:
 
             ss.currentMove = m;
             ss.movedPiece = moved;
-            pos_.do_move(m, sst_[ply]);
+            make_move(m, sst_[ply]);
             Value v;
             if (moveCount == 1) {
                 v = -negamax(-beta, -alpha, newDepth, ply + 1, pvNode, pvNode ? false : !cutNode);
@@ -556,7 +575,7 @@ private:
                 }
                 if (pvNode && v > alpha && v < beta && !stopped()) v = -negamax(-beta, -alpha, newDepth, ply + 1, true, false);
             }
-            pos_.undo_move(m);
+            unmake_move(m);
             if (stopped()) return 0;
 
             if (v > best) {
@@ -638,9 +657,9 @@ private:
                     if (staticEval + gain + 200 < alpha) continue;
                 }
             }
-            pos_.do_move(m, sst_[ply]);
+            make_move(m, sst_[ply]);
             const Value v = -qsearch(-beta, -alpha, ply + 1, pvNode);
-            pos_.undo_move(m);
+            unmake_move(m);
             if (stopped()) return 0;
             if (v > best) {
                 best = v;

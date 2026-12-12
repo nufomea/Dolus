@@ -62,6 +62,11 @@ inline void print_eval(std::ostream& out, Position& pos, search::Engine& engine)
     std::string why;
     if (!engine.ready(&why)) out << " — " << why << "\n";
     else out << " → " << search::format_score(search::white_view(eval::evaluate(pos, engine.eval_context()), pos.side_to_move())) << "\n";
+    if (const auto net = eval::current_network()) {
+        const Value nn = eval::evaluate_full(*net, pos);
+        out << "  NNUE 단독: " << search::format_score(search::white_view(nn, pos.side_to_move())) << "  ("
+            << eval::current_network_path() << ")\n";
+    }
 }
 
 class PlaySession {
@@ -473,8 +478,15 @@ private:
             engine_.set_options(opt);
             if (!engine_.ready(&why)) std::cout << "주의: " << why << "\n";
             return;
-        } else if (c == "net") {
-            std::cout << "NNUE 망 불러오기는 M7 에서 구현됩니다.\n";
+        } else if (c == "net") {  // net [file]: 공유 망 교체 (다음 탐색에서 TT 를 비운다)
+            if (v.empty()) {
+                const std::string p = eval::current_network_path();
+                std::cout << "NNUE 망: " << (p.empty() ? "없음" : p) << "\n";
+            } else if (load_net_file(v, std::cout)) {
+                settings_.engine.net_path = v;
+                std::string why;
+                if (!engine_.ready(&why)) std::cout << "주의: " << why << "\n";
+            }
             return;
         } else if (c == "random") {  // random <cp> [until_ply] [후보 K] [uniform|weighted] [temp]
             if (v.empty()) {

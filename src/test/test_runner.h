@@ -36,11 +36,13 @@ inline void print_test_help(std::ostream& out) {
     out << "test perft <깊이> [FEN]      현재(또는 지정) 포지션 perft\n"
            "test divide <깊이> [FEN]     수별 perft\n"
            "test perft-suite [최대깊이]  data/perft_suite.epd 검증\n"
-           "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, search, perft)\n"
-           "test bench [깊이]            고정 포지션 벤치 (노드 서명, NPS)\n"
+           "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, nnue, search, smp, perft)\n"
+           "test bench [깊이]            고정 포지션 벤치, HCE (노드 서명, NPS)\n"
+           "test bench-nnue [깊이]       같은 벤치를 NNUE 경로로 (무작위 시험 망, 서명·NPS)\n"
+           "test nnue-gen <file> [seed]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n"
            "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = 현재, hce_m4 = 현재 탐색 + M4 HCE 가중치)\n"
-           "test all                     perft-suite + unit + bench 서명\n";
+           "test all                     perft-suite + unit + bench·bench-nnue 서명\n";
 }
 
 // args[0] == "test"
@@ -88,6 +90,31 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             out << "서명 불일치: 기준 " << BenchSignature << " (탐색·평가가 바뀌었으면 BenchSignature 갱신)\n";
             return 1;
         }
+        return 0;
+    }
+    if (cmd == "bench-nnue") {
+        const int depth = args.size() > 2 ? std::stoi(args[2]) : BenchDepth;
+        const BenchResult br = run_bench(depth, data_path("bench.epd"), out, true, true);
+        if (!br.ok) return 1;
+        if (depth == BenchDepth && NnueBenchSignature != 0 && br.nodes != NnueBenchSignature) {
+            out << "서명 불일치: 기준 " << NnueBenchSignature << " (탐색·NNUE 가 바뀌었으면 NnueBenchSignature 갱신)\n";
+            return 1;
+        }
+        return 0;
+    }
+    if (cmd == "nnue-gen") {
+        if (args.size() < 3) {
+            out << "사용법: test nnue-gen <file> [seed]\n";
+            return 1;
+        }
+        const uint64_t seed = args.size() > 3 ? std::stoull(args[3]) : NnueBenchSeed;
+        auto net = eval::make_random_network(seed);
+        if (!eval::save_network(*net, args[2])) {
+            out << "저장 실패: " << args[2] << "\n";
+            return 1;
+        }
+        out << "무작위 시험 망 저장: " << args[2] << " (seed " << seed << ", " << eval::NNUE_FILE_SIZE
+            << " 바이트). 학습되지 않은 망이라 기력은 의미가 없습니다.\n";
         return 0;
     }
     if (cmd == "match") {
@@ -143,8 +170,12 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         const bool a = run_perft_suite(data_path("perft_suite.epd"), 0, out);
         const bool b = run_unit_tests("", out) == 0;
         const BenchResult br = run_bench(BenchDepth, data_path("bench.epd"), out, false);
-        const bool c = br.ok && (BenchSignature == 0 || br.nodes == BenchSignature);
+        bool c = br.ok && (BenchSignature == 0 || br.nodes == BenchSignature);
         if (br.ok && !c) out << "벤치 서명 불일치: 기준 " << BenchSignature << "\n";
+        const BenchResult bn = run_bench(BenchDepth, data_path("bench.epd"), out, false, true);
+        const bool d = bn.ok && (NnueBenchSignature == 0 || bn.nodes == NnueBenchSignature);
+        if (bn.ok && !d) out << "NNUE 벤치 서명 불일치: 기준 " << NnueBenchSignature << "\n";
+        c = c && d;
         out << "test all: " << (a && b && c ? "전부 통과" : "실패 있음") << "\n";
         return a && b && c ? 0 : 1;
     }

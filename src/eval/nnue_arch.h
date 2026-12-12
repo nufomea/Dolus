@@ -21,6 +21,33 @@
 
 namespace dolus::eval {
 
-// TODO: 구현 (docs/DESIGN.md §10 로드맵 참조)
+
+constexpr int PSQ_FEATURES = 768;    // 12 기물 × 64 칸
+constexpr int CASTLING_FEATURES = 4;  // 우리 K, 우리 Q, 상대 K, 상대 Q
+constexpr int EP_FEATURES = 8;        // 앙파상 파일
+constexpr int EXTRA_FEATURES = CASTLING_FEATURES + EP_FEATURES;
+constexpr int INPUTS = PSQ_FEATURES + EXTRA_FEATURES;  // 780
+constexpr int HIDDEN = 256;
+constexpr int QA = 255;    // Feature Transformer 양자화 배율
+constexpr int QB = 64;     // 출력 가중치 양자화 배율
+constexpr int SCALE = 400;  // 기본 출력 배율 (파일 헤더 값이 실제로 쓰인다)
+
+// 한 관점에서 동시에 활성화될 수 있는 특징 수의 상한 (기물 32 + 캐슬링 4 + 앙파상 1)
+constexpr int MAX_ACTIVE = 32 + CASTLING_FEATURES + 1;
+
+constexpr char NNUE_MAGIC[8] = {'D', 'L', 'S', '3', 'N', 'N', 'U', 'E'};
+constexpr uint32_t NNUE_VERSION = 1;
+
+// 구조 식별값: 입력/은닉 크기, 활성화, 출력 결합 방식을 FNV-1a 로 섞는다.
+// 구조가 바뀌면 값이 달라져 맞지 않는 망 파일을 거부한다.
+constexpr uint32_t fnv1a(const char* s, uint32_t h = 2166136261u) {
+    return *s ? fnv1a(s + 1, (h ^ uint32_t(uint8_t(*s))) * 16777619u) : h;
+}
+constexpr uint32_t arch_hash() {
+    return fnv1a("dolus3:psq768+castle4+ep8:ft-shared:screlu:concat-stm-them:out1")
+         ^ (uint32_t(INPUTS) << 16) ^ uint32_t(HIDDEN);
+}
+
+static_assert(HIDDEN % 16 == 0, "HIDDEN 은 SIMD 폭(16)의 배수여야 한다");
 
 }  // namespace dolus::eval
