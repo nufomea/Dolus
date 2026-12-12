@@ -891,7 +891,7 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 | M2 | notation, game(규칙·종료), board_view, play 세션(사람 vs 사람) | **완료**: SAN 왕복·모호성·종료 규칙·PGN 테스트 통과 |
 | M3 | 탐색 v1: negamax+AB, QS, TT, IDS, limits/timeman, stats, 재료 전용 HCE | **완료**: 엔진 대국·분석 가능, mate 1·2수(색 반전 포함), 깊이·노드 제한 테스트 통과. 계획보다 앞당김: 루트/내부 PVS, 킬러, QS의 SEE<0·델타 가지치기. 종료 사유에 TIMEOUT 추가 |
 | M4 | HCE 전체 카테고리, breakdown, pawn_cache | **완료**: 색 대칭(샘플 전 국면), 분해 합, 폰 캐시 일관성, 상식 검사 통과, `eval` 분해표 출력 |
-| M5 | 탐색 v2: PVS, aspiration, NMP+검증, LMR, 킬러/히스토리, SEE, 단계식 MovePicker, 체크 연장 | **완료**: bench 서명 확정, v1 대비 SPRT(0, 10) 결과는 아래 M5 메모 |
+| M5 | 탐색 v2: PVS, aspiration, NMP+검증, LMR, 킬러/히스토리, SEE, 단계식 MovePicker, 체크 연장 | **완료**: bench 서명 2,312,395(깊이 9), v1 대비 SPRT(0, 10) H1 채택 (+64 =3 −11, 약 +288 Elo) |
 | M6 | Lazy SMP, root_select(랜덤 선택), engine 퍼사드 | 쓰레드별 NPS 확장, 랜덤 선택 테스트 |
 | M7 | NNUE 추론, 증분/캐시, 양자화, 파일 I/O | NNUE 단위 테스트 |
 | M8 | random_pos, dataformat, float_net, optimizer, trainer, checkpoint, 모드 A | 모드 A 1세대 실행, stop→resume 비트 일치 |
@@ -933,5 +933,6 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 - 체크 연장: `gives_check && SEE ≥ 0 && ply < 2·rootDepth`. 루트에도 적용.
 - Aspiration: 깊이 4부터 `±25`, 실패한 쪽을 `v ∓ delta`(delta 2배)로 넓히고 delta > 1000이면 무한 창.
 - 루트 정렬: 반복이 끝나면 점수 순, 같으면 이번 반복 서브트리 노드 수 순. 중단된 반복에서는 이전 최선보다 높은 점수(fail-high 하한 포함)가 나온 수만 채택한다.
-- 벤치(깊이 8, 12개 포지션) 노드 수: v1 24,200,881 → v2 1,165,313.
+- 벤치(깊이 8, 12개 포지션) 노드 수: v1 24,200,881 → v2 1,237,788. 서명(깊이 9) 2,312,395.
+- SPRT v2 대 v1 (HCE, 수당 50ms, 무작위 8수 오프닝, elo0=0, elo1=10): **+64 =3 −11 (78판), Elo +288, LLR 2.99 → H1 채택**.
 

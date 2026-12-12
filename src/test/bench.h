@@ -25,7 +25,7 @@ namespace dolus::test {
 // 벤치 기본값. 탐색·평가를 바꾸면 `test bench` 를 실행해 서명을 확인하고 BenchSignature 를 갱신한다.
 // 평가 모드는 NNUE(M7) 전까지 HCE 로 고정한다. (M7 이후 NNUE 기준으로 서명을 다시 정한다)
 inline constexpr int BenchDepth = 9;
-inline constexpr uint64_t BenchSignature = 0;  // 0 = 미정 (첫 실행 값을 기록)
+inline constexpr uint64_t BenchSignature = 2312395;  // M5 (HCE, 깊이 9)
 
 inline std::vector<std::string> load_bench_fens(const std::string& path) {
     std::vector<std::string> fens;
