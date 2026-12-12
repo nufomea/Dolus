@@ -34,7 +34,7 @@ public:
             const int64_t remaining = std::max<int64_t>(1, us == WHITE ? l.wtime : l.btime);
             const int64_t inc = us == WHITE ? l.winc : l.binc;
             const int64_t mtg = l.movestogo > 0 ? l.movestogo : 30;
-            const int64_t overhead = 20;  // 입출력 지연 여유
+            const int64_t overhead = std::max<int64_t>(0, l.overhead_ms);  // 입출력 지연 여유 (기본 20ms)
             int64_t soft = remaining / mtg + inc * 3 / 4;
             int64_t hard = std::min(remaining / 4, soft * 4);
             hard = std::max<int64_t>(1, std::min(hard, remaining - overhead));

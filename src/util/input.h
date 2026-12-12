@@ -6,6 +6,7 @@
 // 포함할 내용:
 //   - class AsyncInput { start(), stop(), bool poll(std::string& line), bool wait_line(std::string&) }
 //   - 전역 인스턴스 1개 (std::cin은 이 쓰레드만 읽는다)
+//   - bool stdin_is_terminal() (GUI 연결이면 false → 배너·프롬프트 생략)
 //
 // 사용처: cli/play_session.h, cli/train_cli.h, cli/uci.h, train/train_loop.h
 // 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::util, 상대 경로 include.
@@ -14,6 +15,12 @@
 #pragma once
 
 #include <atomic>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+#include <cstdio>
 #include <condition_variable>
 #include <deque>
 #include <iostream>
@@ -27,6 +34,15 @@ namespace dolus::util {
 // 탐색·학습처럼 오래 걸리는 작업 중에도 "stop" 같은 입력을 받을 수 있게 한다.
 // start() 이후에는 std::cin 을 이 클래스만 읽어야 한다.
 // 쓰레드를 만들 수 없는 환경에서는 동기 읽기로 대체된다(이때 poll 은 항상 false).
+// 표준 입력이 터미널인가 (GUI·파이프 연결이면 false)
+inline bool stdin_is_terminal() {
+#if defined(_WIN32)
+    return _isatty(_fileno(stdin)) != 0;
+#else
+    return isatty(fileno(stdin)) != 0;
+#endif
+}
+
 class AsyncInput {
 public:
     static AsyncInput& instance() {

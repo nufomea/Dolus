@@ -4,7 +4,7 @@
 // 책임: 탐색 제한과 수 선택 정책 정의.
 //
 // 포함할 내용:
-//   - struct SearchLimits { int64_t time_ms, nodes; int depth; int64_t wtime, btime, winc, binc; int movestogo; bool infinite; }
+//   - struct SearchLimits { int64_t time_ms, nodes; int depth; int64_t wtime, btime, winc, binc; int movestogo; bool infinite; overhead_ms }
 //   - struct SelectionPolicy { int random_margin_cp, random_until_ply, random_max_candidates; enum {UNIFORM, WEIGHTED} mode; double temperature; }
 //   - struct EngineOptions { int threads; size_t hash_mb; EvalMode(nnue/hce/hybrid); double hce_weight; bool keep_tt; bool phase2_pruning; std::string net_path; }
 //
@@ -38,6 +38,7 @@ struct SearchLimits {
     int movestogo = 0;
     bool infinite = false;
     bool stop_on_mate = true;  // 메이트가 증명되면 중단 (UCI go infinite 만 false)
+    int64_t overhead_ms = 20;  // 시계 대국에서 남겨 둘 입출력 지연 여유 (UCI Move Overhead)
 
     bool use_clock() const { return wtime > 0 || btime > 0; }
     bool unlimited() const { return !time_ms && !nodes && !depth && !use_clock(); }

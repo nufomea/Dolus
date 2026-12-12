@@ -4,7 +4,7 @@
 // 책임: 메인 메뉴 REPL.
 //
 // 포함할 내용:
-//   - int run_cli(int argc, char** argv) : 첫 입력이 'uci'면 UCI 모드, 메뉴: play, analyze, train, test, bench, uci, set/show/save, help, quit
+//   - int run_cli(int argc, char** argv) : 'uci' 입력(또는 ./dolus3 uci)이면 UCI 모드, 터미널이 아니면 배너·프롬프트 생략, 메뉴: play, analyze, train, test, bench, uci, set/show/save, help, quit
 //
 // 사용처: main.cpp
 // 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::cli, 상대 경로 include.
@@ -12,6 +12,8 @@
 // ======================================================================
 #pragma once
 
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -27,7 +29,7 @@
 namespace dolus::cli {
 
 inline void print_help() {
-    std::cout << "Dolus 3.0 (M8 단계: 탐색 v2·HCE·NNUE·학습 모드 A)\n"
+    std::cout << "Dolus 3.0 (M10: 탐색 v2·HCE·NNUE·학습 모드 A/B·UCI)\n"
                  "  play                 대국 세션 (기본: 엔진이 흑)\n"
                  "  analyze              분석 전용 세션\n"
                  "  play|analyze fen <FEN>  지정 국면에서 시작\n"
@@ -39,7 +41,7 @@ inline void print_help() {
                  "  net [file]           NNUE 망 불러오기 / 현재 망 보기\n"
                  "  help, quit\n"
                  "  train ...            NNUE 학습 (train 만 입력하면 도움말)\n"
-                 "  (uci 는 M10 에서 추가)\n";
+                 "  uci                  UCI 모드 (GUI 연결; ./dolus3 uci 로도 시작)\n";
 }
 
 struct CliState {
@@ -55,7 +57,17 @@ inline bool execute(CliState& st, const std::vector<std::string>& w, int& status
     const std::string& c = w[0];
     if (c == "quit" || c == "exit") return false;
     if (c == "help") print_help();
-    else if (c == "test") status = test::run_test_command(w);
+    else if (c == "test") {
+        status = test::run_test_command(w);
+        // UCI 는 cli 계층이라 test 계층에서 부를 수 없다: test all / test uci 는 여기서 덧붙인다
+        if (w.size() > 1 && (w[1] == "all" || w[1] == "uci")) {
+            const bool u = uci_self_test(std::cout);
+            if (!u) {
+                status = 1;
+                if (w[1] == "all") std::cout << "test all: 실패 (UCI)\n";
+            }
+        }
+    }
     else if (c == "play" || c == "analyze") {
         apply_engine_settings(st);
         std::string why;
@@ -88,10 +100,25 @@ inline bool execute(CliState& st, const std::vector<std::string>& w, int& status
         if (w.size() > 1) a.push_back(w[1]);
         test::run_test_command(a);
     } else if (c == "train") status = run_train_command(w);
-    else if (c == "uci")
-        std::cout << "uci 명령은 M10 에서 구현됩니다.\n";
+    else if (c == "uci") {
+        util::AsyncInput::instance().start();
+        status = uci_loop(st.settings, st.engine);
+        return false;  // UCI 의 quit = 프로그램 종료
+    }
     else std::cout << "알 수 없는 명령: " << c << " (help 참고)\n";
     return true;
+}
+
+// 입력 쓰레드가 아직 표준 입력을 읽고 있으면(GUI·파이프가 열린 채 quit) 일반 종료는 stdio 정리에서
+// stdin 잠금을 기다리며 멈춘다. 출력을 비운 뒤 바로 종료한다 (파일은 모두 이미 닫힘·동기화됨).
+inline int exit_status(int status) {
+    if (util::AsyncInput::instance().threaded() && !util::AsyncInput::instance().eof()) {
+        std::cout << std::flush;
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(status);
+    }
+    return status;
 }
 
 // 인자가 있으면 그 명령 하나만 실행하고 종료: ./dolus3 test all
@@ -104,20 +131,24 @@ inline int run_cli(int argc, char** argv) {
     if (argc > 1) {
         std::vector<std::string> w(argv + 1, argv + argc);
         execute(*st, w, status);
-        return status;
+        return exit_status(status);
     }
     util::AsyncInput::instance().start();
-    std::cout << "Dolus 3.0 — help 로 명령 목록 보기\n";
-    if (!eval::current_network_path().empty()) std::cout << "NNUE 망: " << eval::current_network_path() << "\n";
-    std::string why;
-    if (!st->engine.ready(&why)) std::cout << "참고: " << why << "\n";
+    // GUI 가 실행하면 표준 입력이 터미널이 아니다: 배너·프롬프트를 내보내지 않아 첫 'uci' 응답이 깨끗하게 나간다
+    const bool interactive = util::stdin_is_terminal();
+    if (interactive) {
+        std::cout << "Dolus 3.0 — help 로 명령 목록 보기\n";
+        if (!eval::current_network_path().empty()) std::cout << "NNUE 망: " << eval::current_network_path() << "\n";
+        std::string why;
+        if (!st->engine.ready(&why)) std::cout << "참고: " << why << "\n";
+    }
     std::string line;
     while (true) {
-        std::cout << "dolus> " << std::flush;
+        if (interactive) std::cout << "dolus> " << std::flush;
         if (!util::AsyncInput::instance().wait_line(line)) break;
         if (!execute(*st, split_words(line), status)) break;
     }
-    return status;
+    return exit_status(status);
 }
 
 }  // namespace dolus::cli

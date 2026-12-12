@@ -45,7 +45,8 @@ inline void print_test_help(std::ostream& out) {
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]\n"
            "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = 현재, hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
            "                             nnue:<file> = 현재 탐색 + 그 망). 960 on: Chess960 배치 오프닝, adj on: 조기 판정\n"
-           "test all                     perft-suite(+960 깊이 4) + random-pos 2000 + unit + bench·bench-nnue 서명\n";
+           "test uci                     UCI 자기 시험 (명령 시나리오 → 기대 출력)\n"
+           "test all                     perft-suite(+960 깊이 4) + random-pos 2000 + unit + bench·bench-nnue 서명 + UCI\n";
 }
 
 // args[0] == "test"
@@ -89,6 +90,7 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         }
         return run_perft_suite(data_path(file), maxDepth, out) ? 0 : 1;
     }
+    if (cmd == "uci") return 0;  // UCI 자기 시험은 cli 계층(cli.h)이 실행한다
     if (cmd == "unit")
         return run_unit_tests(args.size() > 2 ? args[2] : "", out) == 0 ? 0 : 1;
     if (cmd == "bench") {
