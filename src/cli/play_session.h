@@ -19,12 +19,14 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <chrono>
 #include <string>
 #include <vector>
 
 #include "settings.h"
 #include "board_view.h"
 #include "../game/game.h"
+#include "../game/random_pos.h"
 #include "../search/engine.h"
 #include "../eval/evaluate.h"
 #include "../util/input.h"
@@ -117,9 +119,31 @@ private:
 
     void show_board() { print_board(std::cout, game_.pos(), flipped_, game_.last_move()); }
 
+    // 종료 사유 출력. 이번 대국의 종료를 처음 알릴 때는 지금까지의 수순(번호 붙은 SAN)도 함께 출력한다
     void report_end() {
-        if (game_.over())
-            std::cout << "대국 종료: " << game::termination_name(game_.termination()) << " (" << game_.result_string() << ")\n";
+        if (!game_.over()) {
+            endShown_ = false;
+            return;
+        }
+        std::cout << "대국 종료: " << game::termination_name(game_.termination()) << " (" << game_.result_string() << ")\n";
+        if (endShown_) return;
+        endShown_ = true;
+        print_move_list();
+    }
+
+    void print_move_list() {
+        if (game_.start_fen() != normalized_start_fen()) std::cout << "시작 FEN: " << game_.start_fen() << "\n";
+        std::cout << "수순 (" << game_.ply_count() << " ply):\n" << game_.movetext(78);
+    }
+
+    static const std::string& normalized_start_fen() {
+        static const std::string f = [] {
+            Position p;
+            StateInfo s;
+            p.set(StartFEN, s);
+            return p.fen();
+        }();
+        return f;
     }
 
     // 수 하나를 둔 뒤 공통 처리 (시계, 출력, 분석 모드)
@@ -242,8 +266,9 @@ private:
                 engineSide_[BLACK] = side == "b" || side == "both";
                 i = 2;
             }
-            if (arg(i) == "random") {
-                std::cout << "무작위 시작 포지션은 M8(학습 인프라)에서 지원됩니다.\n";
+            if (arg(i) == "random") {  // 학습과 같은 분포 (무작위 포지션 70% + Chess960 배치·8수 30%)
+                util::Rng rng(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) | 1);
+                new_game(game::random_start_fen(rng, game::RandomPosConfig{}));
                 return true;
             }
             new_game(arg(i) == "fen" ? rest(i + 1) : std::string(StartFEN));
@@ -279,6 +304,7 @@ private:
                 }
             }
             const int done = game_.undo(n);
+            endShown_ = false;
             std::cout << done << "수 무름\n";
             show_board();
             // 무른 직후 엔진 차례가 되어도 바로 두지 않도록 일시 정지
@@ -290,6 +316,10 @@ private:
             std::cout << done << "수 다시 둠\n";
             show_board();
             report_end();
+            return true;
+        }
+        if (c == "movelist" || c == "line") {
+            print_move_list();
             return true;
         }
         if (c == "flip") { flipped_ = !flipped_; show_board(); return true; }
@@ -538,7 +568,7 @@ private:
             "  stats [live on|off]         마지막 탐색 통계 / 실시간 반복 정보\n"
             "  history                     수별 평가치 이력\n"
             "  eval                        HCE 카테고리 분해 + 현재 모드 평가\n"
-            "  board, moves, fen, pgn [file], clearhash, quit\n";
+            "  board, moves, fen, pgn [file], movelist(수순), clearhash, quit\n";
     }
 
     search::Engine& engine_;
@@ -548,6 +578,7 @@ private:
     bool analysisMode_ = false;
     bool flipped_ = false;
     bool pauseEngineOnce_ = false;
+    bool endShown_ = false;  // 이번 종료를 이미 알렸는가 (수순은 처음 한 번만 출력)
     bool clockOn_ = false;
     int64_t clock_[COLOR_NB] = {0, 0};
     util::Stopwatch turnTimer_;

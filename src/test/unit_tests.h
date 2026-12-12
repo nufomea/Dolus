@@ -528,6 +528,35 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"game", "종료 시 수순(movetext): 번호·흑 선수·결과, 기권", [](std::string& msg) {
+        game::Game g;
+        DOLUS_CHECK(g.start("6k1/5ppp/8/8/8/8/8/R5K1 b - - 0 30"));
+        DOLUS_CHECK(g.play(game::parse_move(g.pos(), "Kh8")) && g.play(game::parse_move(g.pos(), "Ra8#")));
+        DOLUS_CHECK_MSG(g.movetext() == "30... Kh8 31. Ra8# 1-0\n", g.movetext());
+        game::Game h;
+        h.start(StartFEN);
+        for (const char* m : {"e4", "e5", "Nf3", "Nc6"}) DOLUS_CHECK(h.play(game::parse_move(h.pos(), m)));
+        h.resign(WHITE);
+        DOLUS_CHECK_MSG(h.movetext() == "1. e4 e5 2. Nf3 Nc6 0-1\n", h.movetext());
+        // 줄바꿈: 각 줄이 폭을 넘지 않는다
+        game::Game k;
+        k.start(StartFEN);
+        for (int i = 0; i < 40; ++i) {
+            MoveList<LEGAL> ml(k.pos());
+            if (ml.size() == 0 || k.over()) break;
+            k.play(ml.begin()->move);
+        }
+        std::istringstream is(k.movetext(30));
+        std::string line;
+        int lines = 0;
+        while (std::getline(is, line)) {
+            DOLUS_CHECK(line.size() <= 30);
+            ++lines;
+        }
+        DOLUS_CHECK(lines > 2);
+        return true;
+    }});
+
     t.push_back({"game", "무승부 규칙 (스테일메이트·불충분·3회·50수)", [](std::string& msg) {
         {
             game::Game h;

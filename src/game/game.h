@@ -6,7 +6,7 @@
 // 포함할 내용:
 //   - enum class Termination { NONE, CHECKMATE, STALEMATE, FIFTY_MOVES, INSUFFICIENT, THREEFOLD, RESIGN, ADJUDICATION, MAX_PLIES }
 //   - enum class GameResult { WHITE_WIN, BLACK_WIN, DRAW, ONGOING }
-//   - class Game { start(fen); bool play(Move); undo(n); redo(n); const Position& pos(); std::vector<Key> key_history(); Termination check_end(); resign(Color); std::string pgn(tags) }
+//   - class Game { start(fen); bool play(Move); undo(n); redo(n); const Position& pos(); std::vector<Key> key_history(); Termination check_end(); resign(Color); std::string pgn(tags); std::string movetext(width) }
 //   - StateInfo는 std::deque로 보관 (포인터 안정성)
 //
 // 사용처: game/match.h, train/selfplay.h, cli/play_session.h
@@ -166,7 +166,11 @@ public:
         }
         out += "\n";
 
-        // 수 목록 (80자 줄바꿈)
+        return out + movetext();
+    }
+
+    // 번호 붙은 SAN 수순 + 결과 (width 자 줄바꿈). 흑부터 시작하면 "1... e5" 처럼 표기
+    std::string movetext(size_t width = 80) const {
         Position p;
         StateInfo si;
         p.set(startFen_, si);
@@ -174,7 +178,7 @@ public:
         int moveNo = 1 + p.game_ply() / 2;
         std::string line, text;
         auto add = [&](const std::string& tok) {
-            if (line.size() + tok.size() + 1 > 80) {
+            if (!line.empty() && line.size() + tok.size() + 1 > width) {
                 text += line + "\n";
                 line.clear();
             }
@@ -189,8 +193,9 @@ public:
         }
         add(result_string());
         text += line + "\n";
-        return out + text;
+        return text;
     }
+
 
 private:
     void rebuild(size_t count) {
