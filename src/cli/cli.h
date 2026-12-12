@@ -27,7 +27,7 @@
 namespace dolus::cli {
 
 inline void print_help() {
-    std::cout << "Dolus 3.0 (M7 단계: 탐색 v2·HCE·NNUE 추론)\n"
+    std::cout << "Dolus 3.0 (M8 단계: 탐색 v2·HCE·NNUE·학습 모드 A)\n"
                  "  play                 대국 세션 (기본: 엔진이 흑)\n"
                  "  analyze              분석 전용 세션\n"
                  "  play|analyze fen <FEN>  지정 국면에서 시작\n"
@@ -38,7 +38,8 @@ inline void print_help() {
                  "  bench [깊이]         벤치마크 (노드 서명, NPS)\n"
                  "  net [file]           NNUE 망 불러오기 / 현재 망 보기\n"
                  "  help, quit\n"
-                 "  (uci 는 M10, train 은 M8 에서 추가)\n";
+                 "  train ...            NNUE 학습 (train 만 입력하면 도움말)\n"
+                 "  (uci 는 M10, 학습 모드 B 는 M9 에서 추가)\n";
 }
 
 struct CliState {
@@ -86,8 +87,9 @@ inline bool execute(CliState& st, const std::vector<std::string>& w, int& status
         std::vector<std::string> a = {"test", "bench"};
         if (w.size() > 1) a.push_back(w[1]);
         test::run_test_command(a);
-    } else if (c == "uci" || c == "train")
-        std::cout << c << " 명령은 이후 단계에서 구현됩니다 (uci: M10, train: M8).\n";
+    } else if (c == "train") status = run_train_command(w);
+    else if (c == "uci")
+        std::cout << "uci 명령은 M10 에서 구현됩니다.\n";
     else std::cout << "알 수 없는 명령: " << c << " (help 참고)\n";
     return true;
 }

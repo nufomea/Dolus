@@ -36,13 +36,14 @@ inline void print_test_help(std::ostream& out) {
     out << "test perft <깊이> [FEN]      현재(또는 지정) 포지션 perft\n"
            "test divide <깊이> [FEN]     수별 perft\n"
            "test perft-suite [최대깊이]  data/perft_suite.epd 검증\n"
-           "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, nnue, search, smp, perft)\n"
+           "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, nnue, search, smp, train, perft)\n"
+           "test random-pos <N> [프로필] [seed]  무작위 학습 시작 포지션 N개 검증\n"
            "test bench [깊이]            고정 포지션 벤치, HCE (노드 서명, NPS)\n"
            "test bench-nnue [깊이]       같은 벤치를 NNUE 경로로 (무작위 시험 망, 서명·NPS)\n"
            "test nnue-gen <file> [seed]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n"
            "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = 현재, hce_m4 = 현재 탐색 + M4 HCE 가중치)\n"
-           "test all                     perft-suite + unit + bench·bench-nnue 서명\n";
+           "test all                     perft-suite + random-pos 2000 + unit + bench·bench-nnue 서명\n";
 }
 
 // args[0] == "test"
@@ -91,6 +92,34 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             return 1;
         }
         return 0;
+    }
+    if (cmd == "random-pos") {  // test random-pos <N> [uniform|game_like|balanced] [seed]
+        const int n = args.size() > 2 ? std::max(1, std::stoi(args[2])) : 1000;
+        game::RandomPosConfig cfg;
+        if (args.size() > 3 && !game::parse_material_profile(args[3], cfg.profile)) {
+            out << "프로필: uniform | game_like | balanced\n";
+            return 1;
+        }
+        util::Rng rng(args.size() > 4 ? std::stoull(args[4]) : 1);
+        int fail = 0, checks = 0, castles = 0;
+        int64_t pieces = 0;
+        util::Stopwatch sw;
+        for (int i = 0; i < n; ++i) {
+            StateInfo si;
+            Position pos;
+            std::string why;
+            if (!game::generate_random_position(rng, cfg, pos, si) || !game::validate_position(pos, cfg, &why)) {
+                if (++fail <= 5) out << "  실패: " << why << "\n";
+                continue;
+            }
+            checks += pos.checkers() != 0;
+            castles += pos.castling_rights() != 0;
+            pieces += popcount(pos.pieces());
+        }
+        out << "무작위 포지션 " << n << "개 (" << game::material_profile_name(cfg.profile) << "): 실패 " << fail << ", 체크 중 "
+            << checks << ", 캐슬링 권리 " << castles << ", 평균 기물 " << (n ? double(pieces) / n : 0.0) << ", " << sw.elapsed_ms()
+            << " ms\n";
+        return fail == 0 ? 0 : 1;
     }
     if (cmd == "bench-nnue") {
         const int depth = args.size() > 2 ? std::stoi(args[2]) : BenchDepth;
@@ -167,7 +196,8 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         return 0;
     }
     if (cmd == "all") {
-        const bool a = run_perft_suite(data_path("perft_suite.epd"), 0, out);
+        bool a = run_perft_suite(data_path("perft_suite.epd"), 0, out);
+        a = run_test_command({"test", "random-pos", "2000"}, out) == 0 && a;
         const bool b = run_unit_tests("", out) == 0;
         const BenchResult br = run_bench(BenchDepth, data_path("bench.epd"), out, false);
         bool c = br.ok && (BenchSignature == 0 || br.nodes == BenchSignature);

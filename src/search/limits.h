@@ -60,6 +60,7 @@ struct SearchFeatures {
     bool lmr = true;
     bool history = true;     // 버터플라이·캡처 히스토리, 카운터무브 (끄면 MVV-LVA + 킬러)
     bool check_ext = true;
+    bool qsearch = true;     // 끄면 깊이 0 에서 정적 평가 (학습 FAST 모드 선택 사항)
 
     static SearchFeatures v1() { return {false, false, false, false, false}; }
 };

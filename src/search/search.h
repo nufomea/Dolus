@@ -455,7 +455,7 @@ private:
     // ------------------------------------------------------------ 주 탐색 (ply ≥ 1)
     Value negamax(Value alpha, Value beta, Depth depth, int ply, bool pvNode, bool cutNode) {
         pvLen_[ply] = ply;
-        if (depth <= 0) return qsearch(alpha, beta, ply, pvNode);
+        if (depth <= 0) return feat_.qsearch ? qsearch(alpha, beta, ply, pvNode) : eval::evaluate(pos_, eval_);
         count_node(ply);
         if (stopped()) return 0;
         const bool inCheck = pos_.checkers();

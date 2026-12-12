@@ -1,7 +1,7 @@
 // ======================================================================
 // Dolus 3.0 — src/test/unit_tests.h
 // ======================================================================
-// 책임: 단위 테스트 모음 (그룹: core, movegen, rules, notation, game, eval, nnue, search, smp, perft). DESIGN §8 참조.
+// 책임: 단위 테스트 모음 (그룹: core, movegen, rules, notation, game, eval, nnue, search, smp, train, perft). DESIGN §8 참조.
 //
 // 포함할 내용:
 //   - struct TestCase { group, name, std::function<bool(std::string& msg)> fn }
@@ -32,6 +32,7 @@
 #include "../game/random_pos.h"
 #include "../train/dataformat.h"
 #include "../train/checkpoint.h"
+#include "../train/train_loop.h"
 #include "../util/rng.h"
 #include "perft.h"
 #include "bench.h"
@@ -154,6 +155,8 @@ inline double float_reference_cp(const eval::Network& net, const Position& pos) 
     out += double(net.outB) / (double(QA) * QB);
     return out * net.scale;
 }
+
+inline int16_t clamp_i16_test(int v) { return int16_t(std::max(-32000, std::min(32000, v))); }
 
 // ---------------------------------------------------------------- 테스트 목록
 inline std::vector<TestCase> all_tests() {
@@ -1178,6 +1181,307 @@ inline std::vector<TestCase> all_tests() {
             for (Value v : {Value(0), Value(123), Value(-456), mate_in(5 + ply), mated_in(8 + ply)}) {
                 DOLUS_CHECK(search::value_from_tt(search::value_to_tt(v, ply), ply) == v);
             }
+        return true;
+    }});
+
+
+    // ================================================================ train (M8)
+    t.push_back({"train", "무작위 포지션: 프로필별 규칙 검사, 시드 재현", [](std::string& msg) {
+        for (auto prof : {game::MaterialProfile::UNIFORM, game::MaterialProfile::GAME_LIKE, game::MaterialProfile::BALANCED}) {
+            game::RandomPosConfig cfg;
+            cfg.profile = prof;
+            util::Rng rng(1234);
+            int castles = 0, checks = 0;
+            for (int i = 0; i < 1500; ++i) {
+                StateInfo si;
+                Position pos;
+                DOLUS_CHECK(game::generate_random_position(rng, cfg, pos, si));
+                std::string why;
+                DOLUS_CHECK_MSG(game::validate_position(pos, cfg, &why), why);
+                if (prof == game::MaterialProfile::BALANCED) {
+                    int v[2] = {0, 0};
+                    for (Color c : {WHITE, BLACK})
+                        for (int pt = PAWN; pt <= QUEEN; ++pt) v[c] += pos.count(c, PieceType(pt)) * PieceValue[pt];
+                    DOLUS_CHECK(std::abs(v[0] - v[1]) <= cfg.max_material_diff);
+                }
+                castles += pos.castling_rights() != 0;
+                checks += pos.checkers() != 0;
+            }
+            DOLUS_CHECK(checks > 0);
+            (void)castles;  // 킹·룩이 제자리일 확률이 낮아 캐슬링 권리는 드물다 (start_mix 로 보완)
+        }
+        game::RandomPosConfig cfg;
+        util::Rng a(99), b(99);
+        for (int i = 0; i < 20; ++i) DOLUS_CHECK(game::random_start_fen(a, cfg) == game::random_start_fen(b, cfg));
+        cfg.start_mix = 1.0;
+        DOLUS_CHECK(game::random_start_fen(a, cfg) != StartFEN);
+        return true;
+    }});
+
+    t.push_back({"train", "PackedSample: 40바이트 왕복, 포지션 복원, 특징 == 엔진 특징", [](std::string& msg) {
+        const auto& fens = sample_fens();
+        for (size_t i = 0; i < fens.size(); i += 3) {
+            StateInfo si, si2;
+            Position pos, back;
+            DOLUS_CHECK(pos.set(fens[i], si));
+            train::PackedSample s = train::pack(pos);
+            s.result = -1;
+            s.plies_to_end = 77;
+            s.search_score = -1234;
+            s.hce = 321;
+            s.hce_prev_own = -5;
+            s.ply = 40;
+            uint8_t buf[train::PackedSample::BYTES];
+            s.write(buf);
+            train::PackedSample r;
+            r.read(buf);
+            DOLUS_CHECK(r == s && r.result == -1 && r.search_score == -1234 && r.hce_prev_own == -5 && r.plies_to_end == 77);
+            DOLUS_CHECK(train::unpack(r, back, si2));
+            auto head = [](const std::string& f) {  // 보드·차례·캐슬링·앙파상·50수
+                std::istringstream ss(f);
+                std::string a, b, c, d, e;
+                ss >> a >> b >> c >> d >> e;
+                return a + b + c + d + e;
+            };
+            DOLUS_CHECK_MSG(head(back.fen()) == head(pos.fen()), pos.fen() + " / " + back.fen());
+            int us[eval::MAX_ACTIVE], th[eval::MAX_ACTIVE], eu[eval::MAX_ACTIVE], et[eval::MAX_ACTIVE];
+            int nu, nt;
+            train::sample_features(r, false, us, nu, th, nt);
+            const int n1 = eval::active_features(pos, pos.side_to_move(), eu);
+            const int n2 = eval::active_features(pos, ~pos.side_to_move(), et);
+            std::sort(us, us + nu), std::sort(eu, eu + n1), std::sort(th, th + nt), std::sort(et, et + n2);
+            DOLUS_CHECK(nu == n1 && nt == n2 && std::equal(us, us + nu, eu) && std::equal(th, th + nt, et));
+        }
+        return true;
+    }});
+
+    t.push_back({"train", "데이터 파일: 게임 단위 덧붙이기, 꼬리 잘림 복구", [](std::string& msg) {
+        const std::string path = "runs/.unit_data.bin";
+        std::remove(path.c_str());
+        StateInfo si;
+        Position pos;
+        DOLUS_CHECK(pos.set(base_fens()[1], si));
+        std::vector<train::PackedSample> game(5, train::pack(pos));
+        for (int i = 0; i < 5; ++i) game[i].ply = uint16_t(i);
+        {
+            train::DataWriter w;
+            DOLUS_CHECK(w.open_append(path) && w.append_game(game) && w.append_game(game) && w.sync());
+            DOLUS_CHECK(w.committed_count() == 10);
+        }
+        {   // 덜 쓴 레코드(17바이트) 흉내
+            FILE* f = std::fopen(path.c_str(), "ab");
+            const char junk[17] = {};
+            std::fwrite(junk, 1, 17, f);
+            std::fclose(f);
+        }
+        std::vector<train::PackedSample> v;
+        DOLUS_CHECK(train::read_samples(path, v) && v.size() == 10 && v[7].ply == 2);
+        DOLUS_CHECK(train::truncate_to(path, 5) && train::sample_count(path) == 5);
+        DOLUS_CHECK(util::file_size(path) == 5 * 40);
+        std::remove(path.c_str());
+        return true;
+    }});
+
+    t.push_back({"train", "float 망: 역전파 == 수치 미분, 양자화 출력 ≈ float (SCALE 100)", [](std::string& msg) {
+        auto net = std::make_unique<train::FloatNet>();
+        util::Rng rng(5);
+        net->init(rng);
+        StateInfo si;
+        Position pos;
+        DOLUS_CHECK(pos.set(base_fens()[1], si));
+        const train::PackedSample s = train::pack(pos);
+        int us[eval::MAX_ACTIVE], th[eval::MAX_ACTIVE], nu, nt;
+        train::sample_features(s, false, us, nu, th, nt);
+        std::vector<float> au(eval::HIDDEN), at(eval::HIDDEN);
+        auto g = std::make_unique<train::Grad>();
+        g->clear();
+        const float y0 = net->forward(us, nu, th, nt, au.data(), at.data());
+        train::backward(*net, us, nu, th, nt, au.data(), at.data(), 1.0f, *g);  // dy = 1 → dθ = ∂y/∂θ
+        auto numeric = [&](float& w) {
+            const float keep = w, h = 1e-3f;
+            w = keep + h;
+            const double yp = net->forward(us, nu, th, nt, au.data(), at.data());
+            w = keep - h;
+            const double ym = net->forward(us, nu, th, nt, au.data(), at.data());
+            w = keep;
+            return (yp - ym) / (2 * h);
+        };
+        int checked = 0;
+        for (int i = 0; i < eval::HIDDEN; i += 17) {
+            DOLUS_CHECK(std::abs(numeric(net->outW[i]) - g->outW[i]) < 1e-3);
+            DOLUS_CHECK(std::abs(numeric(net->ftB[i]) - g->ftB[i]) < 2e-3);
+            const size_t k = size_t(us[0]) * eval::HIDDEN + i;
+            DOLUS_CHECK(std::abs(numeric(net->ftW[k]) - g->ftW[k]) < 2e-3);
+            ++checked;
+        }
+        DOLUS_CHECK(std::abs(numeric(net->outB) - g->outB) < 1e-3 && checked > 10);
+        auto q = net->quantize();
+        DOLUS_CHECK(q->scale == 100 && q->dotFits32);
+        const Value cp = eval::evaluate_full(*q, pos);
+        DOLUS_CHECK_MSG(std::abs(cp - 100.0 * y0) < 3.0, std::to_string(cp) + " vs " + std::to_string(100.0 * y0));
+        return true;
+    }});
+
+    t.push_back({"train", "타깃 FAST 식, 학습 결과가 쓰레드 수와 무관(비트 일치)", [](std::string& msg) {
+        train::TrainConfig cfg;
+        train::PackedSample s;
+        s.result = 1;
+        s.plies_to_end = 10;
+        s.hce = 250;
+        s.hce_prev_own = 50;
+        const double expect = 1.0 * std::pow(0.99, 10) * 10 + 1.0 * 2.5 + 0.5 * 2.0;
+        DOLUS_CHECK(std::abs(train::target_fast(s, cfg) - expect) < 1e-4);
+        s.hce = 5000;
+        DOLUS_CHECK(train::target_fast(s, cfg) == train::TARGET_CLIP);
+        // 같은 데이터·시드 → 쓰레드 1 / 5 의 결과 가중치가 같다
+        std::vector<train::PackedSample> data;
+        for (const auto& f : sample_fens()) {
+            StateInfo si;
+            Position pos;
+            if (!pos.set(f, si)) continue;
+            train::PackedSample p = train::pack(pos);
+            p.hce = clamp_i16_test(int(pos.key() % 600) - 300);
+            data.push_back(p);
+        }
+        auto a = std::make_unique<train::Trainer>(), b = std::make_unique<train::Trainer>();
+        a->init(3);
+        b->init(3);
+        const auto perm = train::Trainer::permutation(data.size(), 3, 0, 0);
+        for (size_t i = 0; i + 64 <= data.size() && i < 64 * 6; i += 64) {
+            a->train_batch(cfg, data, perm, i, i + 64, 0, 0, 1e-3, 1);
+            b->train_batch(cfg, data, perm, i, i + 64, 0, 0, 1e-3, 5);
+        }
+        util::BinWriter wa, wb;
+        a->net.write(wa);
+        a->opt.write(wa);
+        b->net.write(wb);
+        b->opt.write(wb);
+        DOLUS_CHECK(wa.data() == wb.data());
+        return true;
+    }});
+
+    t.push_back({"train", "체크포인트: 저장→불러오기 비트 일치, 손상 시 .prev 사용", [](std::string& msg) {
+        const std::string dir = "runs/.unit_ckpt";
+        util::make_dirs(dir);
+        auto tr = std::make_unique<train::Trainer>();
+        tr->init(11);
+        train::TrainState st;
+        st.gen = 3;
+        st.phase = train::Phase::TRAIN;
+        st.games_done = 42;
+        st.loss_sum = 1.25;
+        st.best_net = "runs/x/nets/best.nnue";
+        DOLUS_CHECK(train::save_checkpoint(dir, st, *tr));
+        st.gen = 4;
+        DOLUS_CHECK(train::save_checkpoint(dir, st, *tr));
+        auto tr2 = std::make_unique<train::Trainer>();
+        train::TrainState st2;
+        bool prev = true;
+        DOLUS_CHECK(train::load_checkpoint(dir, st2, *tr2, nullptr, &prev) && !prev);
+        DOLUS_CHECK(st2.gen == 4 && st2.games_done == 42 && st2.loss_sum == 1.25 && st2.best_net == st.best_net);
+        DOLUS_CHECK(train::serialize_checkpoint(st2, *tr2) == train::serialize_checkpoint(st, *tr));
+        std::vector<uint8_t> b;
+        DOLUS_CHECK(util::read_file(train::checkpoint_path(dir), b));
+        b[b.size() / 2] ^= 0x40;  // 본 파일 손상
+        DOLUS_CHECK(util::atomic_save(train::checkpoint_path(dir), b, false));
+        DOLUS_CHECK(train::load_checkpoint(dir, st2, *tr2, nullptr, &prev) && prev && st2.gen == 3);
+        std::remove(train::checkpoint_path(dir).c_str());
+        std::remove(train::checkpoint_prev_path(dir).c_str());
+        ::rmdir(dir.c_str());
+        return true;
+    }});
+
+    t.push_back({"train", "자기대국(FAST): 같은 시드 → 같은 기록, 결과·남은 수·직전 HCE 정합", [](std::string& msg) {
+        train::TrainConfig cfg;
+        std::shared_ptr<const eval::Network> net(eval::make_random_network(3));
+        auto e1 = train::make_selfplay_engine(cfg, net), e2 = train::make_selfplay_engine(cfg, net);
+        for (int gi = 0; gi < 6; ++gi) {
+            const uint64_t seed = train::game_seed(cfg, 0, gi);
+            const auto g1 = train::play_fast_game(*e1, cfg, seed);
+            train::play_fast_game(*e2, cfg, seed + 1);  // e2 의 상태를 어지럽힌 뒤
+            const auto g2 = train::play_fast_game(*e2, cfg, seed);
+            DOLUS_CHECK(g1.samples.size() == g2.samples.size() && !g1.samples.empty());
+            for (size_t i = 0; i < g1.samples.size(); ++i) DOLUS_CHECK(g1.samples[i] == g2.samples[i]);
+            const size_t T = g1.samples.size();
+            DOLUS_CHECK(g1.samples.back().plies_to_end == 0 && g1.samples[0].plies_to_end == T - 1);
+            for (size_t i = 0; i < T; ++i) {
+                const auto& s = g1.samples[i];
+                DOLUS_CHECK(s.has_hce());
+                DOLUS_CHECK(s.hce_prev_own == (i >= 2 ? g1.samples[i - 2].hce : s.hce));
+                if (g1.result == game::GameResult::DRAW) DOLUS_CHECK(s.result == 0);
+                else DOLUS_CHECK(s.result == ((g1.result == game::GameResult::WHITE_WIN) == (s.stm() == WHITE) ? 1 : -1));
+                if (i) DOLUS_CHECK(s.stm() != g1.samples[i - 1].stm());
+            }
+        }
+        return true;
+    }});
+
+    t.push_back({"train", "모드 A 2세대: 중단→재개(쓰레드 수 변경 포함) == 중단 없는 실행 (비트 일치)", [](std::string& msg) {
+        auto setup = [](const std::string& name) {
+            const std::string dir = train::run_dir(name);
+            for (const char* f : {"/config.cfg", "/checkpoint.bin", "/checkpoint.prev.bin", "/log.csv", "/data/gen_00000.bin",
+                                  "/data/gen_00001.bin", "/nets/gen_00000.nnue", "/nets/gen_00001.nnue", "/nets/best.nnue"})
+                std::remove((dir + f).c_str());
+            std::string err;
+            if (!train::TrainRun::create(name, train::TrainMode::FAST, "", &err)) return false;
+            train::TrainConfig cfg;
+            cfg.load(dir + "/config.cfg");
+            cfg.games_per_gen = 14;
+            cfg.batch = 64;
+            cfg.epochs = 2;
+            cfg.max_gens = 2;
+            cfg.ckpt_every_games = 3;
+            cfg.ckpt_every_batches = 2;
+            cfg.seed = 77;
+            return cfg.save(dir + "/config.cfg");
+        };
+        auto run = [](const std::string& name, int threads, const std::function<bool(const train::RunProgress&)>& stopIf) {
+            train::TrainRun r;
+            std::string err;
+            if (!r.open(name, &err)) return -1;
+            r.config().workers = threads;
+            r.config().train_threads = threads;
+            std::ostringstream sink;
+            train::RunControl ctl;
+            ctl.out = &sink;
+            ctl.verbose = false;
+            ctl.on_poll = [&](const train::RunProgress& p) {
+                if (stopIf && stopIf(p)) ctl.stop = true;
+            };
+            return r.run(ctl);
+        };
+        DOLUS_CHECK(setup(".unit_runA") && setup(".unit_runB"));
+        DOLUS_CHECK(run(".unit_runA", 1, nullptr) == 0);
+        // B: 중단 지점 4곳 (자기대국 중, 학습 중, 다음 세대 자기대국 중, 다음 세대 학습 중), 쓰레드 수를 바꿔 가며 재개
+        DOLUS_CHECK(run(".unit_runB", 3, [](const train::RunProgress& p) { return p.gen == 0 && p.phase == train::Phase::SELFPLAY && p.games >= 5; }) == 0);
+        DOLUS_CHECK(run(".unit_runB", 2, [](const train::RunProgress& p) { return p.phase == train::Phase::TRAIN && p.batch >= 3; }) == 0);
+        DOLUS_CHECK(run(".unit_runB", 4, [](const train::RunProgress& p) { return p.gen == 1 && p.games >= 4; }) == 0);
+        DOLUS_CHECK(run(".unit_runB", 1, [](const train::RunProgress& p) { return p.gen == 1 && p.phase == train::Phase::TRAIN && p.epoch == 1 && p.batch >= 1; }) == 0);
+        DOLUS_CHECK(run(".unit_runB", 3, nullptr) == 0);
+        const std::string A = train::run_dir(".unit_runA"), B = train::run_dir(".unit_runB");
+        for (const char* f : {"/data/gen_00000.bin", "/data/gen_00001.bin", "/nets/gen_00000.nnue", "/nets/gen_00001.nnue"}) {
+            std::vector<uint8_t> x, y;
+            DOLUS_CHECK_MSG(util::read_file(A + f, x) && util::read_file(B + f, y), f);
+            DOLUS_CHECK_MSG(!x.empty() && x == y, std::string("다름: ") + f);
+        }
+        auto ta = std::make_unique<train::Trainer>(), tb = std::make_unique<train::Trainer>();
+        train::TrainState sa, sb;
+        DOLUS_CHECK(train::load_checkpoint(A, sa, *ta) && train::load_checkpoint(B, sb, *tb));
+        DOLUS_CHECK(sa.gen == 2 && sb.gen == 2);
+        util::BinWriter wa, wb;
+        ta->net.write(wa);
+        ta->opt.write(wa);
+        tb->net.write(wb);
+        tb->opt.write(wb);
+        DOLUS_CHECK(wa.data() == wb.data());
+        for (const std::string& d : {A, B}) {
+            for (const char* f : {"/config.cfg", "/checkpoint.bin", "/checkpoint.prev.bin", "/log.csv", "/data/gen_00000.bin",
+                                  "/data/gen_00001.bin", "/nets/gen_00000.nnue", "/nets/gen_00001.nnue", "/nets/best.nnue"})
+                std::remove((d + f).c_str());
+            ::rmdir((d + "/data").c_str());
+            ::rmdir((d + "/nets").c_str());
+            ::rmdir(d.c_str());
+        }
         return true;
     }});
 

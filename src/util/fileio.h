@@ -15,6 +15,7 @@
 // ======================================================================
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -185,6 +187,8 @@ inline bool truncate_file(const std::string& path, int64_t size) {
     return ::truncate(path.c_str(), off_t(size)) == 0;
 }
 
+inline bool copy_file(const std::string& from, const std::string& to);
+
 inline bool read_file(const std::string& path, std::vector<uint8_t>& out) {
     out.clear();
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -197,9 +201,36 @@ inline bool read_file(const std::string& path, std::vector<uint8_t>& out) {
     return ok;
 }
 
+inline bool copy_file(const std::string& from, const std::string& to) {
+    std::vector<uint8_t> b;
+    if (!read_file(from, b)) return false;
+    FILE* f = std::fopen(to.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = b.empty() || std::fwrite(b.data(), 1, b.size(), f) == b.size();
+    return (std::fclose(f) == 0) && ok;
+}
+
+// 디렉터리 안의 하위 디렉터리 이름 (정렬)
+inline std::vector<std::string> list_dirs(const std::string& path) {
+    std::vector<std::string> out;
+    DIR* d = ::opendir(path.c_str());
+    if (!d) return out;
+    while (dirent* e = ::readdir(d)) {
+        const std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        struct stat st;
+        if (::stat((path + "/" + n).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) out.push_back(n);
+    }
+    ::closedir(d);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // 원자적 저장: path.tmp 작성 → fsync → 기존 파일을 path.prev 로 → tmp 를 path 로.
 // 어느 시점에 중단돼도 path 또는 path.prev 중 하나는 온전한 파일로 남는다.
-inline bool atomic_save(const std::string& path, const std::vector<uint8_t>& bytes, bool keepPrev = true) {
+// prevPath 가 비면 path + ".prev"
+inline bool atomic_save(const std::string& path, const std::vector<uint8_t>& bytes, bool keepPrev = true,
+                        const std::string& prevPath = "") {
     const std::string dir = parent_dir(path);
     if (!dir.empty() && !make_dirs(dir)) return false;
     const std::string tmp = path + ".tmp";
@@ -214,7 +245,7 @@ inline bool atomic_save(const std::string& path, const std::vector<uint8_t>& byt
         return false;
     }
     if (keepPrev && file_exists(path)) {
-        const std::string prev = path + ".prev";
+        const std::string prev = prevPath.empty() ? path + ".prev" : prevPath;
         if (std::rename(path.c_str(), prev.c_str()) != 0) {
             std::remove(tmp.c_str());
             return false;

@@ -4,11 +4,11 @@
 // 책임: 학습 설정 (runs/<name>/config.cfg).
 //
 // 포함할 내용:
-//   - enum class TrainMode { FAST, DEEP }
-//   - struct CommonCfg { workers, games_per_gen, epochs, window_gens, batch, lr, wd, lr_decay, max_plies, loss(MSE/HUBER/SIGMOID), flip_aug, mirror_aug, ckpt_every_games, ckpt_every_batches, RandomPosConfig 항목 }
-//   - struct FastCfg { qsearch, random_margin=30, epsilon=0.05, gamma=0.99, w_res=1.0, w_hce=1.0, w_imp=0.5 }
-//   - struct DeepCfg { depth=6, nodes=8000, random_margin=15, random_until_ply=16, gamma=0.995, lambda=0.3, h0=0 (HCE 미사용, 선택), h_min=0, anneal_gens=0, record_hce=false, filter_check, filter_capture, adjudicate, gate_every=2, gate_nodes=5000, sprt(elo0=0, elo1=10, alpha=beta=0.05, max_games=400) }
-//   - load/save, uint32_t hash()
+//   - enum class TrainMode { FAST, DEEP }, LossKind { MSE, HUBER, SIGMOID }
+//   - struct TrainConfig { 공통(workers, games_per_gen, epochs, window_gens, batch, lr, wd, lr_decay(세대 단위), max_plies,
+//       loss, mirror_aug, ckpt 주기 ...), RandomPosConfig, FAST(fast_*, w_res/w_hce/w_imp), DEEP(deep_*, lambda, h0, gate_*) }
+//   - load/save(kvconfig), set(key, value), uint32_t hash() (결과에 영향 주는 키만)
+//   - 색 반전 증강은 구조상 항등(입력이 같음)이라 두지 않는다 (DESIGN §6.1)
 //
 // 사용처: train/*
 // 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::train, 상대 경로 include.
@@ -16,12 +16,249 @@
 // ======================================================================
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 
+#include "../game/random_pos.h"
 #include "../util/kvconfig.h"
 
 namespace dolus::train {
 
-// TODO: 구현 (docs/DESIGN.md §10 로드맵 참조)
+
+enum class TrainMode { FAST, DEEP };
+enum class LossKind { MSE, HUBER, SIGMOID };
+
+inline const char* train_mode_name(TrainMode m) { return m == TrainMode::FAST ? "fast" : "deep"; }
+inline const char* loss_name(LossKind l) { return l == LossKind::MSE ? "mse" : l == LossKind::HUBER ? "huber" : "sigmoid"; }
+
+// 학습 설정 전체. config.cfg (kvconfig) 로 저장·복원한다.
+// "결과에 영향 없는" 키(workers, train_threads, 체크포인트 주기, max_gens)는 hash() 에서 뺀다.
+struct TrainConfig {
+    TrainMode mode = TrainMode::FAST;
+    uint64_t seed = 1;          // 마스터 시드 (초기 가중치·게임 시드·셔플 모두 여기서 파생)
+    std::string from;           // 시작 망 (비면 무작위 초기화)
+
+    // ---- 공통
+    int workers = 1;            // 자기대국 동시 게임 수 (결과에 영향 없음)
+    int train_threads = 1;      // 학습 쓰레드 수 (결과에 영향 없음: 기울기 샤드 고정)
+    int games_per_gen = 500;
+    int epochs = 2;
+    int window_gens = 4;
+    int batch = 512;
+    double lr = 1e-3;
+    double wd = 1e-5;
+    double beta1 = 0.9, beta2 = 0.999;
+    double lr_decay = 0.5;      // 세대 단위 스텝 감쇠: lr · lr_decay^floor(gen / lr_decay_gens)
+    int lr_decay_gens = 20;
+    int max_plies = 300;
+    LossKind loss = LossKind::MSE;
+    bool mirror_aug = false;    // 좌우 반전 (캐슬링 없는 샘플만, 확률 0.5)
+    int val_every = 50;         // 최신 세대 샘플 중 N개마다 1개를 검증 세트로 (학습 제외)
+    int ckpt_every_games = 50;
+    int ckpt_every_batches = 2000;
+    int max_gens = 0;           // 0 = 무한 (stop 까지)
+    int selfplay_hash_mb = 2;
+
+    // ---- 시작 포지션 (§6.2)
+    game::RandomPosConfig pos;
+
+    // ---- 모드 A (FAST)
+    bool fast_qsearch = true;
+    int fast_random_margin = 30;
+    int fast_random_candidates = 4;
+    int fast_max_nodes = 20000;  // 깊이 1 탐색의 노드 상한 (무작위 포지션의 QS 폭주 방지, 결정적)
+    double fast_epsilon = 0.05;
+    double fast_gamma = 0.99;
+    double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
+
+    // ---- 모드 B (DEEP, M9)
+    int deep_depth = 6;
+    int deep_nodes = 8000;
+    int deep_random_margin = 15;
+    int deep_random_until_ply = 16;
+    double deep_gamma = 0.995;
+    double lambda = 0.3;
+    double h0 = 0.0, h_min = 0.0;
+    int anneal_gens = 0;
+    bool record_hce = false;
+    bool filter_check = true, filter_capture = true, adjudicate = true;
+    int gate_every = 2, gate_nodes = 5000, gate_max_games = 400;
+    double gate_elo0 = 0, gate_elo1 = 10;
+
+    void to_kv(util::KvConfig& kv) const {
+        kv.set("mode", train_mode_name(mode));
+        kv.set("seed", std::to_string(seed));
+        kv.set("from", from.empty() ? std::string("-") : from);
+        kv.set("workers", workers);
+        kv.set("train_threads", train_threads);
+        kv.set("games_per_gen", games_per_gen);
+        kv.set("epochs", epochs);
+        kv.set("window_gens", window_gens);
+        kv.set("batch", batch);
+        kv.set("lr", lr);
+        kv.set("wd", wd);
+        kv.set("beta1", beta1);
+        kv.set("beta2", beta2);
+        kv.set("lr_decay", lr_decay);
+        kv.set("lr_decay_gens", lr_decay_gens);
+        kv.set("max_plies", max_plies);
+        kv.set("loss", loss_name(loss));
+        kv.set("mirror_aug", mirror_aug);
+        kv.set("val_every", val_every);
+        kv.set("ckpt_every_games", ckpt_every_games);
+        kv.set("ckpt_every_batches", ckpt_every_batches);
+        kv.set("max_gens", max_gens);
+        kv.set("selfplay_hash_mb", selfplay_hash_mb);
+        kv.set("material_profile", game::material_profile_name(pos.profile));
+        kv.set("max_material_diff", pos.max_material_diff);
+        kv.set("castling_prob", pos.castling_prob);
+        kv.set("strict_double_check", pos.strict_double_check);
+        kv.set("start_mix", pos.start_mix);
+        kv.set("promo_prob", pos.promo_prob);
+        kv.set("fast_qsearch", fast_qsearch);
+        kv.set("fast_random_margin", fast_random_margin);
+        kv.set("fast_random_candidates", fast_random_candidates);
+        kv.set("fast_max_nodes", fast_max_nodes);
+        kv.set("fast_epsilon", fast_epsilon);
+        kv.set("fast_gamma", fast_gamma);
+        kv.set("w_res", w_res);
+        kv.set("w_hce", w_hce);
+        kv.set("w_imp", w_imp);
+        kv.set("deep_depth", deep_depth);
+        kv.set("deep_nodes", deep_nodes);
+        kv.set("deep_random_margin", deep_random_margin);
+        kv.set("deep_random_until_ply", deep_random_until_ply);
+        kv.set("deep_gamma", deep_gamma);
+        kv.set("lambda", lambda);
+        kv.set("h0", h0);
+        kv.set("h_min", h_min);
+        kv.set("anneal_gens", anneal_gens);
+        kv.set("record_hce", record_hce);
+        kv.set("filter_check", filter_check);
+        kv.set("filter_capture", filter_capture);
+        kv.set("adjudicate", adjudicate);
+        kv.set("gate_every", gate_every);
+        kv.set("gate_nodes", gate_nodes);
+        kv.set("gate_max_games", gate_max_games);
+        kv.set("gate_elo0", gate_elo0);
+        kv.set("gate_elo1", gate_elo1);
+    }
+
+    // 키 하나 설정. 반환 false = 알 수 없는 키 또는 잘못된 값
+    bool set(const std::string& k, const std::string& v, std::string* err = nullptr) {
+        try {
+            auto b = [&]() { return v == "1" || v == "true" || v == "on" || v == "yes"; };
+            if (k == "mode") {
+                if (v == "fast") mode = TrainMode::FAST;
+                else if (v == "deep") mode = TrainMode::DEEP;
+                else throw 0;
+            } else if (k == "seed") seed = std::stoull(v);
+            else if (k == "from") from = v == "-" ? "" : v;
+            else if (k == "workers") workers = std::max(1, std::stoi(v));
+            else if (k == "train_threads") train_threads = std::max(1, std::stoi(v));
+            else if (k == "games_per_gen") games_per_gen = std::max(1, std::stoi(v));
+            else if (k == "epochs") epochs = std::max(1, std::stoi(v));
+            else if (k == "window_gens") window_gens = std::max(1, std::stoi(v));
+            else if (k == "batch") batch = std::max(1, std::stoi(v));
+            else if (k == "lr") lr = std::stod(v);
+            else if (k == "wd") wd = std::stod(v);
+            else if (k == "beta1") beta1 = std::stod(v);
+            else if (k == "beta2") beta2 = std::stod(v);
+            else if (k == "lr_decay") lr_decay = std::stod(v);
+            else if (k == "lr_decay_gens") lr_decay_gens = std::max(1, std::stoi(v));
+            else if (k == "max_plies") max_plies = std::max(10, std::stoi(v));
+            else if (k == "loss") {
+                if (v == "mse") loss = LossKind::MSE;
+                else if (v == "huber") loss = LossKind::HUBER;
+                else if (v == "sigmoid") loss = LossKind::SIGMOID;
+                else throw 0;
+            } else if (k == "mirror_aug") mirror_aug = b();
+            else if (k == "val_every") val_every = std::max(2, std::stoi(v));
+            else if (k == "ckpt_every_games") ckpt_every_games = std::max(1, std::stoi(v));
+            else if (k == "ckpt_every_batches") ckpt_every_batches = std::max(1, std::stoi(v));
+            else if (k == "max_gens") max_gens = std::max(0, std::stoi(v));
+            else if (k == "selfplay_hash_mb") selfplay_hash_mb = std::max(1, std::stoi(v));
+            else if (k == "material_profile") {
+                if (!game::parse_material_profile(v, pos.profile)) throw 0;
+            } else if (k == "max_material_diff") pos.max_material_diff = std::max(0, std::stoi(v));
+            else if (k == "castling_prob") pos.castling_prob = std::stod(v);
+            else if (k == "strict_double_check") pos.strict_double_check = b();
+            else if (k == "start_mix") pos.start_mix = std::stod(v);
+            else if (k == "promo_prob") pos.promo_prob = std::stod(v);
+            else if (k == "fast_qsearch") fast_qsearch = b();
+            else if (k == "fast_random_margin") fast_random_margin = std::max(0, std::stoi(v));
+            else if (k == "fast_random_candidates") fast_random_candidates = std::max(2, std::stoi(v));
+            else if (k == "fast_max_nodes") fast_max_nodes = std::max(100, std::stoi(v));
+            else if (k == "fast_epsilon") fast_epsilon = std::stod(v);
+            else if (k == "fast_gamma") fast_gamma = std::stod(v);
+            else if (k == "w_res") w_res = std::stod(v);
+            else if (k == "w_hce") w_hce = std::stod(v);
+            else if (k == "w_imp") w_imp = std::stod(v);
+            else if (k == "deep_depth") deep_depth = std::max(1, std::stoi(v));
+            else if (k == "deep_nodes") deep_nodes = std::max(1, std::stoi(v));
+            else if (k == "deep_random_margin") deep_random_margin = std::max(0, std::stoi(v));
+            else if (k == "deep_random_until_ply") deep_random_until_ply = std::max(0, std::stoi(v));
+            else if (k == "deep_gamma") deep_gamma = std::stod(v);
+            else if (k == "lambda") lambda = std::stod(v);
+            else if (k == "h0") h0 = std::stod(v);
+            else if (k == "h_min") h_min = std::stod(v);
+            else if (k == "anneal_gens") anneal_gens = std::max(0, std::stoi(v));
+            else if (k == "record_hce") record_hce = b();
+            else if (k == "filter_check") filter_check = b();
+            else if (k == "filter_capture") filter_capture = b();
+            else if (k == "adjudicate") adjudicate = b();
+            else if (k == "gate_every") gate_every = std::max(1, std::stoi(v));
+            else if (k == "gate_nodes") gate_nodes = std::max(1, std::stoi(v));
+            else if (k == "gate_max_games") gate_max_games = std::max(2, std::stoi(v));
+            else if (k == "gate_elo0") gate_elo0 = std::stod(v);
+            else if (k == "gate_elo1") gate_elo1 = std::stod(v);
+            else {
+                if (err) *err = "알 수 없는 키";
+                return false;
+            }
+        } catch (...) {
+            if (err) *err = "잘못된 값";
+            return false;
+        }
+        return true;
+    }
+
+    bool load(const std::string& path, std::string* err = nullptr) {
+        util::KvConfig kv;
+        if (!kv.load(path)) {
+            if (err) *err = "설정 파일을 읽을 수 없음: " + path;
+            return false;
+        }
+        for (const auto& [k, v] : kv.items())
+            if (!set(k, v, err)) {
+                if (err) *err = k + ": " + *err;
+                return false;
+            }
+        return true;
+    }
+    bool save(const std::string& path) const {
+        util::KvConfig kv;
+        to_kv(kv);
+        return kv.save(path, "Dolus 3.0 학습 설정 (train config <name> <키> <값> 으로 수정)");
+    }
+
+    // 결과에 영향을 주는 설정의 해시 (체크포인트에 기록, 재개 시 바뀌었는지 알림)
+    uint32_t hash() const {
+        util::KvConfig kv;
+        to_kv(kv);
+        static const char* ignore[] = {"workers", "train_threads", "ckpt_every_games", "ckpt_every_batches", "max_gens"};
+        uint32_t h = 2166136261u;
+        for (const auto& [k, v] : kv.items()) {
+            bool skip = false;
+            for (const char* ig : ignore) skip |= k == ig;
+            if (skip) continue;
+            for (char c : k + "=" + v + ";") h = (h ^ uint32_t(uint8_t(c))) * 16777619u;
+        }
+        return h;
+    }
+
+    double lr_at_gen(int gen) const { return lr * std::pow(lr_decay, double(gen / lr_decay_gens)); }
+};
 
 }  // namespace dolus::train

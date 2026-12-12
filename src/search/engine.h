@@ -70,7 +70,7 @@ public:
     SearchResult go(const std::string& startFen, const std::vector<Move>& moves, const SearchLimits& limits,
                     const IterCallback& onIter = {}, const StopPoll& poll = {}) {
         // 공유 NNUE 망이 바뀌었으면 TT 를 비운다 (저장된 staticEval·점수가 이전 망의 값)
-        const void* net = eval::current_network().get();
+        const void* net = fixedNet_ ? fixedNet_.get() : eval::current_network().get();
         if (net != lastNet_) {
             if (opt_.eval_mode != eval::EvalMode::HCE) clear_hash();
             lastNet_ = net;
@@ -80,6 +80,15 @@ public:
     }
 
     void stop() { pool_.stop(); }
+
+    // 공유 망 대신 이 엔진만 쓸 망을 고정한다 (학습 자기대국·망 비교). nullptr 이면 공유 망으로 되돌림
+    void set_fixed_network(std::shared_ptr<const eval::Network> net) {
+        fixedNet_ = std::move(net);
+        apply_options();
+        clear_hash();
+    }
+    // 근사 최선수 랜덤 선택용 난수를 다시 시드 (같은 시드 → 같은 선택, 학습 재현성)
+    void reseed(uint64_t seed) { pool_.seed_rng(seed ? seed : 1); }
     const SearchResult& last_result() const { return last_; }
     eval::EvalContext& eval_context() { return pool_.main().eval_context(); }
 
@@ -92,6 +101,8 @@ private:
             ctx.hce_weight = opt_.hce_weight;
             ctx.weights = opt_.hce_weights ? opt_.hce_weights.get() : &eval::g_hceWeights;
             w.set_features(opt_.features);
+            if (fixedNet_) ctx.set_fixed_network(fixedNet_);
+            else if (ctx.fixedNet) ctx.set_fixed_network(nullptr);
         });
     }
 
@@ -100,6 +111,7 @@ private:
     ThreadPool pool_;
     SearchResult last_;
     const void* lastNet_ = nullptr;
+    std::shared_ptr<const eval::Network> fixedNet_;
 };
 
 }  // namespace dolus::search
