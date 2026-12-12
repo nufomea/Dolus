@@ -36,6 +36,7 @@ struct SearchLimits {
     int64_t wtime = 0, btime = 0, winc = 0, binc = 0;
     int movestogo = 0;
     bool infinite = false;
+    bool stop_on_mate = true;  // 메이트가 증명되면 중단 (UCI go infinite 만 false)
 
     bool use_clock() const { return wtime > 0 || btime > 0; }
     bool unlimited() const { return !time_ms && !nodes && !depth && !use_clock(); }

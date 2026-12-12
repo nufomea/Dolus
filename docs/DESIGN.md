@@ -811,6 +811,7 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
   - `Hash`, `Threads`, `EvalFile`, `EvalMode`(nnue/hce/hybrid), `HceWeight`(0~100, %)
   - `RandomMargin`, `RandomPlies`, `KeepTT`, `ClearHash`(button)
 - 지원 명령: `isready`, `ucinewgame`, `position startpos|fen … moves …`, `go`(wtime/btime/winc/binc/movestogo/depth/nodes/movetime/infinite), `stop`, `quit`
+- `go infinite`는 규약대로 `stop`까지 탐색합니다(메이트를 찾아도 중단하지 않음, `stop_on_mate=false`).
 - `info` 출력: `depth seldepth score cp|mate nodes nps time hashfull pv`. UCI 규약에 따라 점수는 **차례 기준**으로 변환합니다.
 
 ### 7.4 학습 명령 (`train …`)
@@ -916,6 +917,7 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 12. `hybrid` 모드는 cp 단위 선형 결합 `(1-w)·NNUE + w·HCE`이고 w 기본값은 0.3입니다(§5.3). 학습 엔진은 계속 `nnue` 고정입니다.
 
 ### M2~M4 구현 메모 (확인 필요 항목은 보고서 참고)
+- 메이트 증명 시 중단(v0.5): 루트 점수가 메이트(승·패 모두)이고 반복 깊이 ≥ 메이트까지의 ply 이면 탐색을 끝낸다. 시간·깊이·무한 분석(CLI) 모두 적용, UCI `go infinite`만 예외.
 - 시간: 수당 고정 시간(`limit time`)은 그 시간을 끝까지 쓰고(하드 한계), 다음 반복 시작 여부의 소프트 판단은 시계(`clock`) 사용 시에만 적용한다.
 - 탐색 중 입력: 대화형 탐색은 `stop` 한 줄로만 중단된다. 그 밖의 입력은 대기열에 남아 탐색이 끝난 뒤 실행된다.
 - 노드 제한은 정확히 지킨다 (중단 요청 이후의 노드는 세지 않는다).

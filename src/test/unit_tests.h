@@ -673,6 +673,15 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"search", "무한 분석도 메이트 증명 시 중단", [run_search](std::string& msg) {
+        search::SearchLimits lim;
+        lim.infinite = true;
+        const search::SearchResult r = run_search("k7/8/2K5/8/8/8/8/7R w - - 0 1", lim);
+        DOLUS_CHECK(r.ok && r.score_stm == mate_in(3));
+        DOLUS_CHECK_MSG(r.last.depth <= 4, "depth " + std::to_string(r.last.depth));
+        return true;
+    }});
+
     t.push_back({"search", "TT 메이트 점수 왕복", [](std::string& msg) {
         for (int ply = 0; ply < 60; ply += 7)
             for (Value v : {Value(0), Value(123), Value(-456), mate_in(5 + ply), mated_in(8 + ply)}) {

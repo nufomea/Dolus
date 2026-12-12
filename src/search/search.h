@@ -223,9 +223,11 @@ private:
             stats_.iterations.push_back(info);
             if (onIter) onIter(info);
 
-            // 메이트를 찾았고 그 거리보다 깊이 탐색했으면 종료
+            // 메이트 증명 시 중단: 메이트 점수(이기든 지든)가 나오고 반복 깊이가 메이트까지의 ply 이상이면
+            // 그 수순은 전폭 탐색 범위 안에서 확인된 것이다. 무한 분석에도 적용하되,
+            // UCI 'go infinite' 는 규약상 stop 까지 기다려야 하므로 stop_on_mate=false 로 호출한다 (M10).
             const Value best = rootMoves_[0].score;
-            if (std::abs(best) >= MATE_IN_MAX_PLY && depth >= VALUE_MATE - std::abs(best) + 1 && !limits_.infinite)
+            if (limits_.stop_on_mate && std::abs(best) >= MATE_IN_MAX_PLY && depth >= VALUE_MATE - std::abs(best))
                 break;
             if (!limits_.infinite && !tm_.should_start_next(lastIterMs)) break;
         }
