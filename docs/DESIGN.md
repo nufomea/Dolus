@@ -944,4 +944,6 @@ h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_
 - 헬퍼 쓰레드 스택은 플랫폼 기본값(안드로이드 약 1MB)을 쓴다. 탐색 1 ply당 약 3KB × MAX_PLY 128이라 충분하다(MovePicker 나쁜 캡처를 같은 배열에 둔 이유).
 - 근사 최선수 랜덤 선택(root_select.h): 메인 루트 순서의 상위 K−1개 후보를 창 `(best − margin − 1, best + 1)`, 깊이 `완료깊이 − 1`로 검증해 `best − margin` 이상인 수만 남긴 뒤 균등 또는 softmax(`exp((s − best)/(100·T))`)로 고른다. 검증 비용 상한은 `verify_budget_pct`(기본 20%, 최소 5000노드, 시간 제한 탐색이면 시간도 20%)이고 넘으면 남은 후보를 생략한다. 메이트 점수와 `random_until_ply` 이후에는 바꾸지 않는다. 깊이 1에서는 검증이 QS가 되어 정확 점수를 얻는다.
 - CLI: 설정 키 `threads`(기본 코어 수/2), `random_margin`, `random_until_ply`, `random_candidates`, `random_mode`, `random_temp`. 세션 명령 `random <cp> [until] [K] [uniform|weighted] [T]`. 랜덤으로 다른 수를 두면 원래 최선수를 함께 표시한다.
+- NPS 확장(HCE, 3초, 4코어 컨테이너): 1 쓰레드 1.1~1.2M → 2 쓰레드 2.1~2.4M → 4 쓰레드 4.2~5.1M. 같은 시간에 도달 깊이 12 → 13~14.
+- HCE 안전한 체크 수정 검증: 새 가중치 대 M4 가중치(`test match v2 hce_m4`, 50ms/수) 411판 +180 =76 −155, **+21 Elo (95% 구간 −9 ~ +52)**. SPRT(0, 5)는 판정 전에 중단했으며 기력 저하는 보이지 않는다.
 
