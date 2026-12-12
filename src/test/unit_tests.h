@@ -77,6 +77,8 @@ inline const std::vector<std::string>& base_fens() {
         "4k3/8/8/K1pP3r/8/8/8/8 w - c6 0 1",        // 수평 핀 때문에 앙파상 불가
         "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",     // 캐슬링
         "4k3/1P6/8/8/8/8/6p1/4K2R w K - 0 1",       // 프로모션
+        "bqnb1rkr/pp3ppp/3ppn2/2p5/5P2/P2P4/NPP1P1PP/BQ1BNRKR w HFhf - 2 9",  // Chess960
+        "1rqbkrbn/1ppppp1p/1n6/p1N3p1/8/2P4P/PP1PPPP1/1RQBKRBN w FBfb - 0 9", // Chess960 (안쪽 룩 b/f)
     };
     return fens;
 }
@@ -1184,6 +1186,110 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+
+
+    // ================================================================ Chess960 (M9 앞 단계)
+    t.push_back({"rules", "Chess960: 960개 시작 배치 생성·FEN 왕복·캐슬링 권리", [](std::string& msg) {
+        DOLUS_CHECK(game::chess960_fen(518) == StartFEN);
+        std::set<std::string> seen;
+        for (int n = 0; n < 960; ++n) {
+            const std::string fen = game::chess960_fen(n);
+            seen.insert(fen.substr(0, 8));
+            StateInfo si, si2;
+            Position pos, again;
+            DOLUS_CHECK_MSG(pos.set(fen, si), fen);
+            DOLUS_CHECK(pos.castling_rights() == ANY_CASTLING);
+            const bool standardCastle = pos.king_square(WHITE) == SQ_E1 && pos.castling_rook_square(WHITE_OO) == SQ_H1
+                                     && pos.castling_rook_square(WHITE_OOO) == SQ_A1;
+            DOLUS_CHECK(pos.is_chess960() == !standardCastle);
+            const Square k = pos.king_square(WHITE);
+            DOLUS_CHECK(file_of(pos.castling_rook_square(WHITE_OOO)) < file_of(k) && file_of(k) < file_of(pos.castling_rook_square(WHITE_OO)));
+            DOLUS_CHECK(popcount(pos.pieces(WHITE, BISHOP) & DarkSquares) == 1);
+            DOLUS_CHECK(again.set(pos.fen(), si2) && again.fen() == pos.fen() && again.key() == pos.key());
+            DOLUS_CHECK(perft(pos, 2) == 400 || n != 518);
+        }
+        DOLUS_CHECK(seen.size() == 960);
+        return true;
+    }});
+
+    t.push_back({"rules", "Chess960: 안쪽 룩(Shredder)·킹 제자리 캐슬·룩이 비켜 열리는 체크·색 반전", [](std::string& msg) {
+        auto legal_castles = [](const Position& pos) {
+            std::vector<Move> v;
+            for (const ExtMove& em : MoveList<LEGAL>(pos))
+                if (is_castle(em.move)) v.push_back(em.move);
+            return v;
+        };
+        {   // 안쪽 룩(e1)에 대한 킹사이드 권리: FEN 은 파일 문자 E 로 나온다
+            StateInfo si, s2;
+            Position pos;
+            DOLUS_CHECK(pos.set("3k4/8/8/8/8/8/8/RK2R2R w E - 0 1", si));
+            DOLUS_CHECK(pos.castling_rights() == WHITE_OO && pos.castling_rook_square(WHITE_OO) == SQ_E1);
+            DOLUS_CHECK_MSG(pos.fen() == "3k4/8/8/8/8/8/8/RK2R2R w E - 0 1", pos.fen());
+            const auto cs = legal_castles(pos);
+            DOLUS_CHECK(cs.size() == 1 && from_sq(cs[0]) == SQ_B1 && to_sq(cs[0]) == SQ_G1);
+            const Key k0 = pos.key();
+            pos.do_move(cs[0], s2);
+            DOLUS_CHECK(pos.piece_on(SQ_G1) == W_KING && pos.piece_on(SQ_F1) == W_ROOK && pos.piece_on(SQ_H1) == W_ROOK);
+            DOLUS_CHECK(pos.empty(SQ_B1) && pos.empty(SQ_E1) && pos.castling_rights() == 0 && pos.pos_is_ok());
+            pos.undo_move(cs[0]);
+            DOLUS_CHECK(pos.key() == k0 && pos.fen() == "3k4/8/8/8/8/8/8/RK2R2R w E - 0 1");
+            DOLUS_CHECK(game::to_san(pos, cs[0]) == "O-O" && game::parse_move(pos, "O-O") == cs[0]);
+            DOLUS_CHECK(game::parse_move(pos, "b1e1") == cs[0]);  // UCI_Chess960 표기 (킹 → 룩 칸)
+        }
+        {   // 킹이 이미 g1: 킹은 제자리, 룩 h1 → f1
+            StateInfo si, s2;
+            Position pos;
+            DOLUS_CHECK(pos.set("4k3/8/8/8/8/8/8/6KR w H - 0 1", si));
+            const auto cs = legal_castles(pos);
+            DOLUS_CHECK(cs.size() == 1 && from_sq(cs[0]) == SQ_G1 && to_sq(cs[0]) == SQ_G1);
+            DOLUS_CHECK(pos.is_pseudo_legal(cs[0]) && game::parse_move(pos, "g1h1") == cs[0]);
+            pos.do_move(cs[0], s2);
+            DOLUS_CHECK(pos.piece_on(SQ_G1) == W_KING && pos.piece_on(SQ_F1) == W_ROOK && pos.empty(SQ_H1) && pos.pos_is_ok());
+            pos.undo_move(cs[0]);
+            DOLUS_CHECK(pos.piece_on(SQ_H1) == W_ROOK && pos.pos_is_ok());
+        }
+        {   // 룩 b1 이 비키면 a1 의 흑 룩이 c1 킹을 친다 → 퀸사이드 캐슬 불가
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set("4k3/8/8/8/8/8/8/rRK5 w B - 0 1", si));
+            DOLUS_CHECK(pos.castling_rights() == WHITE_OOO && !pos.checkers());
+            DOLUS_CHECK(legal_castles(pos).empty());
+            // 흑 룩이 없으면 가능 (킹 c1 제자리, 룩 b1 → d1)
+            DOLUS_CHECK(pos.set("4k3/8/8/8/8/8/8/1RK5 w B - 0 1", si));
+            const auto cs = legal_castles(pos);
+            DOLUS_CHECK(cs.size() == 1 && to_sq(cs[0]) == SQ_C1);
+            DOLUS_CHECK(pos.gives_check(cs[0]) == false);
+        }
+        {   // 캐슬로 룩이 체크 (디스커버드 포함)
+            StateInfo si, s2;
+            Position pos;
+            DOLUS_CHECK(pos.set("5k2/8/8/8/8/8/8/1K5R w H - 0 1", si));
+            const auto cs = legal_castles(pos);
+            DOLUS_CHECK(cs.size() == 1 && pos.gives_check(cs[0]));
+            pos.do_move(cs[0], s2);
+            DOLUS_CHECK(pos.checkers() == square_bb(SQ_F1));
+        }
+        // 색 반전: 같은 perft
+        for (const char* f : {"3k4/8/8/8/8/8/8/RK2R2R w E - 0 1", "bqnb1rkr/pp3ppp/3ppn2/2p5/5P2/P2P4/NPP1P1PP/BQ1BNRKR w HFhf - 2 9"}) {
+            StateInfo a, b;
+            Position p, q;
+            DOLUS_CHECK(p.set(f, a) && q.set(Position::flip_fen(f), b));
+            DOLUS_CHECK_MSG(perft(p, 3) == perft(q, 3), Position::flip_fen(f));
+        }
+        // 학습 시작: start_mix = 1 이면 모두 960 시작 + 8수, 대부분 캐슬링 권리가 남는다
+        game::RandomPosConfig cfg;
+        cfg.start_mix = 1.0;
+        util::Rng rng(8);
+        int withCastle = 0;
+        for (int i = 0; i < 200; ++i) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set(game::random_start_fen(rng, cfg), si));
+            withCastle += pos.castling_rights() != 0;
+        }
+        DOLUS_CHECK(withCastle > 150);
+        return true;
+    }});
 
     // ================================================================ train (M8)
     t.push_back({"train", "무작위 포지션: 프로필별 규칙 검사, 시드 재현", [](std::string& msg) {

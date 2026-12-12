@@ -103,6 +103,14 @@ public:
     Square ep_square() const { return st_->epSquare; }
     int castling_rights() const { return st_->castling; }
     bool can_castle(int cr) const { return st_->castling & cr; }
+    // 캐슬링 (표준 + Chess960). cr 은 WHITE_OO 등 단일 권리 비트
+    bool is_chess960() const { return chess960_; }
+    Square castling_rook_square(int cr) const { return castlingRookSquare_[cr]; }
+    Bitboard castling_path(int cr) const { return castlingPath_[cr]; }  // 비어 있어야 하는 칸 (킹·룩 원위치 제외)
+    void castle_squares(Color us, bool kingSide, Square& kfrom, Square& kto, Square& rfrom, Square& rto) const;
+    static int castling_right(Color c, bool kingSide) {
+        return c == WHITE ? (kingSide ? WHITE_OO : WHITE_OOO) : (kingSide ? BLACK_OO : BLACK_OOO);
+    }
     int rule50_count() const { return st_->rule50; }
     Key key() const { return st_->key; }
     Key pawn_key() const { return st_->pawnKey; }
@@ -151,14 +159,17 @@ private:
     void set_check_info();
     bool ep_capture_possible() const;  // 차례인 쪽이 st_->epSquare 로 합법 캡처 가능한가
     Bitboard slider_blockers(Bitboard sliders, Square s, Bitboard& pinners) const;
-    static void castle_squares(Color us, bool kingSide, Square& kfrom, Square& kto, Square& rfrom, Square& rto);
-    static Bitboard castling_path(Color us, bool kingSide);
+    void add_castling_right(Color c, Square rfrom);
 
     Piece board_[SQUARE_NB] = {};
     Bitboard byType_[PIECE_TYPE_NB] = {};
     Bitboard byColor_[COLOR_NB] = {};
     int pieceCount_[PIECE_NB] = {};
     int castlingRightsMask_[SQUARE_NB] = {};
+    Square castlingRookSquare_[16] = {};
+    Bitboard castlingPath_[16] = {};
+    Square castlingKingSquare_[COLOR_NB] = {SQ_E1, SQ_E8};
+    bool chess960_ = false;
     Color sideToMove_ = WHITE;
     int gamePly_ = 0;
     StateInfo* st_ = nullptr;
@@ -174,6 +185,11 @@ inline void Position::clear() {
     std::memset(byColor_, 0, sizeof(byColor_));
     std::memset(pieceCount_, 0, sizeof(pieceCount_));
     std::memset(castlingRightsMask_, 0, sizeof(castlingRightsMask_));
+    for (auto& r : castlingRookSquare_) r = SQ_NONE;
+    for (auto& b : castlingPath_) b = 0;
+    castlingKingSquare_[WHITE] = SQ_E1;
+    castlingKingSquare_[BLACK] = SQ_E8;
+    chess960_ = false;
     sideToMove_ = WHITE;
     gamePly_ = 0;
 }
@@ -205,19 +221,31 @@ inline void Position::move_piece(Square from, Square to) {
     board_[to] = pc;
 }
 
+// 캐슬링 칸: 킹은 원위치 → g/c 파일, 룩은 원위치 → f/d 파일 (표준·Chess960 공통 규칙)
 inline void Position::castle_squares(Color us, bool kingSide, Square& kfrom, Square& kto,
-                                     Square& rfrom, Square& rto) {
-    kfrom = relative_square(us, SQ_E1);
+                                     Square& rfrom, Square& rto) const {
+    kfrom = castlingKingSquare_[us];
     kto = relative_square(us, kingSide ? SQ_G1 : SQ_C1);
-    rfrom = relative_square(us, kingSide ? SQ_H1 : SQ_A1);
+    rfrom = castlingRookSquare_[castling_right(us, kingSide)];
     rto = relative_square(us, kingSide ? SQ_F1 : SQ_D1);
 }
 
-// 캐슬링 시 비어 있어야 하는 칸 (킹·룩 제외)
-inline Bitboard Position::castling_path(Color us, bool kingSide) {
-    const Bitboard w = kingSide ? (square_bb(SQ_F1) | square_bb(SQ_G1))
-                                : (square_bb(SQ_B1) | square_bb(SQ_C1) | square_bb(SQ_D1));
-    return us == WHITE ? w : w << 56;
+// 캐슬링 권리 하나 추가 (rfrom 의 룩, 킹은 현재 위치). 킹 기준 오른쪽이면 킹사이드
+inline void Position::add_castling_right(Color c, Square rfrom) {
+    const Square kfrom = king_square(c);
+    const bool kingSide = file_of(rfrom) > file_of(kfrom);
+    const int cr = castling_right(c, kingSide);
+    if (st_->castling & cr) return;
+    st_->castling |= cr;
+    castlingRightsMask_[kfrom] |= cr;
+    castlingRightsMask_[rfrom] |= cr;
+    castlingRookSquare_[cr] = rfrom;
+    castlingKingSquare_[c] = kfrom;
+    const Square kto = relative_square(c, kingSide ? SQ_G1 : SQ_C1);
+    const Square rto = relative_square(c, kingSide ? SQ_F1 : SQ_D1);
+    castlingPath_[cr] = (between_bb(kfrom, kto) | square_bb(kto) | between_bb(rfrom, rto) | square_bb(rto))
+                      & ~(square_bb(kfrom) | square_bb(rfrom));
+    if (file_of(kfrom) != 4 || (file_of(rfrom) != 0 && file_of(rfrom) != 7)) chess960_ = true;
 }
 
 inline Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
@@ -370,21 +398,29 @@ inline bool Position::set(const std::string& fenStr, StateInfo& si, std::string*
     else if (stm == "b") sideToMove_ = BLACK;
     else return fail("차례 필드 오류");
 
-    // 3) 캐슬링 (킹·룩이 원위치에 있을 때만 인정)
+    // 3) 캐슬링: KQkq (X-FEN: 해당 쪽 가장 바깥 룩) 또는 Shredder-FEN 파일 문자(A-H/a-h, Chess960).
+    //    킹이 1랭크(흑 8랭크)에 있고 해당 룩이 있을 때만 인정
     for (char c : castle) {
         if (c == '-') continue;
         const Color col = std::isupper(static_cast<unsigned char>(c)) ? WHITE : BLACK;
         const char lc = char(std::tolower(static_cast<unsigned char>(c)));
-        if (lc != 'k' && lc != 'q') return fail("캐슬링 필드 오류");
-        const bool kingSide = lc == 'k';
-        Square kfrom, kto, rfrom, rto;
-        castle_squares(col, kingSide, kfrom, kto, rfrom, rto);
-        if (piece_on(kfrom) != make_piece(col, KING) || piece_on(rfrom) != make_piece(col, ROOK))
-            continue;
-        const int cr = col == WHITE ? (kingSide ? WHITE_OO : WHITE_OOO) : (kingSide ? BLACK_OO : BLACK_OOO);
-        st_->castling |= cr;
-        castlingRightsMask_[kfrom] |= cr;
-        castlingRightsMask_[rfrom] |= cr;
+        const Square ksq = king_square(col);
+        if (relative_rank(col, ksq) != RANK_1) continue;
+        const Piece rook = make_piece(col, ROOK);
+        const int r = rank_of(ksq);
+        Square rsq = SQ_NONE;
+        if (lc == 'k') {
+            for (int f = 7; f > file_of(ksq); --f)
+                if (piece_on(make_square(f, r)) == rook) { rsq = make_square(f, r); break; }
+        } else if (lc == 'q') {
+            for (int f = 0; f < file_of(ksq); ++f)
+                if (piece_on(make_square(f, r)) == rook) { rsq = make_square(f, r); break; }
+        } else if (lc >= 'a' && lc <= 'h') {
+            const Square s2 = make_square(lc - 'a', r);
+            if (piece_on(s2) == rook && s2 != ksq) rsq = s2;
+        } else
+            return fail("캐슬링 필드 오류");
+        if (rsq != SQ_NONE) add_castling_right(col, rsq);
     }
 
     st_->rule50 = halfmove < 0 ? 0 : halfmove;
@@ -434,11 +470,19 @@ inline std::string Position::fen() const {
         if (r) s += '/';
     }
     s += sideToMove_ == WHITE ? " w " : " b ";
+    // 캐슬링: 룩이 그쪽 가장 바깥 룩이면 KQkq (표준과 같음), 아니면 Shredder-FEN 파일 문자
     std::string cr;
-    if (can_castle(WHITE_OO)) cr += 'K';
-    if (can_castle(WHITE_OOO)) cr += 'Q';
-    if (can_castle(BLACK_OO)) cr += 'k';
-    if (can_castle(BLACK_OOO)) cr += 'q';
+    for (Color c : {WHITE, BLACK})
+        for (bool ks : {true, false}) {
+            const int r = castling_right(c, ks);
+            if (!can_castle(r)) continue;
+            const Square rsq = castlingRookSquare_[r];
+            const Bitboard beyond = ks ? ~(square_bb(rsq) - 1) & ~square_bb(rsq) : (square_bb(rsq) - 1);
+            const bool outer = !(pieces(c, ROOK) & beyond & rank_bb(rank_of(rsq)));
+            char ch = outer ? (ks ? 'k' : 'q') : char('a' + file_of(rsq));
+            if (c == WHITE) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+            cr += ch;
+        }
     s += cr.empty() ? "-" : cr;
     s += ' ';
     if (ep_square() == SQ_NONE)
@@ -475,10 +519,12 @@ inline std::string Position::flip_fen(const std::string& fenStr) {
     for (char c : castle)
         if (c != '-')
             cr += std::isupper(static_cast<unsigned char>(c)) ? char(std::tolower(c)) : char(std::toupper(c));
-    // 표준 순서 KQkq 유지
+    // 백(대문자) 먼저, 같은 색 안에서는 원래 순서 유지 (KQkq 표준 순서 · Shredder 파일 문자 모두)
     std::string ordered;
-    for (char c : std::string("KQkq"))
-        if (cr.find(c) != std::string::npos) ordered += c;
+    for (char c : cr)
+        if (std::isupper(static_cast<unsigned char>(c))) ordered += c;
+    for (char c : cr)
+        if (!std::isupper(static_cast<unsigned char>(c))) ordered += c;
     out += ordered.empty() ? "-" : ordered;
     out += ' ';
     if (ep == "-" || ep.size() != 2)
@@ -521,8 +567,11 @@ inline void Position::do_move(Move m, StateInfo& newSt) {
         const Piece rook = make_piece(us, ROOK);
         st_->dirty.add(pc, kfrom, kto);
         st_->dirty.add(rook, rfrom, rto);
-        move_piece(kfrom, kto);
-        move_piece(rfrom, rto);
+        // Chess960 에서는 킹·룩의 출발/도착 칸이 겹칠 수 있으므로 둘 다 들어낸 뒤 놓는다
+        remove_piece(kfrom);
+        remove_piece(rfrom);
+        put_piece(pc, kto);
+        put_piece(rook, rto);
         k ^= Zobrist.psq[pc][kfrom] ^ Zobrist.psq[pc][kto] ^ Zobrist.psq[rook][rfrom] ^ Zobrist.psq[rook][rto];
     } else {
         if (is_capture(m)) {
@@ -605,8 +654,10 @@ inline void Position::undo_move(Move m) {
     if (is_castle(m)) {
         Square kfrom, kto, rfrom, rto;
         castle_squares(us, move_flags(m) == FLAG_KING_CASTLE, kfrom, kto, rfrom, rto);
-        move_piece(kto, kfrom);
-        move_piece(rto, rfrom);
+        remove_piece(kto);
+        remove_piece(rto);
+        put_piece(make_piece(us, KING), kfrom);
+        put_piece(make_piece(us, ROOK), rfrom);
     } else {
         if (is_promotion(m)) {
             remove_piece(to);
@@ -652,7 +703,7 @@ inline bool Position::is_pseudo_legal(Move m) const {
     const Color us = sideToMove_;
     const Square from = from_sq(m), to = to_sq(m);
     const int fl = move_flags(m);
-    if (fl == 6 || fl == 7 || from == to)
+    if (fl == 6 || fl == 7 || (from == to && !is_castle(m)))  // Chess960 캐슬은 킹이 제자리일 수 있다
         return false;
     const Piece pc = piece_on(from);
     if (pc == NO_PIECE || color_of(pc) != us)
@@ -664,10 +715,11 @@ inline bool Position::is_pseudo_legal(Move m) const {
         if (pt != KING || checkers())
             return false;
         const bool kingSide = fl == FLAG_KING_CASTLE;
-        const int cr = us == WHITE ? (kingSide ? WHITE_OO : WHITE_OOO) : (kingSide ? BLACK_OO : BLACK_OOO);
+        const int cr = castling_right(us, kingSide);
+        if (!can_castle(cr)) return false;
         Square kfrom, kto, rfrom, rto;
         castle_squares(us, kingSide, kfrom, kto, rfrom, rto);
-        return can_castle(cr) && from == kfrom && to == kto && !(pieces() & castling_path(us, kingSide));
+        return from == kfrom && to == kto && !(pieces() & castlingPath_[cr]);
     }
 
     if (is_ep(m)) {
@@ -727,11 +779,16 @@ inline bool Position::is_legal(Move m) const {
             && !(attacks_bb<BISHOP>(ksq, occ) & pieces(~us, QUEEN, BISHOP));
     }
     if (is_castle(m)) {
-        const int step = to > from ? EAST : WEST;
-        for (Square s = from;; s = s + step) {
-            if (attackers_to(s) & pieces(~us))
+        // 킹이 지나가는 칸(출발·도착 포함)이 공격받으면 불법. 킹과 캐슬링 룩을 뺀 점유로 본다:
+        // Chess960 에서 룩이 비키며 1랭크 공격선이 열리는 경우도 함께 잡힌다 (표준 체스 결과는 같다)
+        Square kfrom, kto, rfrom, rto;
+        castle_squares(us, move_flags(m) == FLAG_KING_CASTLE, kfrom, kto, rfrom, rto);
+        const Bitboard occ = pieces() ^ square_bb(kfrom) ^ square_bb(rfrom);
+        const int step = kto > kfrom ? EAST : WEST;
+        for (Square s = kfrom;; s = s + step) {
+            if (attackers_to(s, occ) & pieces(~us))
                 return false;
-            if (s == to)
+            if (s == kto)
                 break;
         }
         return true;
@@ -748,6 +805,14 @@ inline bool Position::gives_check(Move m) const {
     const Square ksq = king_square(~us);
     const PieceType pt = type_of(piece_on(from));
 
+    if (is_castle(m)) {  // 킹·룩을 옮긴 점유에서 슬라이더 공격을 다시 계산 (룩 직접 체크 + 디스커버드)
+        Square kfrom, kto, rfrom, rto;
+        castle_squares(us, move_flags(m) == FLAG_KING_CASTLE, kfrom, kto, rfrom, rto);
+        const Bitboard occ = (pieces() ^ square_bb(kfrom) ^ square_bb(rfrom)) | square_bb(kto) | square_bb(rto);
+        const Bitboard rq = (pieces(us, ROOK, QUEEN) ^ square_bb(rfrom)) | square_bb(rto);
+        return (attacks_bb<ROOK>(ksq, occ) & rq) || (attacks_bb<BISHOP>(ksq, occ) & pieces(us, BISHOP, QUEEN));
+    }
+
     // 직접 체크
     if (!is_promotion(m) && !is_castle(m) && (check_squares(pt) & square_bb(to)))
         return true;
@@ -762,12 +827,6 @@ inline bool Position::gives_check(Move m) const {
         const Bitboard occ = (pieces() ^ square_bb(from) ^ square_bb(capsq)) | square_bb(to);
         return (attacks_bb<ROOK>(ksq, occ) & pieces(us, QUEEN, ROOK))
              | (attacks_bb<BISHOP>(ksq, occ) & pieces(us, QUEEN, BISHOP));
-    }
-    if (is_castle(m)) {
-        Square kfrom, kto, rfrom, rto;
-        castle_squares(us, move_flags(m) == FLAG_KING_CASTLE, kfrom, kto, rfrom, rto);
-        const Bitboard occ = (pieces() ^ square_bb(kfrom) ^ square_bb(rfrom)) | square_bb(kto) | square_bb(rto);
-        return attacks_bb<ROOK>(rto, occ) & square_bb(ksq);
     }
     return false;
 }

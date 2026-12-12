@@ -42,6 +42,12 @@ inline Move from_uci(const Position& pos, std::string s) {
     for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
     for (const ExtMove& em : MoveList<LEGAL>(pos))
         if (to_uci(em.move) == s) return em.move;
+    // Chess960(UCI_Chess960) 표기: 캐슬은 "킹 → 자기 룩 칸" (예: b1a1). 표준 표기(킹 → g/c 파일)도 위에서 받는다
+    for (const ExtMove& em : MoveList<LEGAL>(pos))
+        if (is_castle(em.move)) {
+            const int cr = Position::castling_right(pos.side_to_move(), move_flags(em.move) == FLAG_KING_CASTLE);
+            if (square_name(from_sq(em.move)) + square_name(pos.castling_rook_square(cr)) == s) return em.move;
+        }
     return MOVE_NONE;
 }
 

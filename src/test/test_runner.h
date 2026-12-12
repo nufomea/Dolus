@@ -12,6 +12,7 @@
 // ======================================================================
 #pragma once
 
+#include <cctype>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -35,7 +36,7 @@ inline std::string data_path(const std::string& file) {
 inline void print_test_help(std::ostream& out) {
     out << "test perft <깊이> [FEN]      현재(또는 지정) 포지션 perft\n"
            "test divide <깊이> [FEN]     수별 perft\n"
-           "test perft-suite [최대깊이]  data/perft_suite.epd 검증\n"
+           "test perft-suite [최대깊이] [파일]  data/perft_suite.epd (또는 data/<파일>) 검증. 예: perft-suite 5 perft960.epd\n"
            "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, nnue, search, smp, train, perft)\n"
            "test random-pos <N> [프로필] [seed]  무작위 학습 시작 포지션 N개 검증\n"
            "test bench [깊이]            고정 포지션 벤치, HCE (노드 서명, NPS)\n"
@@ -43,7 +44,7 @@ inline void print_test_help(std::ostream& out) {
            "test nnue-gen <file> [seed]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1]\n"
            "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = 현재, hce_m4 = 현재 탐색 + M4 HCE 가중치)\n"
-           "test all                     perft-suite + random-pos 2000 + unit + bench·bench-nnue 서명\n";
+           "test all                     perft-suite(+960 깊이 4) + random-pos 2000 + unit + bench·bench-nnue 서명\n";
 }
 
 // args[0] == "test"
@@ -78,8 +79,14 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         return 0;
     }
     if (cmd == "perft-suite") {
-        const int maxDepth = args.size() > 2 ? std::stoi(args[2]) : 0;
-        return run_perft_suite(data_path("perft_suite.epd"), maxDepth, out) ? 0 : 1;
+        // 인자 순서 무관: 숫자는 최대 깊이, 그 밖은 파일 이름
+        int maxDepth = 0;
+        std::string file = "perft_suite.epd";
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (!args[i].empty() && std::isdigit(static_cast<unsigned char>(args[i][0]))) maxDepth = std::stoi(args[i]);
+            else file = args[i];
+        }
+        return run_perft_suite(data_path(file), maxDepth, out) ? 0 : 1;
     }
     if (cmd == "unit")
         return run_unit_tests(args.size() > 2 ? args[2] : "", out) == 0 ? 0 : 1;
@@ -197,6 +204,7 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
     }
     if (cmd == "all") {
         bool a = run_perft_suite(data_path("perft_suite.epd"), 0, out);
+        a = run_perft_suite(data_path("perft960.epd"), 4, out) && a;  // Chess960 96개, 깊이 4
         a = run_test_command({"test", "random-pos", "2000"}, out) == 0 && a;
         const bool b = run_unit_tests("", out) == 0;
         const BenchResult br = run_bench(BenchDepth, data_path("bench.epd"), out, false);

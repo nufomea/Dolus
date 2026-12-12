@@ -4,7 +4,8 @@
 // 책임: 무작위 합법 포지션 생성기 (DESIGN §6.2).
 //
 // 포함할 내용:
-//   - struct RandomPosConfig { material_profile (UNIFORM/GAME_LIKE/BALANCED), max_material_diff, castling_prob, strict_double_check, double start_mix }
+//   - struct RandomPosConfig { material_profile (UNIFORM/GAME_LIKE/BALANCED), max_material_diff, castling_prob, strict_double_check, double start_mix(기본 0.3) }
+//   - chess960_fen(n) (Scharnagl 번호, 518 = 표준), random_start_fen (start_mix: 960 시작 + 무작위 8수)
 //   - bool generate_random_position(Rng&, const RandomPosConfig&, Position&, StateInfo&)
 //   - 거부 조건: 비차례 킹 체크, checkers ≥ 3, 합법수 없음, 기물 불충분, (balanced 프로필) 재료 차 초과. HCE는 사용하지 않음
 //   - bool validate_position(const Position&, std::string* why) (테스트용)
@@ -15,6 +16,7 @@
 // ======================================================================
 #pragma once
 
+#include <cctype>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -45,7 +47,7 @@ struct RandomPosConfig {
     int max_material_diff = 300;     // balanced: 쪽별 재료 차 상한 (cp, PieceValue 기준)
     double castling_prob = 0.5;      // 킹·룩이 원래 자리일 때 권리를 줄 확률
     bool strict_double_check = true;  // 불가능한 더블 체크 거부
-    double start_mix = 0.0;          // 표준 시작 + 짧은 무작위 오프닝 비율 (0 = 100% 무작위 포지션)
+    double start_mix = 0.3;          // Chess960 시작 배치 + 짧은 무작위 오프닝 비율 (나머지는 무작위 포지션)
     double promo_prob = 0.05;        // 추가(프로모션) 기물을 붙일 확률
 };
 
@@ -206,14 +208,45 @@ inline bool validate_position(const Position& pos, const RandomPosConfig& cfg, s
     return true;
 }
 
-// 학습 시작 포지션: start_mix 확률로 표준 시작 + 무작위 오프닝(plies 수), 아니면 무작위 포지션. FEN 반환
+// Chess960 시작 배치 번호 n (0~959, Scharnagl 번호; 518 = 표준 배치) → FEN.
+// 비숍은 서로 다른 색 칸, 킹은 두 룩 사이. 캐슬링 권리는 X-FEN KQkq (룩이 2개뿐이라 바깥 룩 = 캐슬링 룩)
+inline std::string chess960_fen(int n) {
+    char rank[8] = {};
+    auto place_nth_empty = [&](int k, char pc) {
+        for (int f = 0; f < 8; ++f)
+            if (!rank[f] && k-- == 0) {
+                rank[f] = pc;
+                return;
+            }
+    };
+    n = ((n % 960) + 960) % 960;
+    rank[2 * (n % 4) + 1] = 'B';  // 밝은 칸 비숍 (b, d, f, h)
+    n /= 4;
+    rank[2 * (n % 4)] = 'B';      // 어두운 칸 비숍 (a, c, e, g)
+    n /= 4;
+    place_nth_empty(n % 6, 'Q');
+    n /= 6;
+    static const int knights[10][2] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 2}, {1, 3}, {1, 4}, {2, 3}, {2, 4}, {3, 4}};
+    place_nth_empty(knights[n][1], 'N');  // 뒤쪽 먼저 놓아야 앞쪽 번호가 바뀌지 않는다
+    place_nth_empty(knights[n][0], 'N');
+    place_nth_empty(0, 'R');
+    place_nth_empty(0, 'K');
+    place_nth_empty(0, 'R');
+    std::string white(rank, 8), black = white;
+    for (char& c : black) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return black + "/pppppppp/8/8/8/8/PPPPPPPP/" + white + " w KQkq - 0 1";
+}
+
+// 학습 시작 포지션: start_mix 확률로 Chess960 시작 배치(960개 중 무작위, 표준 포함) + 무작위 오프닝(plies 수),
+// 아니면 무작위 합법 포지션. FEN 반환
 inline std::string random_start_fen(util::Rng& rng, const RandomPosConfig& cfg, int openingPlies = 8) {
     StateInfo si;
     Position pos;
     if (cfg.start_mix > 0 && rng.real01() < cfg.start_mix) {
         std::vector<StateInfo> st(size_t(openingPlies) + 1);
+        const std::string start = chess960_fen(int(rng.uniform(960)));
         for (int attempt = 0; attempt < 100; ++attempt) {
-            pos.set(StartFEN, st[0]);
+            pos.set(start, st[0]);
             bool ok = true;
             for (int i = 0; i < openingPlies; ++i) {
                 MoveList<LEGAL> ml(pos);

@@ -143,20 +143,18 @@ inline ExtMove* generate_piece_moves(const Position& pos, ExtMove* list, Bitboar
 template <Color Us>
 inline ExtMove* generate_castling(const Position& pos, ExtMove* list) {
     constexpr Color Them = ~Us;
-    const Square kfrom = relative_square(Us, SQ_E1);
     for (bool kingSide : {true, false}) {
-        const int cr = Us == WHITE ? (kingSide ? WHITE_OO : WHITE_OOO) : (kingSide ? BLACK_OO : BLACK_OOO);
-        if (!pos.can_castle(cr))
+        const int cr = Position::castling_right(Us, kingSide);
+        if (!pos.can_castle(cr) || (pos.pieces() & pos.castling_path(cr)))
             continue;
-        const Bitboard path = kingSide ? (square_bb(SQ_F1) | square_bb(SQ_G1))
-                                       : (square_bb(SQ_B1) | square_bb(SQ_C1) | square_bb(SQ_D1));
-        if (pos.pieces() & (Us == WHITE ? path : path << 56))
-            continue;
-        const Square kto = relative_square(Us, kingSide ? SQ_G1 : SQ_C1);
-        const int step = kingSide ? EAST : WEST;
+        Square kfrom, kto, rfrom, rto;
+        pos.castle_squares(Us, kingSide, kfrom, kto, rfrom, rto);
+        // 킹이 지나는 칸(출발·도착 포함) 공격 검사. 킹·캐슬링 룩을 뺀 점유 (Position::is_legal 과 같은 규칙)
+        const Bitboard occ = pos.pieces() ^ square_bb(kfrom) ^ square_bb(rfrom);
+        const int step = kto > kfrom ? EAST : WEST;
         bool attacked = false;
         for (Square s = kfrom;; s = s + step) {
-            if (pos.attackers_to(s) & pos.pieces(Them)) {
+            if (pos.attackers_to(s, occ) & pos.pieces(Them)) {
                 attacked = true;
                 break;
             }
