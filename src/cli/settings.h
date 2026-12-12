@@ -1,0 +1,118 @@
+// ======================================================================
+// Dolus 3.0 — src/cli/settings.h
+// ======================================================================
+// 책임: 사용자 설정 (dolus.cfg): 엔진 옵션, 기본 제한, 랜덤 선택, 표시 옵션.
+//
+// 포함할 내용:
+//   - struct Settings { EngineOptions engine; SearchLimits limits; SelectionPolicy policy; bool live_stats; std::string base_dir; }
+//   - load/save, apply_set(key, value), print()
+//
+// 사용처: cli/*
+// 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::cli, 상대 경로 include.
+// 설계 근거: docs/DESIGN.md
+// ======================================================================
+#pragma once
+
+#include <algorithm>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+#include "../search/limits.h"
+#include "../util/kvconfig.h"
+
+namespace dolus::cli {
+
+// 사용자 설정 (dolus.cfg 에 저장)
+struct Settings {
+    search::EngineOptions engine;
+    search::SearchLimits limits;   // 대국 기본 제한
+    search::SelectionPolicy policy;
+    bool live_stats = true;
+    int clock_min = 0, clock_inc_sec = 0;  // 0 = 시계 없음
+    std::string path = "dolus.cfg";
+
+    Settings() { limits.time_ms = 3000; }
+
+    bool load() {
+        util::KvConfig kv;
+        if (!kv.load(path)) return false;
+        eval::EvalMode m;
+        if (eval::parse_eval_mode(kv.get("eval_mode", "nnue"), m)) engine.eval_mode = m;
+        engine.hce_weight = kv.get_double("hce_weight", engine.hce_weight);
+        engine.threads = int(kv.get_int("threads", engine.threads));
+        engine.hash_mb = size_t(kv.get_int("hash_mb", (long long)engine.hash_mb));
+        engine.keep_tt = kv.get_bool("keep_tt", engine.keep_tt);
+        engine.net_path = kv.get("net_path", engine.net_path);
+        limits.time_ms = kv.get_int("limit_time_ms", limits.time_ms);
+        limits.nodes = uint64_t(kv.get_int("limit_nodes", (long long)limits.nodes));
+        limits.depth = int(kv.get_int("limit_depth", limits.depth));
+        clock_min = int(kv.get_int("clock_min", clock_min));
+        clock_inc_sec = int(kv.get_int("clock_inc_sec", clock_inc_sec));
+        live_stats = kv.get_bool("live_stats", live_stats);
+        return true;
+    }
+
+    bool save() const {
+        util::KvConfig kv;
+        kv.set("eval_mode", eval::eval_mode_name(engine.eval_mode));
+        kv.set("hce_weight", engine.hce_weight);
+        kv.set("threads", engine.threads);
+        kv.set("hash_mb", (long long)engine.hash_mb);
+        kv.set("keep_tt", engine.keep_tt);
+        kv.set("net_path", engine.net_path);
+        kv.set("limit_time_ms", (long long)limits.time_ms);
+        kv.set("limit_nodes", (long long)limits.nodes);
+        kv.set("limit_depth", limits.depth);
+        kv.set("clock_min", clock_min);
+        kv.set("clock_inc_sec", clock_inc_sec);
+        kv.set("live_stats", live_stats);
+        return kv.save(path, "Dolus 3.0 설정");
+    }
+
+    // set <key> <value>. 성공 시 true
+    bool apply_set(const std::string& key, const std::string& value, std::string* err = nullptr) {
+        try {
+            if (key == "eval_mode") {
+                eval::EvalMode m;
+                if (!eval::parse_eval_mode(value, m)) throw std::invalid_argument("nnue|hce|hybrid");
+                engine.eval_mode = m;
+            } else if (key == "hce_weight") {
+                const double w = std::stod(value);
+                if (w < 0.0 || w > 1.0) throw std::invalid_argument("0.0 ~ 1.0");
+                engine.hce_weight = w;
+            } else if (key == "threads") engine.threads = std::max(1, std::stoi(value));
+            else if (key == "hash_mb") engine.hash_mb = size_t(std::max(1, std::stoi(value)));
+            else if (key == "keep_tt") engine.keep_tt = value == "true" || value == "on" || value == "1";
+            else if (key == "net_path") engine.net_path = value;
+            else if (key == "limit_time_ms") limits.time_ms = std::stoll(value);
+            else if (key == "limit_nodes") limits.nodes = std::stoull(value);
+            else if (key == "limit_depth") limits.depth = std::stoi(value);
+            else if (key == "clock_min") clock_min = std::stoi(value);
+            else if (key == "clock_inc_sec") clock_inc_sec = std::stoi(value);
+            else if (key == "live_stats") live_stats = value == "true" || value == "on" || value == "1";
+            else throw std::invalid_argument("알 수 없는 키");
+        } catch (const std::exception& e) {
+            if (err) *err = e.what();
+            return false;
+        }
+        return true;
+    }
+
+    void print(std::ostream& out) const {
+        out << "eval_mode      " << eval::eval_mode_name(engine.eval_mode) << "\n"
+            << "hce_weight     " << engine.hce_weight << "   (hybrid 전용)\n"
+            << "threads        " << engine.threads << "   (M6 전까지 1 쓰레드로 동작)\n"
+            << "hash_mb        " << engine.hash_mb << "\n"
+            << "keep_tt        " << (engine.keep_tt ? "true" : "false") << "\n"
+            << "net_path       " << engine.net_path << "\n"
+            << "limit_time_ms  " << limits.time_ms << "\n"
+            << "limit_nodes    " << limits.nodes << "\n"
+            << "limit_depth    " << limits.depth << "\n"
+            << "clock_min      " << clock_min << "\n"
+            << "clock_inc_sec  " << clock_inc_sec << "\n"
+            << "live_stats     " << (live_stats ? "true" : "false") << "\n";
+    }
+};
+
+}  // namespace dolus::cli

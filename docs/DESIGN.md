@@ -1,0 +1,924 @@
+# Dolus 3.0 기획서
+
+> 버전 0.4 (2026-12-12, M2~M4 구현 반영) · 상태: 구현 전 설계 확정 단계
+> 이 문서는 구현의 기준입니다. 구현 중 설계를 바꾸면 이 문서를 먼저 고칩니다.
+
+---
+
+## 0. 개요
+
+### 0.1 목표
+- 모바일(Cxxdroid)에서 빌드·실행·학습이 모두 가능한 UCI 체스 엔진.
+- 탐색: Negamax + Alpha-Beta(PVS) 기반, IDS, TT, Quiescence, Null Move(검증 탐색), LMR, Lazy SMP.
+- 평가: 엔진 평가 모드는 `nnue`(기본), `hce`, `hybrid` 3가지 중 하나를 고릅니다. `hybrid`는 사용자가 정한 HCE 비중 w로 `(1-w)·NNUE + w·HCE`를 계산합니다(§5.3).
+- HCE의 학습 내 역할: 신경망 학습용 **정답값(타깃)을 계산할 때만** 씁니다. 학습 중 평가치는 항상 NNUE만으로 구합니다.
+- 학습: 2개 모드(FAST: 깊이 1, HCE가 섞인 정답으로 학습 / DEEP: 얕은 탐색, HCE 비중은 선택), 이어하기 지원.
+- CLI로 대국·분석·학습·테스트를 모두 수행. 입출력은 `iostream`만 사용.
+
+### 0.2 엔진 컨셉
+**공간 장악 → 압박 → 상대가 할 수 있는 것이 없는 상태(최종적으로 체크메이트)**.
+HCE의 가중치와 세부 항목, 학습 보상은 이 컨셉을 우선합니다.
+- 상대의 안전한 수를 줄이는 것(기동성 제한)에 큰 가치를 둡니다.
+- 상대 진영 칸을 지배하는 것(공간)에도 큰 가치를 둡니다.
+- 상대 킹의 도주로를 줄이는 것(킹 안전의 공격 측면)에 큰 가치를 둡니다.
+
+### 0.3 실행·학습 환경
+| 구분 | 환경 | 비고 |
+|---|---|---|
+| 1차 | Android + Cxxdroid (clang, aarch64) | 단일 TU 빌드, NEON SIMD |
+| 2차 | Colab / VPS (Linux x86-64) | 같은 소스, `Makefile`, AVX2(선택) |
+
+학습 데이터와 체크포인트는 리틀엔디언 고정 크기 바이너리입니다. 그래서 모바일에서 진행하던 학습을 그대로 Colab이나 VPS로 옮겨 이어갈 수 있습니다.
+
+---
+
+## 1. 결정 사항 요약 (원안 대비)
+
+| 항목 | 원안 | 확정 |
+|---|---|---|
+| 멀티 쓰레드 | 깊이 1에서 분기 분배 | **Lazy SMP** (공유 TT, 모든 쓰레드가 루트부터 탐색) |
+| TT 색 반전 공유 | 사용 | **제거** (학습 데이터 증강에만 색 반전 사용) |
+| TT 교체 | 오래된 것부터 | 3-엔트리 클러스터, `depth - 8·age` 최소값 교체 (세대 기반 → 대국 간 유지 자연 지원) |
+| HCE 순환 항목 | 기동성의 "전략적 의미 있는 수", 주도권의 "평가치를 내리지 않는 수" | **제거** |
+| HCE 전술 항목 | 핀·포크·스큐어 등 | **제거** (탐색이 담당) |
+| HCE 가중치 | 1~10 순서 | 순위가 높을수록 큰 배수, 컨셉에 맞춰 조정(§5.1.2) |
+| 평가 모드 | — | **nnue(기본) / hce / hybrid(HCE 비중 w 선택)** 중 하나를 사용자가 선택. 상황에 따른 자동 전환 없음 |
+| 학습 | 깊이 1 강화학습형 보상 | **FAST(깊이 1, 원안 보상식 유지) + DEEP(얕은 탐색, HCE 비중 선택)** 2모드. 두 모드 모두 평가는 NNUE만, HCE는 정답값 계산에만 사용 |
+| 시작 포지션 | (미정) | **무작위 합법 포지션** (§6.2) |
+| NNUE 출력 | 1개 | 1개, **API·데이터는 항상 백 기준**, 학습 단위 cp/100 |
+| NNUE 재활용 | 이전 정보 재사용 | 증분 갱신(accumulator stack) + 루트 accumulator 캐시 + 평가 캐시 |
+| 추가 | — | UCI, CLI, 통계, 근사 최선수 랜덤 선택, 테스트 체계, 이어하기 |
+
+---
+
+## 2. 아키텍처
+
+### 2.1 빌드 방식: 헤더 구현 + 단일 `main.cpp`
+- 요구사항은 "기능별 `.h`에 구현하고 `.cpp`에서 가져와 사용"입니다.
+  - 그래서 모든 기능은 `.h`에 `inline` 함수와 `inline` 변수(C++17)로 구현합니다.
+  - `src/main.cpp` 하나만 컴파일하면 전체가 빌드됩니다.
+  - Cxxdroid에서 단일 파일을 열고 실행하는 흐름에 가장 잘 맞습니다.
+- include는 모두 **상대 경로**(`"../core/types.h"`)를 씁니다. `-I` 옵션 없이 어디서든 빌드됩니다.
+- 모든 코드는 `namespace dolus`(하위: `dolus::core`, `dolus::eval`, …) 안에 둡니다.
+- 테이블 초기화는 `main`에서 `core::init()`(매직 비트보드, Zobrist 등)을 한 번 호출합니다.
+- 컴파일 시간이 문제가 되면 나중에 무거운 모듈만 `.cpp`로 분리할 수 있게 선언과 구현을 헤더 안에서 위아래로 나눠 둡니다.
+
+### 2.2 디렉터리
+```
+Dolus3/
+├─ Makefile              Linux/Colab 빌드 (Cxxdroid는 main.cpp 직접 빌드)
+├─ README.md
+├─ docs/DESIGN.md        이 문서
+├─ data/                 perft_suite.epd, bench.epd
+├─ nets/                 NNUE 가중치(.nnue)
+├─ runs/<run-name>/      학습 실행 단위 (config, checkpoint, data, nets, log)
+└─ src/
+   ├─ main.cpp
+   ├─ util/   timer.h rng.h simd.h fileio.h input.h kvconfig.h
+   ├─ core/   types.h bitboard.h zobrist.h position.h movegen.h
+   ├─ eval/   hce_weights.h pawn_cache.h hce.h
+   │          nnue_arch.h nnue_features.h nnue_accumulator.h nnue.h evaluate.h
+   ├─ search/ limits.h timeman.h tt.h history.h movepick.h stats.h
+   │          search.h root_select.h threads.h engine.h
+   ├─ game/   notation.h game.h random_pos.h match.h
+   ├─ train/  train_config.h dataformat.h targets.h float_net.h optimizer.h
+   │          trainer.h selfplay.h checkpoint.h train_loop.h
+   ├─ test/   perft.h unit_tests.h bench.h test_runner.h
+   └─ cli/    settings.h board_view.h play_session.h train_cli.h uci.h cli.h
+```
+
+### 2.3 의존성 계층
+위 계층은 아래 계층만 include할 수 있습니다. 같은 계층 안에서는 표에 적힌 순서대로만 include합니다. **순환 의존은 금지합니다.**
+
+```
+L7 cli      settings → board_view → play_session → train_cli → uci → cli
+L6 test     perft → unit_tests → bench → test_runner
+L5 train    train_config → dataformat → targets → float_net → optimizer → trainer
+            → selfplay → checkpoint → train_loop
+L4 game     notation → game → random_pos → match
+L3 search   limits → timeman → tt → history → movepick → stats → search
+            → root_select → threads → engine
+L2 eval     hce_weights → pawn_cache → hce ; nnue_arch → nnue_features
+            → nnue_accumulator → nnue ; evaluate
+L1 core     types → bitboard → zobrist → position → movegen
+L0 util     timer, rng, simd, fileio, input, kvconfig (상호 독립)
+```
+
+### 2.4 헤더별 책임과 직접 의존
+
+| 헤더 | 책임 | 직접 include |
+|---|---|---|
+| util/timer.h | 단조 시계 ms/µs, 스톱워치 | `<chrono>` |
+| util/rng.h | xoshiro256** PRNG, 상태 직렬화(이어하기용) | `<cstdint>` |
+| util/simd.h | NEON/AVX2/스칼라 int16 벡터 래퍼 | `<cstdint>`, `<arm_neon.h>`(조건부) |
+| util/fileio.h | LE 바이너리 R/W, 원자적 저장(tmp→rename), 디렉터리 생성 | `<cstdio>` `<string>` `<vector>` |
+| util/input.h | 비동기 stdin 줄 읽기 쓰레드(분석/학습 중 `stop` 입력) | `<thread>` `<mutex>` `<deque>` `<iostream>` |
+| util/kvconfig.h | `key = value` 텍스트 설정 파싱/저장 | `<map>` `<string>` `<fstream>` |
+| core/types.h | Color, Piece, Square, Move(16bit), Value(cp), 상수 | `<cstdint>` |
+| core/bitboard.h | 비트 연산, 마스크, 리퍼/매직 공격 테이블 | types, util/rng |
+| core/zobrist.h | Zobrist 키(고정 시드) | types, util/rng |
+| core/position.h | 보드, StateInfo, FEN, do/undo/null, gives_check, SEE, 무승부 | types, bitboard, zobrist |
+| core/movegen.h | 템플릿 특수 생성기(§3.4), MoveList | position |
+| eval/hce_weights.h | HCE 카테고리 배수와 세부 가중치, 파일 로드/저장 | core/types, util/kvconfig |
+| eval/pawn_cache.h | 폰 구조 해시 캐시 | core/types |
+| eval/hce.h | HCE 평가(백 기준 cp), 카테고리별 분해 | core/position, hce_weights, pawn_cache |
+| eval/nnue_arch.h | 망 크기, 양자화 상수, 파일 매직/버전 | core/types |
+| eval/nnue_features.h | 특징 인덱스(관점별), 부가 특징 | core/types, nnue_arch |
+| eval/nnue_accumulator.h | Accumulator, 쓰레드별 스택, 증분/지연 갱신, 루트 캐시 | nnue_arch, nnue_features, core/position, util/simd |
+| eval/nnue.h | 양자화 망 로드/저장, 순전파(백 기준 cp) | nnue_accumulator, util/fileio |
+| eval/evaluate.h | 평가 모드 선택(NNUE 또는 HCE 단일), 평가 캐시, 탐색용 stm 변환 | hce, nnue |
+| search/limits.h | SearchLimits, SelectionPolicy(랜덤 선택) | core/types |
+| search/timeman.h | soft/hard 시간 계산 | limits, util/timer |
+| search/tt.h | 트랜스포지션 테이블 | core/types |
+| search/history.h | 킬러, 버터플라이/캡처 히스토리, 카운터무브 | core/types |
+| search/movepick.h | 단계식 MovePicker(주탐색/QS/회피) | core/movegen, history |
+| search/stats.h | 반복별 정보, 탐색 통계, 문자열 포맷 | core/types |
+| search/search.h | Worker: IDS, PVS, QS, NMP, LMR, 루트 무브 | core/position, eval/evaluate, tt, movepick, timeman, stats |
+| search/root_select.h | 근사 최선수 후보 검증, 랜덤 선택 | search, util/rng |
+| search/threads.h | Lazy SMP 쓰레드 풀, 중단 플래그, 결과 선택 | search, root_select |
+| search/engine.h | 엔진 퍼사드(TT+망+옵션+풀), 모든 상위 계층의 진입점 | threads |
+| game/notation.h | UCI/SAN 변환, PGN 쓰기 | core/movegen |
+| game/game.h | 대국 기록, 종료 판정, 무르기/다시두기 | core/movegen, notation |
+| game/random_pos.h | 무작위 합법 포지션 생성 | core/movegen, util/rng |
+| game/match.h | 엔진 vs 엔진 대국, SPRT | game, random_pos, search/engine |
+| train/train_config.h | 학습 설정(모드 공통/FAST/DEEP) | util/kvconfig |
+| train/dataformat.h | 40바이트 PackedSample, 데이터 파일 R/W | core/position, util/fileio |
+| train/targets.h | 모드별 타깃 계산 | train_config, dataformat |
+| train/float_net.h | float 망, 순/역전파, 양자화 내보내기 | eval/nnue, util/rng |
+| train/optimizer.h | AdamW(희소 행 지연 갱신), LR 스케줄 | float_net |
+| train/trainer.h | 배치, 손실, 증강, 데이터 병렬 학습 | float_net, optimizer, dataformat, targets |
+| train/selfplay.h | 자기대국 워커(게임 단위 병렬, 평가는 NNUE 고정), 샘플 기록(HCE는 정답 구성요소 계산에만) | game/game, game/random_pos, search/engine, eval/hce, dataformat, train_config |
+| train/checkpoint.h | 학습 상태 전체 저장/복원 | trainer, train_config, util/fileio, util/rng |
+| train/train_loop.h | 세대 루프, 게이트, 중단/재개 | selfplay, trainer, checkpoint, game/match, util/input |
+| test/perft.h | perft, divide, 스위트 | core/movegen, util/timer |
+| test/unit_tests.h | 단위 테스트 모음 | (각 모듈) |
+| test/bench.h | 고정 포지션 벤치(노드 서명, NPS) | search/engine |
+| test/test_runner.h | 테스트 명령 진입점 | perft, unit_tests, bench, game/match |
+| cli/settings.h | 사용자 설정(엔진 옵션+제한), `dolus.cfg` 저장 | search/limits, util/kvconfig |
+| cli/board_view.h | ASCII 보드(뒤집기), 평가 막대 | core/position |
+| cli/play_session.h | 대국/분석 세션 | settings, board_view, game/game, search/engine, util/input |
+| cli/train_cli.h | 학습 명령 | train/train_loop, util/input |
+| cli/uci.h | UCI 프로토콜 루프 | settings, search/engine, game/notation |
+| cli/cli.h | 메인 메뉴 REPL | settings, play_session, train_cli, uci, test/test_runner |
+
+---
+
+## 3. 코어 (보드, 수 생성)
+
+### 3.1 기본 타입 (`core/types.h`)
+- `Value`: `int32_t` 기반 centipawn. 폰은 항상 100입니다.
+  - `VALUE_MATE = 32000`, `VALUE_INF = 32001`, `MATE_IN_MAX_PLY = VALUE_MATE - MAX_PLY`.
+  - 일반 평가값은 `±(MATE_IN_MAX_PLY-1)`로 자릅니다.
+- `MAX_PLY = 128`.
+- **Move (16bit)**: `from(6) | to(6) | flags(4)`
+
+| flag | 의미 | flag | 의미 |
+|---|---|---|---|
+| 0 | 조용한 수 | 8–11 | 프로모션 N/B/R/Q |
+| 1 | 폰 2칸 전진 | 12–15 | 캡처+프로모션 N/B/R/Q |
+| 2 | 킹사이드 캐슬 | 4 | 캡처 |
+| 3 | 퀸사이드 캐슬 | 5 | 앙파상 |
+
+  - `is_capture`, `is_promotion`, `is_castle`, `is_ep`는 플래그 비트 검사 한 번으로 판정합니다.
+  - 움직인 기물은 `board[from]`으로 O(1)에 구하므로 별도로 저장하지 않습니다.
+  - 정렬용으로는 `ExtMove { Move move; int32_t score; }`를 씁니다.
+- `MOVE_NONE = 0`, `MOVE_NULL = 65`(from=1,to=1, 생성 불가 값).
+
+### 3.2 보드 (`core/position.h`)
+- 표현:
+  - `byType[7]`(0 = 전체 기물, 1~6 = 폰~킹), `byColor[2]` 비트보드
+  - `board[64]` 메일박스
+  - 쪽별 non-pawn 재료 합(게임 진행도 phase와 null move 조건용)
+- **StateInfo** (do_move 때 스택에 push하는 상태):
+  - 복사 갱신: `castling`, `epSquare`, `rule50`, `pliesFromNull`, `key`, `pawnKey`, `materialKey`
+  - 재계산: `captured`, `checkers`, `blockersForKing[2]`, `pinners[2]`, `checkSquares[6]`
+  - NNUE 증분용 `DirtyPieces`(최대 3개: 이동·잡힘·프로모션 또는 캐슬 룩)
+- 앙파상 칸은 실제로 잡을 수 있을 때만 설정합니다. 그래야 해시와 반복 판정이 정확합니다.
+- **gives_check(m)**: 포지션마다 한 번 계산한 `checkSquares[pt]`와 디스커버드 후보(`blockersForKing[them] & ours`)로 판정합니다.
+  - 수 생성 시점에 모든 수의 체크 여부를 계산하지 않습니다. 대부분의 수는 컷오프 때문에 탐색되지 않기 때문입니다.
+  - 필요할 때(체크 연장, LMR 조건, QS 체크 생성)만 거의 O(1)로 확인합니다.
+- **is_legal(m)**: pseudo-legal 수 중 킹 이동, 핀된 기물, 앙파상만 정밀 검사하고 나머지는 즉시 합법으로 처리합니다.
+- **is_pseudo_legal(m)**: TT 수와 킬러 수를 생성 없이 검증합니다.
+- **see_ge(m, threshold)**: Static Exchange Evaluation입니다. 수 정렬, QS 가지치기, 체크 연장 조건에 씁니다.
+- **무승부 판정**: `is_draw(ply)`.
+  - 50수 규칙: `rule50 >= 100`이고 체크메이트가 아니면 무승부.
+  - 기물 불충분: KvK, KNvK, KBvK, 같은 색 칸 비숍들만 남은 경우.
+  - 반복: 탐색 트리 안에서는 2회 반복을 무승부로 보고, 실제 대국(`game.h`)에서는 3회 동형을 씁니다. 키 비교는 `min(rule50, pliesFromNull)` 범위에서 2수 간격으로만 합니다.
+  - 스테일메이트는 탐색 중 합법수가 0이고 체크가 아닐 때 판정합니다.
+  - 무승부 점수는 0입니다(contempt 없음).
+- `flip()`: 색 반전 포지션을 만듭니다. 테스트와 데이터 증강에 씁니다.
+- FEN 입출력, `key_after(m)`(선택).
+
+### 3.3 공격 생성
+- 슬라이더(룩, 비숍)는 **매직 비트보드**를 씁니다. ARM에는 PEXT 명령이 없기 때문입니다.
+  - 매직 숫자는 처음 실행할 때 고정 시드로 찾습니다(수십 ms).
+  - 찾은 값은 상수 테이블로 박아 넣을 수 있게 출력 기능을 둡니다.
+- 리퍼(나이트, 킹, 폰)는 테이블을 씁니다.
+- `between[64][64]`, `line[64][64]` 테이블(핀과 체크 차단 계산용).
+
+### 3.4 특수 상황별 생성 함수 (최적화 검토)
+`template<GenType T> ExtMove* generate(const Position&, ExtMove*)`
+
+| GenType | 생성 대상 | 사용처 | 최적화 포인트 |
+|---|---|---|---|
+| `CAPTURES` | 캡처 + 퀸 프로모션 | QS, 주탐색 캡처 단계 | 목표 칸을 `them` 비트보드로 한정해 조용한 수를 아예 만들지 않음 |
+| `QUIETS` | 조용한 수 + 언더프로모션 | 주탐색 후반 단계 | 캡처 단계에서 컷오프되면 호출 자체가 없음 |
+| `QUIET_CHECKS` | 체크를 주는 조용한 수 | QS 첫 깊이(선택) | `checkSquares` 교집합 + 디스커버드 후보만 |
+| `EVASIONS` | 체크 회피 수 | 체크 중 모든 노드 | 더블 체크면 킹 수만. 싱글 체크면 `between ∪ checker`만 목표로 |
+| `NON_EVASIONS` | CAPTURES ∪ QUIETS | perft, 루트 | — |
+| `LEGAL` | 합법수 전체 | 루트, CLI, 게임 종료 판정 | pseudo + `is_legal` 필터 |
+
+추가 함수:
+- `has_legal_move(pos)`: 첫 합법수를 찾는 즉시 종료합니다. 게임 종료와 랜덤 포지션 검증에 씁니다.
+- `count_legal(pos)`: 리스트 없이 popcount로 셉니다. 원하면 perft 리프(bulk counting)에 씁니다.
+- 기동성 평가(HCE)는 수 리스트를 만들지 않고 공격 비트보드 popcount로 계산합니다.
+- 폰 수는 비트보드 시프트로 한꺼번에 생성합니다.
+
+**단계식 생성 (MovePicker)**:
+1. TT 수: 생성 없이 `is_pseudo_legal` 검증 후 시도합니다.
+2. 좋은 캡처: `CAPTURES` 생성 후 MVV-LVA와 캡처 히스토리로 정렬합니다. 정렬은 최선 하나씩 꺼내는 부분 선택 정렬입니다. SEE가 0 이상인 것만 이 단계에서 냅니다.
+3. 킬러 2개와 카운터무브: 생성 없이 검증 후 시도합니다.
+4. 조용한 수: `QUIETS` 생성 후 히스토리 점수로 정렬합니다(깊이가 얕으면 정렬 생략 가능).
+5. 나쁜 캡처: SEE가 음수인 캡처를 마지막에 시도합니다.
+
+- 체크 중일 때는 `EVASIONS` 단일 단계입니다.
+- QS에서는 `CAPTURES` 단계만 씁니다(+첫 깊이에서 `QUIET_CHECKS`는 선택).
+
+---
+
+## 4. 탐색
+
+### 4.1 제한과 시간 관리 (`limits.h`, `timeman.h`)
+| 제한 | 의미 | 동작 |
+|---|---|---|
+| `time` (ms) | 수당 시간 | 도달하면 탐색을 즉시 중단 |
+| `nodes` | 전체 노드 수(모든 쓰레드 합) | 도달하면 탐색을 즉시 중단 |
+| `depth` | 반복 깊이 상한 | 이 깊이를 초과하는 반복은 시작하지 않음 |
+| 대국 시계 (`wtime/btime/inc/movestogo`) | UCI·CLI 시계 대국 | soft와 hard 계산 |
+
+**시간과 노드 체크 방식**
+- 노드 카운터는 쓰레드마다 따로 둡니다(`relaxed` 원자 변수).
+- 메인 쓰레드는 `(nodes & 1023) == 0`일 때만 다음을 확인합니다.
+  - 경과 시간
+  - 전체 노드 합(모든 쓰레드 카운터를 더함)
+- 제한에 도달하면 `stop`(atomic) 플래그를 세웁니다. 헬퍼 쓰레드는 매 노드에서 이 플래그만 읽습니다.
+
+**soft와 hard 제한**
+- **soft limit**: 다음 IDS 반복을 시작할지 판단하는 기준입니다.
+  - 기본 공식: `soft = remaining/30 + inc·3/4`, `hard = min(remaining/4, soft·4)`.
+  - 수당 시간만 지정했다면 soft와 hard 모두 그 값입니다.
+  - 직전 반복 시간 × 2가 남은 soft 시간을 넘으면 다음 반복을 시작하지 않습니다.
+- **hard limit**: 도달하면 즉시 중단합니다.
+
+**중단되었을 때 결과 처리**
+- 끝까지 완료된 마지막 반복의 최선수를 씁니다.
+- 예외: 중단된 반복에서 첫 수의 탐색이 끝났고 그 점수가 기존보다 좋으면 그 수를 채택합니다.
+
+**깊이 제한의 정확한 의미**
+- 반복 깊이 d는 `depth` 제한을 넘지 않습니다.
+- 체크 연장은 `ply < 2·d` 범위에서만 허용합니다.
+- QS는 깊이 제한과 별개로 진행합니다. QS까지 포함한 최대 도달 깊이는 `seldepth` 통계로 보고합니다.
+
+### 4.2 노드 탐색 흐름 (Negamax + PVS)
+```
+search<NodeType>(pos, α, β, depth, ply, cutNode):
+  if depth <= 0: return qsearch(...)
+  노드 수 증가 / 메인 쓰레드: 1024 배수에서 시간·노드 검사
+  if stop: return 0
+  if ply>0: 무승부 → 0, mate distance pruning
+  TT probe:
+     tte.depth >= depth && bound가 β/α와 맞음 && !PV → 컷(mate 보정 후 값 반환)
+  staticEval: TT의 eval 또는 evaluate() (stm 기준)
+  if 체크 중: 가지치기 생략 → 회피 수 탐색
+  [Phase 2] Reverse futility: !PV, depth<=6, eval - 80·depth >= β → eval 반환
+  Null Move:
+     조건: !PV, eval >= β, 이전 수가 null이 아님, 우리 쪽 non-pawn 재료 > 0, depth >= 3
+     R = 3 + depth/4 + min(3, (eval-β)/200)
+     v = -search(null 이동 후, -β, -β+1, depth-1-R)
+     if v >= β:
+        검증 탐색: v2 = search(pos, β-1, β, depth-R, ply, NMP 금지)  ← 추크츠방 방지
+        if v2 >= β: return v (mate 점수면 β)
+  [Phase 2] IIR: TT 수가 없고 depth>=4 → depth -= 1
+  MovePicker 루프:
+     합법성 검사(is_legal), moveCount++
+     [Phase 2] LMP / futility / SEE pruning (조용한 수, 낮은 깊이)
+     연장: gives_check && see_ge(m,0) → +1 (ply < 2·rootDepth)
+     do_move
+     if moveCount == 1: v = -search<PV>(..., -β, -α, d-1)
+     else:
+        LMR: depth>=3, moveCount > 1+PV, 조용한 수이거나 나쁜 캡처,
+             r = lmr[depth][moveCount] (- PV, - 체크 주는 수, + cutNode, - 히스토리/8192)
+        v = -search(..., -α-1, -α, d-1-r)
+        if v > α && r>0: v = -search(..., -α-1, -α, d-1)
+        if v > α && v < β: v = -search<PV>(..., -β, -α, d-1)
+     undo_move
+     α/최선 갱신, β 컷 → 킬러·히스토리·카운터무브 갱신 후 break
+  합법수 0 → 체크면 -MATE+ply, 아니면 0
+  TT store(bound, depth, value(mate 보정), staticEval, bestMove)
+```
+- `lmr[d][m] = 0.75 + ln(d)·ln(m)/2.25` 테이블은 init 때 계산합니다.
+- [Phase 2]로 표시한 기법은 원안에는 없던 추가 기법입니다. M5 이후 벤치와 SPRT로 효과가 확인될 때만 켭니다(설정 스위치 제공).
+
+**Quiescence Search**
+- 체크가 아니면 stand-pat을 합니다: `eval >= β → 반환`, `α = max(α, eval)`.
+- 탐색 수는 `CAPTURES` 단계만 씁니다.
+  - SEE가 음수인 캡처는 제외합니다.
+  - delta pruning: `eval + 잡히는 기물 가치 + 200 < α`이면 건너뜁니다.
+- 체크 중이면 `EVASIONS` 전체를 탐색합니다.
+- TT는 depth 0으로 조회하고 저장합니다.
+
+### 4.3 IDS와 루트
+- 반복 깊이 d = 1, 2, …
+- d ≥ 4부터 aspiration window를 씁니다.
+  - 창은 `prevScore ± 25`로 시작합니다.
+  - 실패하면 실패한 쪽 창을 2배씩 넓힙니다.
+- **루트 수 정렬**: 원안의 "IDS 이전 평가치로 정렬"을 루트에 적용합니다.
+  - 기준은 직전 반복의 점수이고, 같으면 직전 반복에서 그 수의 서브트리 노드 수입니다.
+- 루트 수마다 `RootMove { move, score, prevScore, pv, nodes }`를 저장합니다.
+
+### 4.4 TT (`tt.h`)
+- 엔트리 10바이트:
+  - `key16`, `move16`, `value16`, `eval16`, `depth8`, `genBound8`(gen 5bit + PV 1bit + bound 2bit)
+- 클러스터: 엔트리 3개 + 패딩 = 32바이트입니다. 인덱스는 `mulhi64(key, clusterCount)`로 구합니다.
+- **사용 규칙**: `tte.depth >= depth`이고 bound 조건이 맞을 때만 점수 컷에 씁니다.
+  - EXACT: 항상
+  - LOWER: `≥ β`일 때
+  - UPPER: `≤ α`일 때
+  - 깊이가 모자란 엔트리도 TT 수와 staticEval은 항상 씁니다.
+- **교체**: 같은 키면 다음 중 하나일 때 갱신합니다.
+  - 새 결과가 더 깊음
+  - EXACT 결과
+  - 다른 세대 엔트리
+  
+  같은 키가 없으면 클러스터에서 `depth - 8·age`가 최소인 엔트리를 교체합니다.
+- **대국 간 유지**: `new_search()`는 세대만 증가시킵니다.
+  - `tt_keep_between_games = true`(기본)이면 새 대국에서도 TT를 지우지 않습니다.
+  - 명령 `clearhash`로 명시적으로 비울 수 있습니다.
+- mate 점수는 저장할 때 `+ply`, 꺼낼 때 `-ply`로 보정합니다.
+- `hashfull()`: 앞 1000개 클러스터 중 현재 세대 엔트리의 비율(‰)입니다.
+- **색 반전 공유는 사용하지 않습니다.**
+
+### 4.5 Lazy SMP (`threads.h`)
+- N개 쓰레드가 같은 루트에서 IDS를 수행합니다.
+- 공유하는 것: TT, `stop` 플래그, 노드 카운터.
+- 쓰레드마다 따로 두는 것: Position 사본, 히스토리, 킬러, accumulator 스택, 평가 캐시.
+- **깊이 분산**: 헬퍼 쓰레드 i는 skip 테이블에 따라 일부 깊이를 건너뜁니다.
+  - 예: 홀수 번째 헬퍼는 d+1부터 시작합니다.
+  - 목적은 탐색 다양성 확보입니다.
+- 시간, 노드 제한과 출력은 **메인 쓰레드만** 담당합니다.
+- **결과 선택**: 완료 깊이와 점수를 기준으로 투표해 최선 쓰레드를 고릅니다. 기본은 메인 쓰레드 결과이고, 헬퍼가 더 깊게 완료했고 점수가 높으면 헬퍼 결과를 씁니다.
+- **모바일 고려**: 기본 쓰레드 수 = `hardware_concurrency / 2`(빅코어 추정), 최대 설정 가능.
+- **학습 시 병렬화**: Lazy SMP 대신 **게임 단위 병렬**을 씁니다. 워커마다 쓰레드 1개 엔진과 작은 TT를 둡니다. 더 효율적이기 때문입니다.
+
+### 4.6 근사 최선수 랜덤 선택 (`root_select.h`)
+- 설정(`SelectionPolicy`):
+
+| 키 | 의미 |
+|---|---|
+| `random_margin` (cp) | 0이면 끔 |
+| `random_until_ply` | 0이면 항상 |
+| `random_max_candidates` | K, 기본 4 |
+| `random_mode` | `uniform` 또는 `weighted`(점수 차 기반 softmax, 온도 `random_temp`) |
+
+- 알파베타에서는 최선수 외의 수에 정확한 점수가 없습니다. 그래서 탐색이 끝난 뒤 **null-window 검증**을 합니다.
+  1. 후보 = 루트 정렬 상위 K개 중 최선수를 뺀 수들입니다.
+  2. 각 후보에 대해 깊이 `d-1`로 `search(m, best-margin-1, best-margin)`를 실행합니다.
+  3. 결과가 `≥ best - margin`이면 후보로 채택합니다.
+  4. 검증 비용은 원래 탐색 시간의 약 20% 상한을 따르고, 초과하면 남은 후보 검증을 생략합니다.
+- 깊이 1(학습 FAST 모드)에서는 루트의 모든 수를 full window로 탐색해 정확한 점수를 얻으므로 검증이 필요 없습니다.
+- 랜덤 선택은 메인 쓰레드의 결과에만 적용합니다. 통계에는 "선택된 수 / 원래 최선수 / 후보 수"를 표시합니다.
+
+### 4.7 통계 (`stats.h`)
+
+**반복마다 표시하는 정보 (IterationInfo)**
+
+| 항목 | 내용 |
+|---|---|
+| 깊이 | depth, seldepth |
+| 점수 | 백 기준과 차례 기준을 함께 표시, bound(정확/하한/상한) |
+| 노드와 속도 | nodes, nps |
+| 시간 | 경과 ms |
+| 해시 | hashfull(‰) |
+| 최선 수순 | PV |
+
+**탐색이 끝난 뒤 요약 (SearchStats)**
+
+| 범주 | 항목 |
+|---|---|
+| TT | probe 횟수, hit 비율, 컷 수 |
+| 컷오프 품질 | 첫 수 컷오프 비율(수 정렬 품질 지표) |
+| Null move | 시도, 성공, 검증 실패 횟수 |
+| LMR | 적용 횟수, 재탐색 비율 |
+| QS | QS 노드 비율 |
+| 분기율 | 유효 분기율(EBF) |
+| 쓰레드 | 쓰레드별 노드 수 |
+| 랜덤 선택 | 선택 결과 |
+
+**대국 통계 (GameStats)**
+- 수별 평가치 이력(텍스트 그래프)
+- 수별 깊이, 노드, 시간
+- 엔진 평균 NPS
+
+CLI 표시 예시:
+```
+d 12/19  +0.45 (백)  nodes 3,452,100  nps 412k  2.37s  hash 23.4%  tt 41%
+pv: e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7
+```
+
+---
+
+## 5. 평가
+
+### 5.1 수작업 평가 (HCE, `hce.h`)
+
+#### 5.1.1 공통 원칙
+- 평가값의 단위는 centipawn이고, `evaluate_hce()`는 **백 기준** 값을 반환합니다.
+- **Tapered eval**: 모든 세부 항목은 `(mg, eg)` 쌍으로 정의합니다.
+  - `phase = N·1 + B·1 + R·2 + Q·4` (최대 24)
+  - `score = (mg·phase + eg·(24-phase)) / 24`
+- **항목 소유권**: 하나의 요소는 하나의 카테고리에서만 점수를 받습니다. 이중 계산을 막기 위해서입니다. 아래 표의 "소유" 열이 기준입니다.
+- **계산 순서와 재사용**: 공격 맵을 먼저 계산하고 이후 항목들이 재사용합니다.
+  - 쪽별, 기물종별 공격 비트보드
+  - 2중 공격 맵
+  - 폰 공격
+  - 킹 존
+- 폰 구조 전용 항목은 `pawn_cache`(pawnKey 기준)로 캐싱합니다.
+- `evaluate_breakdown()`은 카테고리별 (백, 흑, 합계)를 반환하고, CLI `eval` 명령에서 표시합니다.
+- **대칭 요구**: `hce(pos) == -hce(flip(pos))`. 단위 테스트로 검증합니다.
+
+#### 5.1.2 카테고리와 배수
+순위가 높을수록 배수가 큽니다.
+- 기물 점수(배수 1.00)는 cp 단위를 정의하는 기준점입니다. 그래서 순위 8위이면서도 원래 값의 크기가 커서 재료 손실을 가볍게 보지 않습니다.
+- 각 카테고리 값 = Σ(세부 항목 원점수) × 카테고리 배수.
+
+| 순위 | 카테고리 | 배수(초기) | 컨셉 반영 |
+|---|---|---|---|
+| 1 | 킹 안전 | 1.50 | 상대 킹의 도주로 제한과 킹 존 압박 강조, 엔드게임 몰아붙이기(mop-up) 포함 |
+| 2 | 주도권 | 1.40 | 정적으로 계산 가능한 강제수와 위협만 사용 |
+| 3 | 기동성 | 1.30 | **상대 안전 수 감소(제한)** 항목에 큰 가중치 |
+| 4 | 기물 조화 | 1.20 | |
+| 5 | 기물 침투 | 1.15 | |
+| 6 | 중앙 제어 | 1.10 | **공간(space)** 세부 항목 추가 |
+| 7 | 약점 | 1.05 | |
+| 8 | 기물 점수 | 1.00 | cp 기준점 |
+| 9 | 폰 구조 | 0.90 | |
+| (10) | 전술 | — | 제거 |
+
+배수와 세부 가중치는 모두 `hce_weights.h`의 구조체에 있고 `nets/hce.cfg`로 저장하고 불러올 수 있습니다. 나중에 Texel 튜닝(선택 기능)으로 자동 조정할 수 있습니다.
+
+#### 5.1.3 세부 항목 (초기값 mg/eg, cp)
+
+**8. 기물 점수 (동적)**
+
+| 항목 | 값 |
+|---|---|
+| 폰 | 100 / 100 (고정) |
+| 나이트 | 310 / 290, 아군 폰이 5개를 넘을 때 폰 1개당 +6 (닫힌 포지션 보너스) |
+| 비숍 | 330 / 320, 중앙 4파일의 폰 수가 적을수록(열린 포지션) 폰 1개당 +5 |
+| 룩 | 480 / 530, 열린 포지션일수록 +, 폰이 많을수록 폰 1개당 -3 |
+| 퀸 | 950 / 1000 |
+
+- **열린/닫힌 판정**: 중앙 파일(c~f)의 폰 수와 서로 막힌 폰 쌍의 수로 판정합니다.
+
+**1. 킹 안전 (소유: 킹 존 공격, 도주로, 킹 근처 파일과 대각선, 폰 방패와 폰 폭풍, mop-up)**
+- **킹 존 공격**: 기물종별 공격 단위를 둡니다(N 2, B 2, R 3, Q 5). 공격자가 2개 이상일 때만 `table[단위합]`의 비선형(대략 제곱) 벌점을 적용하며, 최대 500입니다.
+- **안전한 체크 칸 수**: 상대가 체크를 걸 수 있고 우리가 방어하지 못하는 칸입니다. 기물종별 벌점: N 80, B 50, R 90, Q 70.
+- **도주로**: 킹이 이동할 수 있는 안전한 칸 수입니다. 0칸 -60, 1칸 -30, 2칸 -10입니다. **상대 킹에 대해 대칭으로 적용되므로 상대 도주로를 막는 것이 곧 가점입니다.**
+- **킹 근처 파일**: 킹 파일과 인접 파일이 열린 파일이면 -25, 반열린 파일이면 -12. 상대 룩이나 퀸이 그 파일에 있으면 배가합니다.
+- **약한 대각선**: 킹 대각선을 폰이 막지 않고, 상대 비숍이나 퀸이 그 대각선 색 칸을 통제하면 -20.
+- **폰 방패**: 킹 앞 2랭크 이내의 아군 폰 하나당 +12 / +0. 폰 폭풍(상대 폰 접근)은 거리별 -5~-20.
+- **mop-up (eg)**: 재료에서 +200 이상 앞설 때만 적용합니다.
+  - 상대 킹이 가장자리나 코너에 가까울수록 +, 두 킹이 가까울수록 +.
+  - 목적은 체크메이트로 마무리하는 것입니다.
+
+**2. 주도권 (소유: 강제수, 위협, 템포)**
+- 템포(둘 차례인 쪽): +15 / +5
+- 안전한 체크 가능 수 1개당 +8 (상한 4개)
+- 위협(threat): 기물 가치 이상의 기물을 공격하는 경우
+  - 폰이 기물을 공격: +45
+  - 마이너 기물이 룩이나 퀸을 공격: +35
+  - 룩이 퀸을 공격: +30
+- 다음 수에 안전하게 폰 전진으로 위협을 만들 수 있으면 +10
+- **(제거된 항목: "평가치를 내리지 않는 수의 개수")**
+
+**3. 기동성 (소유: 안전 이동 칸, 핀으로 인한 제한, 상대 제한, 갇힌 기물)**
+- 기물종별 안전 이동 칸 수를 테이블로 점수화합니다(N 0..8, B 0..13, R 0..14, Q 0..27).
+  - 안전 칸 = 아군 기물이 없고 상대 폰이 공격하지 않는 칸입니다.
+- **핀 제한**: 킹으로 핀된 기물은 그 기물 가치의 10%를 벌점으로 받습니다. 가치가 더 높은 기물로 핀된 경우(상대적 핀)는 5%입니다.
+- **상대 제한(컨셉 핵심)**: 상대 전체 안전 이동 칸 합이 줄어들수록 가점입니다. 기동성 테이블이 대칭으로 계산되므로 이 효과가 이미 들어 있습니다. 여기에 더해 안전 칸이 1개 이하인 상대 기물(갇힘)마다 +25 / +35를 줍니다.
+- **(제거된 항목: "전략적 의미 있는 수의 개수")**
+
+**4. 기물 조화 (소유: 아웃포스트, 비숍 쌍, 배터리, 파일 위 룩, 과부하, 협공)**
+- 나이트 아웃포스트(상대 폰이 공격할 수 없고 아군 폰이 보호하는 칸): +30 / +20. 비숍 아웃포스트: +15 / +10.
+- 비숍 쌍: +40 / +60
+- 룩: 열린 파일 +25 / +15, 반열린 파일 +12 / +8, 더블 룩(배터리) +15
+- 퀸과 룩, 퀸과 비숍 배터리(같은 선에서 같은 목표를 향함): +12
+- **과부하**: 혼자서 공격받는 아군 기물 2개 이상을 지키는 기물 1개당 -20. 정적 계산만 합니다.
+- **협공**: 상대 기물이나 칸 하나를 아군 기물 2개 이상이 공격하고 상대 방어 수보다 많으면 +8씩(상한 5개)
+- (보호된 기물 수는 "약점"이 소유하므로 여기서는 세지 않습니다.)
+
+**5. 기물 침투 (소유: 상대 진영 기물)**
+- 대상: 상대 진영(백 기준 5~8랭크)에 있는 폰 이외 기물. 기본점은 6~8랭크가 +10, 5랭크가 +5입니다.
+- 가점 조건:
+
+| 조건 | 가점 |
+|---|---|
+| 보호받고 있음 | +10 |
+| 퇴로 있음 (뒤쪽 안전 칸 ≥ 1) | +5 |
+| 상대 약점(고립 폰, 구멍 칸)을 공격 | +10 |
+| 상대 킹 존에 닿음 | +12 |
+| 그 기물이 막는 상대 이동 칸 1개당 | +2 (상한 +16) |
+| 상대 폰이 영원히 공격할 수 없는 칸 (지속 가능) | +15 |
+
+- 감점 조건: 더 싼 상대 기물에 공격받으면서 보호가 부족하면 -20입니다.
+
+**6. 중앙 제어 (소유: 중앙 점유, 중앙 공격, 중앙 기물 안전, 공간)**
+- 점유: d4/e4/d5/e5에 있는 기물. 폰 +20, 기물 +10.
+- 확장 중앙(c3–f6)은 절반 점수입니다.
+- 중앙 공격: 칸당 공격 기물의 가치에 반비례해 점수를 줍니다.
+  - 폰 +6, 마이너 기물 +4, 룩 +2, 퀸 +1
+  - 가치가 낮은 기물로 통제할수록 가점이 큽니다.
+- 중앙 기물 안전: 중앙에 있는 기물이 상대에게 공격받고 보호가 없으면 -15.
+- **공간(컨셉)**: 상대 진영의 칸 중 우리 공격 수가 상대보다 많은 칸 1개당 +3 / +1입니다.
+  - 아군 폰 체인 뒤의 안전한 칸(전통적인 space 항목)도 +2씩 줍니다.
+  - non-pawn 기물 수가 많을수록 가중합니다(중반 위주).
+
+**7. 약점 (소유: 방어/보호 상태, 고립 기물, 약한 색 칸, 구멍)**
+- 공격받고 보호가 없는 기물(hanging): 기물 가치의 15%를 벌점으로 받습니다. 공격받지 않고 보호만 없으면 -5입니다.
+- 보호받는 기물: +3 (이 항목 하나로 "보호/비보호"를 모두 처리합니다).
+- 고립된 기물: 반경 2칸 안에 아군 기물이 없고 보호도 없으면 -10.
+- 약한 색 칸: 한 색의 비숍을 잃었고, 그 색 칸에 있는 아군 폰이 적으며, 상대가 그 색 비숍을 갖고 있으면 -20.
+- 구멍(hole): 아군 진영에서 아군 폰이 영원히 공격할 수 없고 상대 기물이 점유할 수 있는 칸입니다. 중앙 근처면 -8씩.
+
+**9. 폰 구조 (소유: 폰 고유 구조, 캐시 대상)**
+
+| 항목 | 점수 (mg / eg) |
+|---|---|
+| 더블 폰 | -12 / -25 |
+| 고립 폰 | -12 / -18 |
+| 뒤쳐진 폰 | -10 / -12 |
+| 폰 체인(보호받는 폰) | +8 / +6 |
+| 통과 폰 | 랭크별 테이블 (예: 7랭크 +100 / +180) |
+
+통과 폰 보너스:
+- 연결된 통과 폰: +30% 추가
+- 프로모션 경로가 비어 있음: +20%
+- 보호받는 통과 폰: +15%
+- 엔드게임에서 아군 킹 거리 - 상대 킹 거리로 가감
+- "규칙의 사각형"(폰과 프로모션 칸이 이루는 정사각형)을 상대 킹이 벗어났고 폰 엔드게임이면 큰 가점
+
+(킹 보호 폰은 "킹 안전"이 소유합니다.)
+
+### 5.2 NNUE (`nnue_*.h`)
+
+#### 5.2.1 구조
+```
+입력(관점별): 768 piece-square + 12 부가 특징
+  - 캐슬링 4 (우리 K, 우리 Q, 상대 K, 상대 Q)
+  - 앙파상 파일 8
+Feature Transformer: 780 → H (H=256, 컴파일 상수)   ×2 관점 (가중치 공유)
+활성화: SCReLU (clamp(x,0,QA)^2)
+출력: concat[us, them] (2H) → 1
+```
+- **차례(side-to-move)**: 별도 입력으로 넣지 않습니다. concat 순서 `[둘 차례인 쪽 관점, 상대 관점]`에 담깁니다.
+  - 이 방식은 색 대칭이 구조적으로 보장되어 학습 효율이 높습니다.
+- **출력 규약**:
+  - 망 내부는 차례 기준입니다.
+  - `nnue::evaluate()` API는 **항상 백 기준 cp**를 반환합니다: `white = (stm==WHITE) ? out : -out`.
+  - 학습 데이터와 타깃도 모두 백 기준이고, 트레이너가 내부에서 차례 기준으로 바꿉니다.
+  - 탐색(`evaluate.h`)은 백 기준 값을 차례 기준으로 바꿔 씁니다.
+- **양자화**:
+  - Feature Transformer: int16, QA=255
+  - 출력 가중치: int16, QB=64
+  - 최종값 = `out / (QA·QB) · SCALE`, SCALE=400 → cp
+- 학습 단위: 망 출력 1.0 = **100cp**. 즉 cp/100로 학습하고, 내보낼 때 스케일을 맞춥니다.
+- 이후 확장 후보(아키텍처 버전 필드로 구분): 킹 버킷(HalfKA), 출력 버킷(재료 수 기준).
+
+#### 5.2.2 증분 갱신과 캐시 ("이전 정보 재활용")
+- **Accumulator 스택**: 탐색 쓰레드마다 `acc[MAX_PLY+1]`을 둡니다.
+  - `do_move`는 DirtyPieces만 기록하고(계산 비용 0) "미계산" 표시만 합니다.
+  - `evaluate()`가 호출될 때 마지막으로 계산된 조상 노드부터 차례로 갱신합니다(지연 갱신).
+  - 그래서 평가하지 않고 컷오프된 노드는 비용이 0입니다.
+- **부가 특징(캐슬링/앙파상)**: 캐슬링 권리나 앙파상 칸이 바뀔 때 해당 특징을 ±로 갱신합니다.
+- **루트 캐시**: 쓰레드마다 "마지막으로 계산한 전체 포지션의 accumulator + 비트보드"를 보관합니다.
+  - 새 탐색(다음 수, 같은 대국, 무르기)의 루트 accumulator는 처음부터 계산하지 않고 비트보드 차이만 반영해 만듭니다.
+- **평가 캐시**: 쓰레드마다 `key → eval` 캐시를 둡니다(기본 16K 엔트리). TT에 저장된 staticEval과 함께 쓰면 같은 포지션을 다시 평가하지 않습니다.
+- 대국이 끝나도 루트 캐시와 TT는 유지합니다(설정으로 끌 수 있음).
+
+#### 5.2.3 파일 포맷 (`.nnue`)
+```
+magic "DLS3NNUE" | version u32 | arch_hash u32 | H u32 | QA u32 | QB u32 | SCALE u32
+ft_weights int16[780·H] | ft_bias int16[H] | out_weights int16[2H] | out_bias int32
+checksum u32
+```
+
+### 5.3 평가 디스패처 (`evaluate.h`)
+
+엔진의 평가치는 사용자가 고른 모드 하나로 계산합니다. 상황(재료, 망 유무 등)에 따라 모드를 자동으로 바꾸지 않습니다.
+
+| 모드 | 동작 |
+|---|---|
+| `nnue` (기본) | NNUE만으로 평가 |
+| `hce` | 수작업 평가만으로 평가 |
+| `hybrid` | `eval = (1-w)·NNUE + w·HCE` (둘 다 백 기준 cp). w = `hce_weight`, 0.0~1.0, 기본 0.3 |
+
+- `hybrid`는 매 노드에서 두 평가를 모두 계산하므로 `nnue`보다 느립니다. 평가 캐시는 섞은 최종값을 저장합니다.
+- `hce_weight`를 바꾸면 TT를 비웁니다(모드 변경과 같은 이유).
+- `hybrid`도 망이 필요합니다. 망이 없으면 `nnue`와 마찬가지로 탐색을 거부합니다.
+
+- `nnue` 모드인데 망 파일을 불러오지 못하면 HCE로 자동 전환하지 않습니다. 오류를 출력하고 탐색을 시작하지 않습니다(`hybrid`도 같음). 안내 문구: "`net <file>`로 망을 지정하거나 `evalmode hce`로 모드를 바꾸세요".
+- 모드를 바꾸면 TT를 비웁니다. TT에 저장된 staticEval과 점수가 이전 모드의 값이기 때문입니다.
+- 학습(자기대국, 게이트 대국)의 엔진은 항상 `nnue` 모드로 고정합니다. 설정으로도 바꿀 수 없습니다.
+- 학습 코드에서 HCE를 호출하는 곳은 `selfplay.h`의 샘플 기록 단계 하나뿐입니다(정답 구성요소 `hce`, `hce_prev_own` 계산). 탐색, 수 선택, 조기 판정, 시작 포지션 선택에는 HCE를 쓰지 않습니다.
+
+---
+
+## 6. 학습
+
+### 6.1 공통
+- 실행 단위: `runs/<name>/`
+```
+config.cfg         학습 설정 (kvconfig)
+checkpoint.bin     현재 상태 / checkpoint.prev.bin 직전 상태
+data/gen_00012.bin 세대별 샘플
+nets/gen_00012.nnue  세대별 양자화 망 / nets/best.nnue 게이트 통과 망
+log.csv            세대, 게임 수, 샘플 수, train/val loss, 게이트 결과, 소요 시간
+```
+- **샘플 포맷 (PackedSample, 40바이트, LE)**
+
+| 필드 | 크기 | 내용 |
+|---|---|---|
+| occupancy | 8 | 점유 비트보드 |
+| pieces | 16 | 니블×32 (기물 코드) |
+| flags | 1 | stm(1) · castling(4) · ep 유무(1) · HCE 기록 여부(1) |
+| ep_file | 1 | |
+| rule50 | 1 | |
+| result | 1 | int8, 백 기준 +1/0/-1 |
+| plies_to_end | 2 | u16, 게임 끝까지 남은 수 |
+| search_score | 2 | int16 cp, 백 기준 (FAST는 깊이 1 점수) |
+| hce | 2 | int16 cp, 백 기준 (정답 계산용, 미사용 시 0) |
+| hce_prev_own | 2 | int16 cp, 백 기준: 같은 쪽이 직전에 둔 수 직후의 HCE |
+| ply | 2 | u16 |
+| pad | 2 | |
+
+- `hce`와 `hce_prev_own`은 정답 계산에만 쓰는 값입니다. FAST는 항상 기록하고, DEEP는 `h > 0`이거나 `record_hce = true`일 때만 계산해 기록합니다. 그 외에는 0과 "HCE 없음" 플래그를 기록해 자기대국 속도를 아낍니다.
+- 타깃은 저장하지 않고 **구성 요소**를 저장합니다. 학습할 때 설정에 맞춰 타깃을 계산하므로 가중치를 바꿔도 데이터를 다시 만들 필요가 없습니다.
+- **손실**: 망 출력과 타깃 모두 cp/100 단위의 MSE를 기본으로 씁니다. 선택으로 Huber(δ=1.0)나 시그모이드 공간 손실(`sigmoid(x/4)`)을 쓸 수 있습니다.
+- **클리핑**: 타깃은 ±20(=2000cp)으로 자릅니다. 메이트 점수는 ±20으로 대체합니다.
+- **증강**: 확률 0.5로 색 반전을 적용합니다(포지션 flip, 타깃 부호 반전). 좌우 미러는 캐슬링 권리가 없는 샘플에만 선택적으로 적용합니다.
+- **옵티마이저**: AdamW (lr 1e-3, β 0.9/0.999, wd 1e-5), 스텝 감쇠.
+  - Feature Transformer는 그 배치에서 활성화된 행만 갱신하는 희소 지연 Adam입니다.
+  - 가중치는 양자화 범위로 자릅니다: 출력 가중치 `|w| ≤ 32767/QB/QA·…`, FT `|w| ≤ 127/QA·…` (구현 시 상수 확정).
+- **학습 병렬화**: 배치를 쓰레드 수로 나누고 쓰레드별 기울기 버퍼를 쓴 뒤 합칩니다.
+- **세대 루프**: `자기대국(games_per_gen) → 학습(epochs, 최근 window_gens 세대) → 양자화 → 자기대국 엔진 갱신 → [게이트] → 체크포인트`
+
+### 6.2 무작위 합법 포지션 생성 (`random_pos.h`)
+**생성 절차**
+1. 쪽별 기물 구성을 무작위로 정합니다.
+   - 폰 0–8개
+   - 기물 수는 표준 구성 + 프로모션 가능 수 이내: 쪽별 `추가 Q/R/B/N 수 ≤ 8 - 폰 수`, 전체 ≤ 16
+   - 분포 설정 `material_profile`: `uniform` / `game_like`(중반·엔드게임 비율을 실제 게임과 비슷하게) / `balanced`(두 쪽 재료 차 ≤ 설정값)
+2. 배치: 킹 1개씩(인접 금지), 폰은 2~7랭크에만, 나머지는 빈 칸에 무작위로 둡니다.
+3. 차례를 무작위로 정합니다.
+4. 캐슬링 권리는 킹과 룩이 원래 자리에 있을 때만 확률 p로 부여하고, 앙파상은 없음, 50수 카운터는 0입니다.
+
+**거부 조건 (하나라도 해당되면 다시 생성)**
+- 차례가 아닌 쪽 킹이 체크 상태
+- checkers가 3개 이상이거나 불가능한 더블 체크(엄격 모드)
+- 합법수 없음 (체크메이트나 스테일메이트)
+- 기물 불충분
+- (선택) 재료 차 `> max_material_diff`(`balanced` 프로필). 포지션을 고를 때도 HCE는 쓰지 않습니다.
+
+**옵션**
+- `start_mix`: 표준 시작 포지션이나 짧은 랜덤 오프닝의 비율. **기본 0 = 100% 무작위 포지션**.
+- 검증: `test random-pos N`으로 N개를 만들어 합법성 검사를 통과하는지 확인합니다.
+
+### 6.3 모드 A — FAST (깊이 1, HCE가 섞인 정답으로 학습)
+- 목적: 빠르게 많은 게임을 두어 HCE의 판단을 NNUE로 옮기는 것(부트스트랩).
+- HCE는 아래 타깃의 `H_t`, `I_t`를 계산할 때만 씁니다. 대국 중 수를 고르는 평가는 NNUE만 사용합니다.
+- 대국 엔진: NNUE, **깊이 1 + QS**(QS는 설정으로 끌 수 있음), 쓰레드 1개, 게임 단위 병렬.
+  - 첫 세대에서 망 파일이 없으면 무작위 초기화된 망으로 둡니다. 첫 세대의 게임 품질은 낮지만, 타깃에 HCE 항이 있어서 첫 학습부터 HCE 방향으로 수렴합니다.
+- 탐험:
+  - 루트의 모든 수에 정확한 점수가 있으므로 `random_margin`(기본 30cp) 안에서 랜덤 선택합니다.
+  - 여기에 ε-무작위 수(기본 5%)를 더합니다.
+- 게임 길이 상한은 `max_plies`(기본 300)이고, 넘으면 무승부로 판정합니다.
+- **타깃 (원안 보상식 유지, 백 기준, 단위 cp/100)**
+```
+R      = +10 (백 승) / 0 (무) / -10 (흑 승)
+G_t    = γ^(plies_to_end) · R                 γ = 0.99
+H_t    = hce(s_t) / 100
+I_t    = (hce(s_t) - hce_prev_own(s_t)) / 100    ← 개선 점수
+target = w_res·G_t + w_hce·H_t + w_imp·I_t    기본 w_res=1.0, w_hce=1.0, w_imp=0.5
+```
+  - `s_t`는 수를 둔 직후 포지션입니다. "직전 포지션"은 **같은 쪽이 직전에 둔 수 직후**(s_{t-2})입니다.
+  - 백 기준으로 쓰면 둔 쪽이 흑이어도 같은 식이 됩니다. 흑의 개선 = -(백 기준 HCE 변화)이고 백 기준으로 다시 부호를 바꾸기 때문입니다.
+- 모든 수(포지션)를 학습에 씁니다(원안 유지).
+- 기본값: `games_per_gen=500`, `epochs=2`, `window_gens=4`, `batch=512`.
+- 평가 지표(log.csv): 검증 세트의 loss, 망 출력과 HCE 사이의 MAE(학습 진척 확인용). HCE 모드 엔진과의 대국은 하지 않습니다.
+
+### 6.4 모드 B — DEEP (얕은 탐색, HCE 비중 선택)
+- 목적: 탐색 점수와 대국 결과를 통해 HCE 수준을 넘어서는 것.
+- 탐색 평가는 NNUE만 씁니다. HCE는 `h > 0`으로 설정했을 때 타깃의 `H_t` 계산에만 씁니다.
+- 시작 망: 모드 A의 `best.nnue`나 지정한 망(`from`).
+- 대국 엔진: NNUE, `depth`(기본 6) 또는 `nodes`(기본 8000) 중 먼저 도달하는 쪽에서 멈춥니다.
+  - `random_margin=15cp`, `random_until_ply=16`, 쓰레드 1개, 게임 단위 병렬.
+- 조기 판정(선택, 기본 켬):
+  - 두 쪽 모두 `|score| > 1500`인 상태가 5수 연속이면 승패 판정
+  - ply 80 이후 `|score| < 10`인 상태가 10수 연속이면 무승부 판정
+- **타깃 (백 기준, cp/100)**
+```
+S_t    = clip(search_score, ±2000) / 100
+G_t    = γ^(plies_to_end) · R / 10 · 4        ← 결과를 ±4(=400cp)로 축소, γ=0.995
+H_t    = hce(s_t)/100
+target = (1-λ-h)·S_t + λ·G_t + h·H_t
+λ = 0.3 (기본)
+h: 선택 사항. 기본 h0 = 0 (HCE 미사용 → target = (1-λ)·S_t + λ·G_t)
+   h0 > 0으로 설정하면 anneal_gens > 0일 때 세대에 따라 h0 → h_min으로 선형 감소,
+   anneal_gens = 0이면 h0로 고정
+```
+- 필터(기본 켬): 체크 중 포지션과, 최선수가 캡처인 포지션(전술적으로 불안정한 위치)은 제외합니다.
+- **게이트**: `gate_every`(기본 2) 세대마다 새 망과 `best.nnue`를 대국시킵니다.
+  - 조건: 노드 5000, 무작위 시작 포지션 쌍(색을 바꿔 두 번씩)
+  - SPRT 파라미터: elo0=0, elo1=10, α=β=0.05, 최대 400게임
+  - 통과한 망만 `best.nnue`로 채택하고 자기대국에 씁니다.
+
+### 6.5 이어하기 (`checkpoint.h`, `train_loop.h`)
+- **checkpoint.bin**에 저장하는 내용:
+  - 매직, 버전, 모드, 설정 해시
+  - 세대 번호, 세대 내 진행 단계(selfplay/train/gate), 완료 게임 수, 데이터 파일별 확정 샘플 수
+  - 학습 스텝, 에폭 진행 위치
+  - float 가중치, Adam m/v, 스텝 카운터, LR 스케줄 상태
+  - h 감쇠 상태
+  - 모든 RNG 상태(마스터 1개와 워커별 시드)
+  - best 망 경로, 게이트 진행 상황(W/D/L, LLR)
+  - 체크섬
+- **저장 시점**:
+  - 자기대국: 게임 K개(기본 50)마다
+  - 학습: 배치 N개(기본 2000)마다
+  - 각 단계 종료 시
+  - 사용자가 `stop`을 입력했을 때
+- **원자적 저장**: `checkpoint.tmp`에 쓰고 fflush/fsync한 뒤, 기존 파일을 `.prev`로 바꾸고, `tmp`를 정식 이름으로 바꿉니다. 로드할 때 체크섬이 틀리면 `.prev`를 씁니다.
+- **데이터 일관성**: 데이터 파일은 게임 단위로 덧붙입니다. 재개할 때 체크포인트에 기록된 확정 샘플 수를 넘는 꼬리 부분은 잘라냅니다.
+- **정상 중단**: 학습 중 `stop`을 입력하면 현재 게임이나 배치를 마치고 저장한 뒤 종료합니다. 앱이 강제로 종료되면 마지막 체크포인트부터 재개합니다(최대 K게임 또는 N배치 손실).
+- 플랫폼 이동: `runs/<name>` 폴더를 통째로 복사한 뒤 `train resume <name>`을 실행합니다. 쓰레드 수 등 실행 환경 설정은 재개할 때 다시 지정할 수 있습니다.
+
+---
+
+## 7. CLI
+
+입출력은 모두 `std::cin`과 `std::cout`(줄 단위)을 씁니다. 분석이나 학습처럼 오래 걸리는 작업 중에는 `util/input.h`의 입력 쓰레드가 `stop`, `status` 같은 명령을 받습니다.
+- 시작할 때 첫 입력이 `uci`이면 UCI 모드로 들어갑니다(GUI 연결용).
+- 설정은 `dolus.cfg`에 저장하고 시작할 때 불러옵니다.
+
+### 7.1 메인 메뉴 (`dolus>`)
+| 명령 | 기능 |
+|---|---|
+| `play` | 대국 세션 |
+| `analyze` | 분석 전용 세션(엔진이 자동으로 두지 않음) |
+| `train …` | 학습(§7.4) |
+| `test …` | 테스트(§8) |
+| `bench [depth]` | 벤치마크 |
+| `uci` | UCI 모드 |
+| `set <key> <value>` / `show` / `save` | 설정 |
+| `help`, `quit` | |
+
+### 7.2 대국/분석 세션 (`play>`)
+| 명령 | 기능 |
+|---|---|
+| `new [w|b|both|none] [fen <FEN> | random]` | 새 대국, 엔진 담당 색 지정 |
+| `e2e4`, `e7e8q`, `Nf3`, `O-O` | 수 입력 (UCI 좌표 또는 SAN) |
+| `go` | **엔진이 대신 두기** (현재 차례) |
+| `hint` | 최선수 제안만 (두지 않음) |
+| `swap` | 엔진과 사람의 색 교체 |
+| `undo [n]` / `redo` | **수 무르기** (기본: 사람 차례까지) / 다시 두기 |
+| `flip` | **보드 돌리기** |
+| `resign` | **기권** |
+| `analysis on/off` | **분석만 모드**: 엔진은 두지 않고 매 수 평가 |
+| `analyze [limits]` / `stop` | 무한 또는 제한 분석, 반복마다 정보 출력 |
+| `limit time <ms> | nodes <n> | depth <d> | clock <min> <inc> | off` | **엔진 제한 사항** |
+| `threads <n>`, `hash <MB>`, `evalmode nnue|hce|hybrid [w]`(바꾸면 TT 초기화), `net <file>` | 엔진 옵션 |
+| `random <cp> [plies <n>] [k <n>]` | 근사 최선수 랜덤 선택 |
+| `stats` / `stats live on/off` | 마지막 탐색 통계 / 실시간 반복 정보 |
+| `history` | 수별 평가치 이력 |
+| `eval` | 현재 모드의 평가치. 참고용으로 HCE 카테고리 분해와 NNUE 값을 함께 표시하며, 엔진 평가에는 영향 없음 |
+| `board`, `moves`, `fen`, `pgn [file]` | 보드, 합법수, FEN, PGN 저장 |
+| `clearhash` | TT 비우기 |
+| `quit` | 메뉴로 |
+
+- 대국이 끝나면 종료 사유를 출력합니다: 체크메이트, 스테일메이트, 50수 규칙, 기물 불충분, 3회 동형, 기권.
+
+### 7.3 UCI
+- `uci` 응답: `id name Dolus 3.0`, 옵션 목록:
+  - `Hash`, `Threads`, `EvalFile`, `EvalMode`(nnue/hce/hybrid), `HceWeight`(0~100, %)
+  - `RandomMargin`, `RandomPlies`, `KeepTT`, `ClearHash`(button)
+- 지원 명령: `isready`, `ucinewgame`, `position startpos|fen … moves …`, `go`(wtime/btime/winc/binc/movestogo/depth/nodes/movetime/infinite), `stop`, `quit`
+- `info` 출력: `depth seldepth score cp|mate nodes nps time hashfull pv`. UCI 규약에 따라 점수는 **차례 기준**으로 변환합니다.
+
+### 7.4 학습 명령 (`train …`)
+| 명령 | 기능 |
+|---|---|
+| `train new <name> fast|deep [from <net>]` | 실행 폴더와 기본 설정 생성 |
+| `train config <name> [key value]` | 설정 보기/수정 |
+| `train start <name>` | 시작 (체크포인트가 있으면 자동으로 재개) |
+| `train resume <name> [threads n]` | 재개 |
+| (실행 중) `stop` / `status` | 정상 중단 / 진행 상황 |
+| `train status <name>` | 세대, 게임 수, 샘플 수, 최근 loss, 게이트 결과 |
+| `train export <name> <file>` | 망 내보내기 |
+| `train list` | 실행 목록 |
+
+---
+
+## 8. 테스트 체계 (`test …`)
+
+| 명령 | 내용 | 통과 기준 |
+|---|---|---|
+| `test perft <d>` / `test divide <d>` | 현재 포지션 perft | — |
+| `test perft-suite` | `data/perft_suite.epd` | 모든 노드 수 일치 |
+| `test unit [group]` | 단위 테스트 | 전부 PASS |
+| `test random-pos <n>` | 무작위 포지션 검증 | 0 실패 |
+| `test bench` | 고정 포지션 깊이 N | 노드 서명이 기준값과 일치(회귀 감지), NPS 보고 |
+| `test match <A> <B> …` | 엔진/망 대 대국 + SPRT | LLR 판정 |
+| `test all` | perft-suite + unit + random-pos + bench (M4 시점: perft-suite + unit 31개) | |
+
+**perft 스위트 (기준값)**
+
+| 포지션 | 깊이별 노드 수 |
+|---|---|
+| startpos | 20, 400, 8902, 197281, 4865609 |
+| Kiwipete `r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1` | 48, 2039, 97862, 4085603 |
+| Pos3 `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1` | 14, 191, 2812, 43238, 674624 |
+| Pos4 `r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1` | 6, 264, 9467, 422333 |
+| Pos5 `rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8` | 44, 1486, 62379, 2103487 |
+| Pos6 `r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10` | 46, 2079, 89890, 3894594 |
+
+**단위 테스트 그룹 (`unit_tests.h`)**
+
+| 그룹 | 검사 내용 |
+|---|---|
+| `core` | FEN 왕복, do/undo 뒤 상태 완전 복원, 증분 Zobrist == 재계산, `gives_check` == 실제 체크, `is_pseudo_legal`/`is_legal` 대 생성기 일치, SEE 기대값 |
+| `movegen` | CAPTURES ∪ QUIETS == NON_EVASIONS (중복 없음), 체크 중 EVASIONS == LEGAL, QUIET_CHECKS ⊂ 체크 주는 수 |
+| `rules` | 50수, 기물 불충분 4종, 3회 동형(캐슬링/앙파상 권리 차이 반영), 스테일메이트, 체크메이트 |
+| `notation` | SAN 왕복(모호성 표기, 프로모션, 캐슬) |
+| `eval` | HCE 대칭 `hce(p) == -hce(flip(p))`, NNUE 대칭(오차 ≤ 1cp), 증분 갱신 == 처음부터 계산, 양자화 오차 범위 |
+| `search` | 메이트 인 N 퍼즐(정답 수와 mate 점수), TT mate 보정 왕복, 제한(노드/깊이/시간) 준수 |
+| `train` | PackedSample 왕복, 체크포인트 저장→로드 왕복(비트 일치), 데이터 꼬리 잘림 복구, 무작위 포지션 규칙 |
+
+**개발 규칙**: 탐색이나 평가를 바꾸면 `test all`을 실행하고 bench 서명을 갱신합니다. 기능 변경은 `test match`로 SPRT 통과를 확인합니다.
+
+---
+
+## 9. 빌드와 환경
+
+- 표준: C++17, `-O3 -pthread -DNDEBUG`. 디버그 빌드는 `-O1 -g -fsanitize=address,undefined`(Linux).
+- SIMD:
+  - `__ARM_NEON`이 정의되면 NEON
+  - `__AVX2__`이면 AVX2
+  - 그 외는 스칼라
+- **Cxxdroid**: `src/main.cpp`를 열고 컴파일러 플래그에 `-O3 -std=c++17 -pthread`를 지정해 실행합니다.
+  - 단일 TU라서 별도 프로젝트 설정이 필요 없습니다.
+  - 실제 기기에서 확인할 항목: `std::thread` 동작 여부(안 되면 threads=1로 자동 대체), 작업 디렉터리 경로(설정 `base_dir`).
+- **Linux/Colab**: `make` → `./dolus3`.
+- 데이터, 망, 체크포인트는 모두 고정 크기 LE 형식이므로 플랫폼 간에 그대로 호환됩니다.
+
+---
+
+## 10. 로드맵
+
+| 단계 | 내용 | 완료 기준 |
+|---|---|---|
+| M0 | 프로젝트 골격, 기획서 | **완료** |
+| M1 | types, bitboard, 매직, zobrist, position, movegen(전 GenType), perft, 최소 CLI(`test` 명령) | **완료**: perft-suite 6개 포지션 전부 통과, 단위 테스트 18개 통과 (g++/clang, ASan·UBSan) |
+| M2 | notation, game(규칙·종료), board_view, play 세션(사람 vs 사람) | **완료**: SAN 왕복·모호성·종료 규칙·PGN 테스트 통과 |
+| M3 | 탐색 v1: negamax+AB, QS, TT, IDS, limits/timeman, stats, 재료 전용 HCE | **완료**: 엔진 대국·분석 가능, mate 1·2수(색 반전 포함), 깊이·노드 제한 테스트 통과. 계획보다 앞당김: 루트/내부 PVS, 킬러, QS의 SEE<0·델타 가지치기. 종료 사유에 TIMEOUT 추가 |
+| M4 | HCE 전체 카테고리, breakdown, pawn_cache | **완료**: 색 대칭(샘플 전 국면), 분해 합, 폰 캐시 일관성, 상식 검사 통과, `eval` 분해표 출력 |
+| M5 | 탐색 v2: PVS, aspiration, NMP+검증, LMR, 킬러/히스토리, SEE, 단계식 MovePicker, 체크 연장 | bench 서명, v1 대비 SPRT 통과 |
+| M6 | Lazy SMP, root_select(랜덤 선택), engine 퍼사드 | 쓰레드별 NPS 확장, 랜덤 선택 테스트 |
+| M7 | NNUE 추론, 증분/캐시, 양자화, 파일 I/O | NNUE 단위 테스트 |
+| M8 | random_pos, dataformat, float_net, optimizer, trainer, checkpoint, 모드 A | 모드 A 1세대 실행, stop→resume 비트 일치 |
+| M9 | 모드 B, match/SPRT, 게이트 | 모드 B 게이트 통과 망 생성 |
+| M10 | UCI, 설정 저장, [Phase 2] 가지치기 실험, 다듬기 | GUI 연결 확인 |
+
+---
+
+## 11. 확인이 필요한 임의 결정 사항
+
+아래 항목은 지침 범위 안에서 기획자가 정한 값과 해석입니다. 바꾸고 싶으면 알려주세요.
+1. "`.h`에 구현, `.cpp`에서 사용"을 **헤더 구현 + 단일 `main.cpp`**로 해석했습니다(§2.1).
+2. NNUE는 **내부적으로 차례 기준, API와 데이터는 백 기준**으로 정했습니다. 차례 입력 특징은 관점 순서로 대체했습니다(§5.2.1).
+3. 깊이 제한은 반복 깊이에만 적용합니다. 체크 연장은 `ply < 2d`, QS는 제한과 별개입니다(§4.1).
+4. 무작위 시작 포지션은 기본 100%이고 `start_mix`로 바꿀 수 있습니다(§6.2).
+5. 모드 A의 γ와 가중치, 모드 B의 λ, 결과 축소(±4) 기본값(§6.3, §6.4).
+6. 원안에 없던 가지치기 기법(RFP, IIR, LMP, futility)은 [Phase 2] 선택 사항으로 두었습니다(§4.2).
+7. HCE 카테고리 배수와 세부 초기값(§5.1).
+8. 모드 B의 포지션 필터는 기본으로 켭니다(모드 A는 원안대로 모든 수를 학습).
+9. 무승부 점수는 0입니다(contempt 없음).
+10. `nnue` 모드에서 망 파일이 없으면 HCE로 전환하지 않고 탐색을 거부합니다(§5.3). 학습 첫 세대는 무작위 초기화 망으로 시작합니다(§6.3).
+11. DEEP 모드의 HCE 비중 기본값은 0(미사용)입니다(§6.4).
+12. `hybrid` 모드는 cp 단위 선형 결합 `(1-w)·NNUE + w·HCE`이고 w 기본값은 0.3입니다(§5.3). 학습 엔진은 계속 `nnue` 고정입니다.
+
+### M2~M4 구현 메모 (확인 필요 항목은 보고서 참고)
+- 시간: 수당 고정 시간(`limit time`)은 그 시간을 끝까지 쓰고(하드 한계), 다음 반복 시작 여부의 소프트 판단은 시계(`clock`) 사용 시에만 적용한다.
+- 탐색 중 입력: 대화형 탐색은 `stop` 한 줄로만 중단된다. 그 밖의 입력은 대기열에 남아 탐색이 끝난 뒤 실행된다.
+- 노드 제한은 정확히 지킨다 (중단 요청 이후의 노드는 세지 않는다).
+- `play fen <FEN>` / `analyze fen <FEN>` 로 임의 국면에서 세션을 시작할 수 있다.
+

@@ -1,0 +1,105 @@
+// ======================================================================
+// Dolus 3.0 — src/cli/cli.h
+// ======================================================================
+// 책임: 메인 메뉴 REPL.
+//
+// 포함할 내용:
+//   - int run_cli(int argc, char** argv) : 첫 입력이 'uci'면 UCI 모드, 메뉴: play, analyze, train, test, bench, uci, set/show/save, help, quit
+//
+// 사용처: main.cpp
+// 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::cli, 상대 경로 include.
+// 설계 근거: docs/DESIGN.md
+// ======================================================================
+#pragma once
+
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "settings.h"
+#include "play_session.h"
+#include "train_cli.h"
+#include "uci.h"
+#include "../test/test_runner.h"
+
+namespace dolus::cli {
+
+inline void print_help() {
+    std::cout << "Dolus 3.0 (M4 단계: 보드·탐색 v1·HCE)\n"
+                 "  play                 대국 세션 (기본: 엔진이 흑)\n"
+                 "  analyze              분석 전용 세션\n"
+                 "  play|analyze fen <FEN>  지정 국면에서 시작\n"
+                 "  set <키> <값>        설정 변경 (show 로 키 목록)\n"
+                 "  show                 현재 설정\n"
+                 "  save                 설정을 dolus.cfg 에 저장\n"
+                 "  test ...             테스트 (test 만 입력하면 도움말)\n"
+                 "  help, quit\n"
+                 "  (uci 는 M10, train 은 M8 에서 추가)\n";
+}
+
+struct CliState {
+    Settings settings;
+    search::Engine engine;
+};
+
+inline void apply_engine_settings(CliState& st) { st.engine.set_options(st.settings.engine); }
+
+// 반환값: 계속 실행이면 true
+inline bool execute(CliState& st, const std::vector<std::string>& w, int& status) {
+    if (w.empty()) return true;
+    const std::string& c = w[0];
+    if (c == "quit" || c == "exit") return false;
+    if (c == "help") print_help();
+    else if (c == "test") status = test::run_test_command(w);
+    else if (c == "play" || c == "analyze") {
+        apply_engine_settings(st);
+        std::string why;
+        if (!st.engine.ready(&why)) std::cout << "참고: " << why << "\n";
+        PlaySession session(st.engine, st.settings, c == "analyze");
+        if (w.size() >= 3 && w[1] == "fen") {  // play|analyze fen <FEN>
+            std::string fen;
+            for (size_t i = 2; i < w.size(); ++i) fen += (i > 2 ? " " : "") + w[i];
+            session.run(fen);
+        } else session.run();
+    } else if (c == "set") {
+        std::string err;
+        if (w.size() < 3) std::cout << "set <키> <값>\n";
+        else if (st.settings.apply_set(w[1], w[2], &err)) {
+            apply_engine_settings(st);
+            std::cout << w[1] << " = " << w[2] << "\n";
+        } else std::cout << "설정 실패 (" << w[1] << "): " << err << "\n";
+    } else if (c == "show") st.settings.print(std::cout);
+    else if (c == "save") std::cout << (st.settings.save() ? "저장: " : "저장 실패: ") << st.settings.path << "\n";
+    else if (c == "uci" || c == "train" || c == "bench")
+        std::cout << c << " 명령은 이후 단계에서 구현됩니다 (uci: M10, train: M8, bench: M5).\n";
+    else std::cout << "알 수 없는 명령: " << c << " (help 참고)\n";
+    return true;
+}
+
+// 인자가 있으면 그 명령 하나만 실행하고 종료: ./dolus3 test all
+inline int run_cli(int argc, char** argv) {
+    auto st = std::make_unique<CliState>();
+    st->settings.load();
+    apply_engine_settings(*st);
+    int status = 0;
+    if (argc > 1) {
+        std::vector<std::string> w(argv + 1, argv + argc);
+        execute(*st, w, status);
+        return status;
+    }
+    util::AsyncInput::instance().start();
+    std::cout << "Dolus 3.0 — help 로 명령 목록 보기\n";
+    std::string why;
+    if (!st->engine.ready(&why)) std::cout << "참고: " << why << "\n";
+    std::string line;
+    while (true) {
+        std::cout << "dolus> " << std::flush;
+        if (!util::AsyncInput::instance().wait_line(line)) break;
+        if (!execute(*st, split_words(line), status)) break;
+    }
+    return status;
+}
+
+}  // namespace dolus::cli

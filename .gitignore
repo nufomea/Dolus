@@ -1,0 +1,6 @@
+dolus3
+dolus3-debug
+runs/*
+!runs/.keep
+nets/*.nnue
+dolus.cfg

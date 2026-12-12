@@ -1,0 +1,63 @@
+// ======================================================================
+// Dolus 3.0 — src/search/limits.h
+// ======================================================================
+// 책임: 탐색 제한과 수 선택 정책 정의.
+//
+// 포함할 내용:
+//   - struct SearchLimits { int64_t time_ms, nodes; int depth; int64_t wtime, btime, winc, binc; int movestogo; bool infinite; }
+//   - struct SelectionPolicy { int random_margin_cp, random_until_ply, random_max_candidates; enum {UNIFORM, WEIGHTED} mode; double temperature; }
+//   - struct EngineOptions { int threads; size_t hash_mb; EvalMode(nnue/hce/hybrid); double hce_weight; bool keep_tt; bool phase2_pruning; std::string net_path; }
+//
+// 사용처: search/timeman.h, search/search.h, cli/settings.h
+// 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::search, 상대 경로 include.
+// 설계 근거: docs/DESIGN.md
+// ======================================================================
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "../core/types.h"
+#include "../eval/evaluate.h"
+
+namespace dolus::search {
+
+using namespace core;
+
+// 탐색 제한. 0 은 "제한 없음".
+//   time_ms : 수당 시간. 도달하면 즉시 중단 (hard)
+//   nodes   : 전체 노드 수. 도달하면 즉시 중단
+//   depth   : 반복 깊이 상한
+//   wtime/btime/winc/binc/movestogo : 시계 대국 (soft/hard 계산, timeman.h)
+struct SearchLimits {
+    int64_t time_ms = 0;
+    uint64_t nodes = 0;
+    int depth = 0;
+    int64_t wtime = 0, btime = 0, winc = 0, binc = 0;
+    int movestogo = 0;
+    bool infinite = false;
+
+    bool use_clock() const { return wtime > 0 || btime > 0; }
+    bool unlimited() const { return !time_ms && !nodes && !depth && !use_clock(); }
+};
+
+// 근사 최선수 랜덤 선택 (구현: M6, search/root_select.h)
+struct SelectionPolicy {
+    int random_margin_cp = 0;  // 0 = 끔
+    int random_until_ply = 0;  // 0 = 항상
+    int random_max_candidates = 4;
+    bool weighted = false;
+    double temperature = 1.0;
+};
+
+struct EngineOptions {
+    int threads = 1;  // Lazy SMP 는 M6. 그 전까지는 1 쓰레드로 동작
+    size_t hash_mb = 32;
+    eval::EvalMode eval_mode = eval::EvalMode::NNUE;  // 기본 NNUE
+    double hce_weight = 0.3;                          // HYBRID 의 HCE 비중
+    bool keep_tt = true;                              // 대국 간 TT 유지
+    bool phase2_pruning = false;
+    std::string net_path = "nets/dolus.nnue";
+};
+
+}  // namespace dolus::search

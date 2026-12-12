@@ -1,0 +1,720 @@
+// ======================================================================
+// Dolus 3.0 — src/test/unit_tests.h
+// ======================================================================
+// 책임: 단위 테스트 모음 (그룹: core, movegen, rules, notation, eval, search, train). DESIGN §8 참조.
+//
+// 포함할 내용:
+//   - struct TestCase { group, name, std::function<bool(std::string& msg)> fn }
+//   - std::vector<TestCase>& registry(); int run_unit_tests(group = "")
+//   - CHECK/CHECK_EQ 매크로 (예외 없이 메시지 수집)
+//
+// 사용처: test/test_runner.h
+// 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::test, 상대 경로 include.
+// 설계 근거: docs/DESIGN.md
+// ======================================================================
+#pragma once
+
+#include <algorithm>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "../core/movegen.h"
+#include "../eval/evaluate.h"
+#include "../search/engine.h"
+#include "../game/notation.h"
+#include "../game/game.h"
+#include "../game/random_pos.h"
+#include "../train/dataformat.h"
+#include "../train/checkpoint.h"
+#include "../util/rng.h"
+#include "perft.h"
+
+namespace dolus::test {
+
+using namespace core;
+
+struct TestCase {
+    std::string group;
+    std::string name;
+    std::function<bool(std::string& msg)> fn;
+};
+
+#define DOLUS_CHECK(cond)                                                       \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            msg = std::string("CHECK(" #cond ") 실패, line ") + std::to_string(__LINE__); \
+            return false;                                                       \
+        }                                                                       \
+    } while (0)
+
+#define DOLUS_CHECK_MSG(cond, extra)                                            \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            msg = std::string("CHECK(" #cond ") 실패, line ") + std::to_string(__LINE__) + " : " + (extra); \
+            return false;                                                       \
+        }                                                                       \
+    } while (0)
+
+// ---------------------------------------------------------------- 테스트 데이터
+inline const std::vector<std::string>& base_fens() {
+    static const std::vector<std::string> fens = {
+        StartFEN,
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        "8/8/8/2k5/3Pp3/8/8/4K3 b - d3 0 1",       // 앙파상으로 체크 해소
+        "4k3/8/8/K1pP3r/8/8/8/8 w - c6 0 1",        // 수평 핀 때문에 앙파상 불가
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",     // 캐슬링
+        "4k3/1P6/8/8/8/8/6p1/4K2R w K - 0 1",       // 프로모션
+    };
+    return fens;
+}
+
+// 기본 포지션들에서 무작위로 수를 두어 다양한 포지션의 FEN을 모은다.
+inline std::vector<std::string> playout_fens(int perBase, int maxPlies, uint64_t seed) {
+    std::vector<std::string> out;
+    util::Rng rng(seed);
+    for (const std::string& base : base_fens()) {
+        for (int g = 0; g < perBase; ++g) {
+            Position pos;
+            std::vector<StateInfo> states(maxPlies + 1);
+            if (!pos.set(base, states[0]))
+                continue;  // 잘못된 기본 FEN은 FEN 왕복 테스트에서 따로 잡힌다
+            out.push_back(pos.fen());
+            for (int ply = 0; ply < maxPlies; ++ply) {
+                const MoveList<LEGAL> ml(pos);
+                if (ml.size() == 0)
+                    break;
+                const Move m = ml.begin()[rng.uniform(ml.size())].move;
+                pos.do_move(m, states[ply + 1]);
+                out.push_back(pos.fen());
+            }
+        }
+    }
+    return out;
+}
+
+inline const std::vector<std::string>& sample_fens() {
+    static const std::vector<std::string> fens = playout_fens(6, 60, 20261212);
+    return fens;
+}
+
+// ---------------------------------------------------------------- 테스트 목록
+inline std::vector<TestCase> all_tests() {
+    std::vector<TestCase> t;
+
+    // ================================================================ core
+    t.push_back({"core", "FEN 왕복", [](std::string& msg) {
+        for (const auto& f : base_fens()) {
+            Position pos;
+            StateInfo si;
+            std::string err;
+            DOLUS_CHECK_MSG(pos.set(f, si, &err), err + " : " + f);
+        }
+        for (const auto& f : sample_fens()) {
+            Position pos;
+            StateInfo si;
+            DOLUS_CHECK_MSG(pos.set(f, si), f);
+            DOLUS_CHECK_MSG(pos.fen() == f, f + " -> " + pos.fen());
+            std::string why;
+            DOLUS_CHECK_MSG(pos.pos_is_ok(&why), why + " : " + f);
+        }
+        return true;
+    }});
+
+    t.push_back({"core", "잘못된 FEN 거부", [](std::string& msg) {
+        const char* bad[] = {
+            "8/8/8/8/8/8/8/8 w - - 0 1",                        // 킹 없음
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBN w KQkq - 0 1",  // 랭크 길이
+            "4k3/8/8/8/8/8/8/P3K3 w - - 0 1",                   // 1랭크 폰
+            "4k3/8/8/8/8/8/8/4K2R b - - 0 1",                   // (정상) 대조군
+            "4k2R/8/8/8/8/8/8/4K3 w - - 0 1",                   // 비차례 킹 체크
+        };
+        Position pos;
+        StateInfo si;
+        DOLUS_CHECK(!pos.set(bad[0], si));
+        DOLUS_CHECK(!pos.set(bad[1], si));
+        DOLUS_CHECK(!pos.set(bad[2], si));
+        DOLUS_CHECK(pos.set(bad[3], si));
+        DOLUS_CHECK(!pos.set(bad[4], si));
+        return true;
+    }});
+
+    t.push_back({"core", "do/undo 완전 복원 + 증분 키 == 재계산", [](std::string& msg) {
+        for (const auto& f : sample_fens()) {
+            Position pos;
+            StateInfo si, st;
+            pos.set(f, si);
+            const Key k = pos.key(), pk = pos.pawn_key(), mk = pos.material_key();
+            const Bitboard ch = pos.checkers();
+            for (const ExtMove& em : MoveList<LEGAL>(pos)) {
+                pos.do_move(em.move, st);
+                std::string why;
+                DOLUS_CHECK_MSG(pos.pos_is_ok(&why), why + " : " + f + " " + move_to_uci(em.move));
+                pos.undo_move(em.move);
+                DOLUS_CHECK_MSG(pos.fen() == f, f + " " + move_to_uci(em.move));
+                DOLUS_CHECK(pos.key() == k && pos.pawn_key() == pk && pos.material_key() == mk);
+                DOLUS_CHECK(pos.checkers() == ch);
+            }
+        }
+        return true;
+    }});
+
+    t.push_back({"core", "null move 복원과 키", [](std::string& msg) {
+        for (const auto& f : sample_fens()) {
+            Position pos;
+            StateInfo si, st;
+            pos.set(f, si);
+            if (pos.checkers())
+                continue;
+            const Key k = pos.key();
+            pos.do_null_move(st);
+            DOLUS_CHECK_MSG(pos.key() == pos.compute_key(), f);
+            pos.undo_null_move();
+            DOLUS_CHECK(pos.key() == k && pos.fen() == f);
+        }
+        return true;
+    }});
+
+    t.push_back({"core", "gives_check == 실제 체크", [](std::string& msg) {
+        for (const auto& f : sample_fens()) {
+            Position pos;
+            StateInfo si, st;
+            pos.set(f, si);
+            for (const ExtMove& em : MoveList<LEGAL>(pos)) {
+                const bool predicted = pos.gives_check(em.move);
+                pos.do_move(em.move, st);
+                const bool actual = pos.checkers() != 0;
+                pos.undo_move(em.move);
+                DOLUS_CHECK_MSG(predicted == actual, f + " " + move_to_uci(em.move));
+            }
+        }
+        return true;
+    }});
+
+    t.push_back({"core", "is_pseudo_legal && is_legal == 합법수 (65536 전수)", [](std::string& msg) {
+        const auto& fens = sample_fens();
+        for (size_t i = 0; i < fens.size(); i += 3) {
+            Position pos;
+            StateInfo si;
+            pos.set(fens[i], si);
+            const MoveList<LEGAL> legal(pos);
+            size_t found = 0;
+            for (uint32_t m = 0; m < 65536; ++m) {
+                const Move mv = Move(m);
+                const bool ok = pos.is_pseudo_legal(mv) && pos.is_legal(mv);
+                const bool inList = legal.contains(mv);
+                DOLUS_CHECK_MSG(ok == inList, fens[i] + " " + move_to_uci(mv) + " flags " + std::to_string(move_flags(mv)));
+                found += ok;
+            }
+            DOLUS_CHECK(found == legal.size());
+        }
+        return true;
+    }});
+
+    t.push_back({"core", "SEE", [](std::string& msg) {
+        Position pos;
+        StateInfo si;
+        // 방어 없는 폰 잡기: +100
+        pos.set("4k3/8/8/4p3/8/8/8/4R1K1 w - - 0 1", si);
+        Move m = make_move(SQ_E1, SQ_E5, FLAG_CAPTURE);
+        DOLUS_CHECK(pos.see_ge(m, 100) && !pos.see_ge(m, 101));
+        // 폰이 지키는 폰을 룩으로 잡기: 100 - 480 = -380
+        pos.set("4k3/8/3p4/4p3/8/8/8/4R1K1 w - - 0 1", si);
+        DOLUS_CHECK(pos.see_ge(m, -380) && !pos.see_ge(m, -379) && !pos.see_ge(m, 0));
+        // 조용한 수: 안전한 칸 0, 폰에 잡히는 칸 -310
+        pos.set("4k3/8/8/3p4/8/8/8/1N2K3 w - - 0 1", si);
+        DOLUS_CHECK(pos.see_ge(make_move(SQ_B1, SQ_C3, FLAG_QUIET), 0));
+        pos.set("4k3/8/8/3p4/8/8/1N6/4K3 w - - 0 1", si);
+        const Move nc4 = make_move(SQ_B2, SQ_C4, FLAG_QUIET);
+        DOLUS_CHECK(pos.see_ge(nc4, -310) && !pos.see_ge(nc4, -309));
+        return true;
+    }});
+
+    t.push_back({"core", "색 반전 FEN 왕복 + perft 동일", [](std::string& msg) {
+        for (const auto& f : base_fens()) {
+            const std::string ff = Position::flip_fen(f);
+            DOLUS_CHECK_MSG(Position::flip_fen(ff) == f, f);
+            Position a, b;
+            StateInfo sa, sb;
+            DOLUS_CHECK_MSG(a.set(f, sa) && b.set(ff, sb), ff);
+            DOLUS_CHECK_MSG(perft(a, 3) == perft(b, 3), f);
+        }
+        return true;
+    }});
+
+    // ================================================================ movegen
+    t.push_back({"movegen", "CAPTURES ∪ QUIETS == NON_EVASIONS (중복 없음)", [](std::string& msg) {
+        for (const auto& f : sample_fens()) {
+            Position pos;
+            StateInfo si;
+            pos.set(f, si);
+            if (pos.checkers())
+                continue;
+            std::multiset<Move> a, b;
+            for (const ExtMove& em : MoveList<CAPTURES>(pos)) a.insert(em.move);
+            for (const ExtMove& em : MoveList<QUIETS>(pos)) a.insert(em.move);
+            for (const ExtMove& em : MoveList<NON_EVASIONS>(pos)) b.insert(em.move);
+            DOLUS_CHECK_MSG(a == b, f);
+            DOLUS_CHECK_MSG(std::set<Move>(a.begin(), a.end()).size() == a.size(), f);
+            for (const ExtMove& em : MoveList<CAPTURES>(pos))
+                DOLUS_CHECK_MSG(is_capture(em.move) || promotion_type(em.move) == QUEEN, f);
+            for (const ExtMove& em : MoveList<QUIETS>(pos))
+                DOLUS_CHECK_MSG(!is_capture(em.move) || (is_promotion(em.move) && promotion_type(em.move) != QUEEN), f);
+        }
+        return true;
+    }});
+
+    t.push_back({"movegen", "체크 중: 합법 EVASIONS == LEGAL", [](std::string& msg) {
+        int checked = 0;
+        for (const auto& f : sample_fens()) {
+            Position pos;
+            StateInfo si;
+            pos.set(f, si);
+            if (!pos.checkers())
+                continue;
+            ++checked;
+            std::set<Move> ev, lg;
+            for (const ExtMove& em : MoveList<EVASIONS>(pos))
+                if (pos.is_legal(em.move)) ev.insert(em.move);
+            for (const ExtMove& em : MoveList<LEGAL>(pos)) lg.insert(em.move);
+            DOLUS_CHECK_MSG(ev == lg, f);
+        }
+        DOLUS_CHECK(checked > 0);
+        return true;
+    }});
+
+    t.push_back({"movegen", "QUIET_CHECKS ⊂ 체크 주는 조용한 수", [](std::string& msg) {
+        for (const auto& f : sample_fens()) {
+            Position pos;
+            StateInfo si;
+            pos.set(f, si);
+            if (pos.checkers())
+                continue;
+            std::set<Move> qc, expect;
+            for (const ExtMove& em : MoveList<QUIET_CHECKS>(pos)) qc.insert(em.move);
+            for (const ExtMove& em : MoveList<QUIETS>(pos))
+                if (!is_promotion(em.move) && pos.gives_check(em.move)) expect.insert(em.move);
+            DOLUS_CHECK_MSG(qc == expect, f);
+        }
+        return true;
+    }});
+
+    t.push_back({"movegen", "has_legal_move / count_legal 일치", [](std::string& msg) {
+        for (const auto& f : sample_fens()) {
+            Position pos;
+            StateInfo si;
+            pos.set(f, si);
+            DOLUS_CHECK_MSG(has_legal_move(pos) == (count_legal(pos) > 0), f);
+        }
+        return true;
+    }});
+
+    t.push_back({"movegen", "앙파상 특수 상황", [](std::string& msg) {
+        Position pos;
+        StateInfo si;
+        // 체크를 준 폰을 앙파상으로 잡아 체크 해소
+        pos.set("8/8/8/2k5/3Pp3/8/8/4K3 b - d3 0 1", si);
+        DOLUS_CHECK(pos.checkers());
+        DOLUS_CHECK(MoveList<LEGAL>(pos).contains(make_move(SQ_E4, SQ_D3, FLAG_EP)));
+        // 수평 핀: 앙파상 칸 자체가 설정되지 않는다
+        pos.set("4k3/8/8/K1pP3r/8/8/8/8 w - c6 0 1", si);
+        DOLUS_CHECK(pos.ep_square() == SQ_NONE);
+        DOLUS_CHECK(pos.fen() == "4k3/8/8/K1pP3r/8/8/8/8 w - - 0 1");
+        // 2칸 전진 후 잡을 폰이 없으면 앙파상 칸 없음 (해시 일관성)
+        pos.set(StartFEN, si);
+        StateInfo st;
+        pos.do_move(make_move(SQ_E2, SQ_E4, FLAG_DOUBLE_PUSH), st);
+        DOLUS_CHECK(pos.ep_square() == SQ_NONE);
+        return true;
+    }});
+
+    // ================================================================ rules
+    t.push_back({"rules", "기물 불충분", [](std::string& msg) {
+        auto insuff = [](const char* f) {
+            Position pos;
+            StateInfo si;
+            pos.set(f, si);
+            return pos.has_insufficient_material();
+        };
+        DOLUS_CHECK(insuff("8/8/8/8/8/8/8/K6k w - - 0 1"));        // KvK
+        DOLUS_CHECK(insuff("8/8/8/8/8/8/8/KN5k w - - 0 1"));       // KNvK
+        DOLUS_CHECK(insuff("8/8/8/8/8/8/8/KB5k w - - 0 1"));       // KBvK
+        DOLUS_CHECK(insuff("8/8/8/8/8/8/8/KB3b1k w - - 0 1"));     // 같은 색 비숍 (b1, f1)
+        DOLUS_CHECK(!insuff("8/8/8/8/8/8/8/KB2b2k w - - 0 1"));    // 다른 색 비숍
+        DOLUS_CHECK(!insuff("8/8/8/8/8/8/8/KN3n1k w - - 0 1"));    // KN v KN
+        DOLUS_CHECK(!insuff("8/8/8/8/8/8/P7/K6k w - - 0 1"));      // 폰
+        DOLUS_CHECK(!insuff("8/8/8/8/8/8/8/KR5k w - - 0 1"));      // 룩
+        return true;
+    }});
+
+    t.push_back({"rules", "50수 규칙 (체크메이트 우선)", [](std::string& msg) {
+        Position pos;
+        StateInfo si;
+        pos.set("8/8/8/8/8/8/R7/K6k w - - 100 80", si);
+        DOLUS_CHECK(pos.is_draw(0));
+        pos.set("8/8/8/8/8/8/R7/K6k w - - 99 80", si);
+        DOLUS_CHECK(!pos.is_draw(0));
+        pos.set("k7/1Q6/1K6/8/8/8/8/8 b - - 100 80", si);  // 체크메이트
+        DOLUS_CHECK(pos.checkers() && !has_legal_move(pos));
+        DOLUS_CHECK(!pos.is_draw(0));
+        return true;
+    }});
+
+    t.push_back({"rules", "3회 동형 / 탐색 내 반복", [](std::string& msg) {
+        Position pos;
+        std::vector<StateInfo> st(10);
+        pos.set(StartFEN, st[0]);
+        const Move seq[4] = {make_move(SQ_G1, SQ_F3, FLAG_QUIET), make_move(SQ_G8, SQ_F6, FLAG_QUIET),
+                             make_move(SQ_F3, SQ_G1, FLAG_QUIET), make_move(SQ_F6, SQ_G8, FLAG_QUIET)};
+        for (int i = 0; i < 8; ++i) {
+            pos.do_move(seq[i % 4], st[i + 1]);
+            if (i == 3) {
+                DOLUS_CHECK(!pos.is_threefold());  // 2회째
+                DOLUS_CHECK(pos.is_draw(5));       // 탐색 트리 안의 반복(루트에서 5 ply)
+                DOLUS_CHECK(!pos.is_draw(4));      // 반복 대상이 루트 이전이면 2회로는 무승부 아님
+            }
+        }
+        DOLUS_CHECK(pos.is_threefold());  // 3회째
+        DOLUS_CHECK(pos.is_draw(0));
+        return true;
+    }});
+
+    t.push_back({"rules", "스테일메이트 / 체크메이트 판정 재료", [](std::string& msg) {
+        Position pos;
+        StateInfo si;
+        pos.set("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", si);
+        DOLUS_CHECK(!pos.checkers() && !has_legal_move(pos));  // 스테일메이트
+        pos.set("k7/1Q6/1K6/8/8/8/8/8 b - - 0 1", si);
+        DOLUS_CHECK(pos.checkers() && !has_legal_move(pos));   // 체크메이트
+        return true;
+    }});
+
+    // ================================================================ notation
+    auto setp = [](Position& pos, StateInfo& si, const std::string& f) { return pos.set(f, si); };
+    (void)setp;
+
+    t.push_back({"notation", "SAN 왕복 (샘플 국면 전체 합법수)", [](std::string& msg) {
+        for (const std::string& f : sample_fens()) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK_MSG(pos.set(f, si), f);
+            for (const ExtMove& em : MoveList<LEGAL>(pos)) {
+                const std::string san = game::to_san(pos, em.move);
+                DOLUS_CHECK_MSG(game::from_san(pos, san) == em.move, f + " " + san);
+                DOLUS_CHECK_MSG(game::from_uci(pos, game::to_uci(em.move)) == em.move, f + " " + game::to_uci(em.move));
+                DOLUS_CHECK_MSG(pos.fen() == f, f);
+            }
+        }
+        return true;
+    }});
+
+    t.push_back({"notation", "SAN 모호성 해소·승진·체크 표기", [](std::string& msg) {
+        auto san_of = [](const std::string& f, const std::string& uci) {
+            StateInfo si;
+            Position pos;
+            if (!pos.set(f, si)) return std::string("<bad fen>");
+            const Move m = game::from_uci(pos, uci);
+            return m == MOVE_NONE ? std::string("<illegal>") : game::to_san(pos, m);
+        };
+        std::string s;
+        s = san_of("4k3/8/8/8/8/8/8/R4RK1 w - - 0 1", "a1d1");
+        DOLUS_CHECK_MSG(s == "Rad1", s);
+        s = san_of("4k3/8/8/8/8/8/8/R4RK1 w - - 0 1", "f1d1");
+        DOLUS_CHECK_MSG(s == "Rfd1", s);
+        s = san_of("4k3/8/8/R7/8/8/8/R5K1 w - - 0 1", "a1a2");
+        DOLUS_CHECK_MSG(s == "R1a2", s);
+        s = san_of("4k3/8/8/R7/8/8/8/R5K1 w - - 0 1", "a5a2");
+        DOLUS_CHECK_MSG(s == "R5a2", s);
+        s = san_of("4k3/1P6/8/8/8/8/8/6K1 w - - 0 1", "b7b8q");
+        DOLUS_CHECK_MSG(s == "b8=Q+", s);
+        s = san_of("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3", "e5d6");
+        DOLUS_CHECK_MSG(s == "exd6", s);
+        s = san_of("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1c1");
+        DOLUS_CHECK_MSG(s == "O-O-O", s);
+        s = san_of("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", "d1d8");
+        DOLUS_CHECK_MSG(s == "Rd8#", s);
+        // 입력 변형 허용
+        StateInfo si;
+        Position pos;
+        DOLUS_CHECK(pos.set("r3k2r/1P6/8/8/8/8/8/R3K2R w KQkq - 0 1", si));
+        DOLUS_CHECK(game::parse_move(pos, "0-0") == make_move(SQ_E1, SQ_G1, FLAG_KING_CASTLE));
+        DOLUS_CHECK(game::parse_move(pos, "O-O-O+") == make_move(SQ_E1, SQ_C1, FLAG_QUEEN_CASTLE));
+        DOLUS_CHECK(game::parse_move(pos, "bxa8=Q") == game::parse_move(pos, "b7a8q"));
+        DOLUS_CHECK(game::parse_move(pos, "bxa8Q!?") == game::parse_move(pos, "b7a8q"));
+        DOLUS_CHECK(game::parse_move(pos, "b8=n") == game::parse_move(pos, "b7b8n"));
+        DOLUS_CHECK(game::parse_move(pos, "b8=N") != MOVE_NONE);
+        DOLUS_CHECK(game::parse_move(pos, "Ke3") == MOVE_NONE);
+        DOLUS_CHECK(game::parse_move(pos, "zz") == MOVE_NONE);
+        return true;
+    }});
+
+    // ================================================================ game
+    t.push_back({"game", "바보 메이트: 종료·결과·PGN", [](std::string& msg) {
+        game::Game g;
+        DOLUS_CHECK(g.start(StartFEN));
+        for (const char* s : {"f3", "e5", "g4", "Qh4#"})
+            DOLUS_CHECK_MSG(g.play(game::parse_move(g.pos(), s)), s);
+        DOLUS_CHECK(g.over() && g.termination() == game::Termination::CHECKMATE);
+        DOLUS_CHECK(g.result_string() == "0-1");
+        const std::string pgn = g.pgn();
+        DOLUS_CHECK_MSG(pgn.find("1. f3 e5 2. g4 Qh4# 0-1") != std::string::npos, pgn);
+        DOLUS_CHECK_MSG(pgn.find("[FEN") == std::string::npos, pgn);
+        DOLUS_CHECK(!g.play(game::parse_move(g.pos(), "a3")));  // 종료 후 착수 불가
+        // 무르면 다시 진행 중
+        DOLUS_CHECK(g.undo(1) == 1 && !g.over());
+        DOLUS_CHECK(g.redo(1) == 1 && g.over());
+        return true;
+    }});
+
+    t.push_back({"game", "무승부 규칙 (스테일메이트·불충분·3회·50수)", [](std::string& msg) {
+        {
+            game::Game h;
+            DOLUS_CHECK(h.start("7k/8/8/5Q2/8/8/8/6K1 w - - 0 1"));
+            DOLUS_CHECK(h.play(game::parse_move(h.pos(), "Qf7")));
+            DOLUS_CHECK(h.termination() == game::Termination::STALEMATE && h.result_string() == "1/2-1/2");
+        }
+        {
+            game::Game g;
+            DOLUS_CHECK(g.start("7k/8/8/8/8/8/6q1/6K1 w - - 0 1"));
+            DOLUS_CHECK(g.play(game::parse_move(g.pos(), "Kxg2")));
+            DOLUS_CHECK(g.termination() == game::Termination::INSUFFICIENT);
+        }
+        {
+            game::Game g;
+            DOLUS_CHECK(g.start(StartFEN));
+            for (int i = 0; i < 2; ++i)
+                for (const char* s : {"Nf3", "Nf6", "Ng1", "Ng8"})
+                    DOLUS_CHECK_MSG(g.play(game::parse_move(g.pos(), s)), s);
+            DOLUS_CHECK_MSG(g.termination() == game::Termination::THREEFOLD, game::termination_name(g.termination()));
+            DOLUS_CHECK(g.undo(1) == 1 && !g.over());
+        }
+        {
+            game::Game g;
+            DOLUS_CHECK(g.start("7k/8/8/8/8/8/R7/6K1 w - - 99 80"));
+            DOLUS_CHECK(g.play(game::parse_move(g.pos(), "Ra3")));
+            DOLUS_CHECK_MSG(g.termination() == game::Termination::FIFTY_MOVES, game::termination_name(g.termination()));
+            game::Game m;  // 50수째 수가 메이트면 메이트 우선
+            DOLUS_CHECK(m.start("7k/8/6K1/8/8/8/8/R7 w - - 99 80"));
+            DOLUS_CHECK(m.play(game::parse_move(m.pos(), "Ra8#")));
+            DOLUS_CHECK(m.termination() == game::Termination::CHECKMATE);
+        }
+        return true;
+    }});
+
+    t.push_back({"game", "임의 FEN 시작 PGN 과 무르기/다시", [](std::string& msg) {
+        game::Game g;
+        DOLUS_CHECK(g.start("4k3/8/8/8/8/8/4P3/4K3 b - - 0 1"));
+        DOLUS_CHECK(g.play(game::parse_move(g.pos(), "Kd7")));
+        DOLUS_CHECK(g.play(game::parse_move(g.pos(), "e4")));
+        const std::string pgn = g.pgn();
+        DOLUS_CHECK_MSG(pgn.find("[FEN \"4k3/8/8/8/8/8/4P3/4K3 b - - 0 1\"]") != std::string::npos, pgn);
+        DOLUS_CHECK_MSG(pgn.find("1... Kd7 2. e4 *") != std::string::npos, pgn);
+        const std::string fen = g.pos().fen();
+        DOLUS_CHECK(g.undo(5) == 2 && g.pos().fen() == g.start_fen());
+        DOLUS_CHECK(g.redo(5) == 2 && g.pos().fen() == fen);
+        DOLUS_CHECK(g.key_history().size() == 3);
+        return true;
+    }});
+
+    // ================================================================ eval (HCE)
+    t.push_back({"eval", "HCE 색 대칭: hce(p) == -hce(flip(p))", [](std::string& msg) {
+        eval::PawnCache pc;
+        for (const std::string& f : sample_fens()) {
+            StateInfo sa, sb;
+            Position a, b;
+            DOLUS_CHECK_MSG(a.set(f, sa) && b.set(Position::flip_fen(f), sb), f);
+            const Value va = eval::evaluate_hce(a, pc), vb = eval::evaluate_hce(b, pc);
+            DOLUS_CHECK_MSG(va == -vb, f + " : " + std::to_string(va) + " vs " + std::to_string(vb));
+        }
+        return true;
+    }});
+
+    t.push_back({"eval", "HCE 분해 합 ≈ 총점, 폰 캐시 일관성", [](std::string& msg) {
+        eval::PawnCache cached, tiny(1);
+        for (const std::string& f : sample_fens()) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set(f, si));
+            eval::HceBreakdown bd;
+            const Value v = eval::evaluate_hce(pos, cached, &bd);
+            int sum = 0;
+            for (int c = 0; c < eval::CAT_NB; ++c) {
+                sum += bd.total[c];
+                DOLUS_CHECK_MSG(std::abs(bd.total[c] - (bd.white[c] - bd.black[c])) <= 2, f);  // 배수·테이퍼 반올림
+            }
+            DOLUS_CHECK_MSG(std::abs(sum - v) <= eval::CAT_NB, f + " sum " + std::to_string(sum) + " v " + std::to_string(v));
+            DOLUS_CHECK(bd.sum == v);
+            DOLUS_CHECK_MSG(eval::evaluate_hce(pos, cached) == v, f);  // 캐시 적중
+            DOLUS_CHECK_MSG(eval::evaluate_hce(pos, tiny) == v, f);    // 캐시 충돌
+        }
+        return true;
+    }});
+
+    t.push_back({"eval", "HCE 상식 검사", [](std::string& msg) {
+        eval::PawnCache pc;
+        auto ev = [&](const std::string& f) {
+            StateInfo si;
+            Position pos;
+            pos.set(f, si);
+            return eval::evaluate_hce(pos, pc);
+        };
+        const Value start = ev(StartFEN);
+        DOLUS_CHECK_MSG(std::abs(start) <= 30, std::to_string(start));
+        DOLUS_CHECK(ev("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1") > 600);  // 흑 퀸 없음
+        DOLUS_CHECK(ev("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/R1BQKBNR w KQkq - 0 1") < -150); // 백 나이트 없음
+        DOLUS_CHECK(ev("4k3/8/8/8/8/8/PPPP4/4K3 w - - 0 1") > 200);
+        DOLUS_CHECK(ev("4k3/P7/8/8/8/8/8/4K3 w - - 0 1") > ev("4k3/8/8/8/8/8/P7/4K3 w - - 0 1"));  // 진행 통과폰
+        return true;
+    }});
+
+    t.push_back({"eval", "NNUE 모드: 망 없으면 준비 안 됨, HCE/평가 차례 부호", [](std::string& msg) {
+        eval::EvalContext ctx;
+        std::string why;
+        ctx.mode = eval::EvalMode::NNUE;
+        DOLUS_CHECK(!eval::eval_ready(ctx, &why) && !why.empty());
+        ctx.mode = eval::EvalMode::HCE;
+        DOLUS_CHECK(eval::eval_ready(ctx));
+        StateInfo si;
+        Position pos;
+        DOLUS_CHECK(pos.set("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1", si));
+        DOLUS_CHECK(eval::evaluate_white(pos, ctx) > 0 && eval::evaluate_stm(pos, ctx) < 0);
+        return true;
+    }});
+
+    // ================================================================ search
+    auto run_search = [](const std::string& fen, search::SearchLimits lim) {
+        search::Engine e;
+        search::EngineOptions o = e.options();
+        o.eval_mode = eval::EvalMode::HCE;
+        o.hash_mb = 4;
+        e.set_options(o);
+        return e.go(fen, {}, lim);
+    };
+
+    t.push_back({"search", "메이트 탐지 (1수·2수, 색 반전 포함)", [run_search](std::string& msg) {
+        struct Case { const char* fen; const char* best; Value score; };
+        const Case cases[] = {
+            {"6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", "d1d8", mate_in(1)},
+            {"3r2k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1", "d8d1", mate_in(1)},
+            {"k7/8/2K5/8/8/8/8/7R w - - 0 1", nullptr, mate_in(3)},
+            {"7r/8/8/8/8/2k5/8/K7 b - - 0 1", nullptr, mate_in(3)},
+        };
+        for (const Case& c : cases) {
+            search::SearchLimits lim;
+            lim.depth = 6;
+            const search::SearchResult r = run_search(c.fen, lim);
+            DOLUS_CHECK_MSG(r.ok, r.error);
+            DOLUS_CHECK_MSG(r.score_stm == c.score, std::string(c.fen) + " score " + std::to_string(r.score_stm));
+            if (c.best) DOLUS_CHECK_MSG(game::to_uci(r.best) == c.best, std::string(c.fen) + " " + game::to_uci(r.best));
+            // 백 기준 점수 부호
+            const bool whiteToMove = std::string(c.fen).find(" w ") != std::string::npos;
+            DOLUS_CHECK(r.score_white == (whiteToMove ? r.score_stm : -r.score_stm));
+        }
+        return true;
+    }});
+
+    t.push_back({"search", "제한 준수 (깊이·노드) + 합법 최선수", [run_search](std::string& msg) {
+        for (const std::string& f : base_fens()) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set(f, si));
+            if (!has_legal_move(pos)) continue;
+            search::SearchLimits d;
+            d.depth = 3;
+            search::SearchResult r = run_search(f, d);
+            DOLUS_CHECK_MSG(r.ok && r.last.depth == 3, f + " depth " + std::to_string(r.last.depth));
+            DOLUS_CHECK_MSG(MoveList<LEGAL>(pos).contains(r.best), f);
+            search::SearchLimits n;
+            n.nodes = 5000;
+            r = run_search(f, n);
+            DOLUS_CHECK_MSG(r.ok && r.stats.nodes <= 5000, f + " nodes " + std::to_string(r.stats.nodes));
+            DOLUS_CHECK_MSG(MoveList<LEGAL>(pos).contains(r.best), f);
+        }
+        return true;
+    }});
+
+    t.push_back({"search", "둘 수 없는 루트·NNUE 미준비 거부·수순 재생", [](std::string& msg) {
+        search::Engine e;
+        search::EngineOptions o = e.options();
+        o.hash_mb = 4;
+        e.set_options(o);
+        search::SearchLimits lim;
+        lim.depth = 2;
+        search::SearchResult r = e.go(StartFEN, {}, lim);
+        DOLUS_CHECK(!r.ok && !r.error.empty());  // 기본 NNUE, 망 없음
+        o.eval_mode = eval::EvalMode::HCE;
+        e.set_options(o);
+        r = e.go("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", {}, lim);  // 스테일메이트
+        DOLUS_CHECK(r.best == MOVE_NONE);
+        r = e.go("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", {}, lim);   // 메이트당함
+        DOLUS_CHECK(r.best == MOVE_NONE && r.score_stm == -VALUE_MATE);
+        // 수순 재생: 바보 메이트 직전에서 Qh4# 찾기
+        StateInfo s0, s1, s2;
+        Position p;
+        p.set(StartFEN, s0);
+        std::vector<Move> mv;
+        for (const char* s : {"f3", "e5", "g4"}) {
+            const Move m = game::parse_move(p, s);
+            mv.push_back(m);
+            static std::deque<StateInfo> keep;
+            keep.emplace_back();
+            p.do_move(m, keep.back());
+        }
+        r = e.go(StartFEN, mv, lim);
+        DOLUS_CHECK_MSG(game::to_uci(r.best) == "d8h4" && r.score_stm == mate_in(1), game::to_uci(r.best));
+        return true;
+    }});
+
+    t.push_back({"search", "TT 메이트 점수 왕복", [](std::string& msg) {
+        for (int ply = 0; ply < 60; ply += 7)
+            for (Value v : {Value(0), Value(123), Value(-456), mate_in(5 + ply), mated_in(8 + ply)}) {
+                DOLUS_CHECK(search::value_from_tt(search::value_to_tt(v, ply), ply) == v);
+            }
+        return true;
+    }});
+
+    // ================================================================ perft (짧은 깊이)
+    t.push_back({"perft", "스위트 깊이 3까지", [](std::string& msg) {
+        std::ostringstream out;
+        const bool ok = run_perft_suite("data/perft_suite.epd", 3, out);
+        if (!ok) {
+            // 실행 위치가 src/ 등일 수 있음
+            std::ostringstream out2;
+            if (run_perft_suite("../data/perft_suite.epd", 3, out2))
+                return true;
+            msg = out.str();
+            return false;
+        }
+        return true;
+    }});
+
+    return t;
+}
+
+// group == "" 이면 전체. 반환값: 실패 수
+inline int run_unit_tests(const std::string& group, std::ostream& out) {
+    int pass = 0, fail = 0;
+    for (const TestCase& tc : all_tests()) {
+        if (!group.empty() && tc.group != group)
+            continue;
+        std::string msg;
+        util::Stopwatch sw;
+        const bool ok = tc.fn(msg);
+        out << (ok ? "[PASS] " : "[FAIL] ") << tc.group << " / " << tc.name << " (" << sw.elapsed_ms() << " ms)";
+        if (!ok) out << "\n       " << msg;
+        out << "\n";
+        (ok ? pass : fail)++;
+    }
+    out << "단위 테스트: " << pass << " 통과, " << fail << " 실패\n";
+    return fail;
+}
+
+}  // namespace dolus::test
