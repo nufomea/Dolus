@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Dolus — GitHub Actions 원격 학습 (.github/workflows/train.yml 이 부른다)
+#
+# 상태 보관: 릴리스 'train-state'  — state-<run>.tar.gz (체크포인트·설정·log·최근 데이터·best), active-run.txt
+# 결과 공개: 릴리스 'latest-net'   — <run>-best.nnue, <run>-log.csv, dolus.nnue (마지막으로 학습한 실행의 best)
+#
+# 사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra "k=v k=v"> <limit_sec>
+#       ci_train.sh continue <limit_sec>          (예약 실행: active-run.txt 의 실행을 이어서)
+set -euo pipefail
+
+STATE_TAG=train-state
+NET_TAG=latest-net
+THREADS=$(nproc)
+WORK=$(mktemp -d)
+
+ensure_release() {  # $1 태그, $2 설명
+    gh release view "$1" >/dev/null 2>&1 || gh release create "$1" --title "$1" --notes "$2" --latest=false
+}
+
+fetch_state() {  # $1 실행 이름 → runs/<run>/ 복원. 없으면 1
+    rm -f "$WORK/state.tar.gz"
+    gh release download "$STATE_TAG" -p "state-$1.tar.gz" -O "$WORK/state.tar.gz" 2>/dev/null || return 1
+    mkdir -p runs
+    tar -xzf "$WORK/state.tar.gz" -C runs
+}
+
+current_gen() {  # 체크포인트의 현재 세대 (train status 출력)
+    ./dolus3 train status "$1" | sed -n 's/^ *세대 \([0-9]*\),.*/\1/p' | head -1
+}
+
+target_gens() { sed -n 's/^max_gens *= *\([0-9]*\).*/\1/p' "runs/$1/config.cfg" | head -1; }
+window_gens() { sed -n 's/^window_gens *= *\([0-9]*\).*/\1/p' "runs/$1/config.cfg" | head -1; }
+
+save_state() {  # $1 실행 이름: 재개에 필요한 것만 묶어 올리고, 결과 망을 공개한다
+    local run=$1 dir=runs/$1 gen win keep f g
+    gen=$(current_gen "$run"); gen=${gen:-0}
+    win=$(window_gens "$run"); win=${win:-4}
+    keep=$(( gen - win ))   # 이 세대 미만 데이터는 다음 학습 창에 들어가지 않는다
+    for f in "$dir"/data/gen_*.bin; do
+        [ -e "$f" ] || continue
+        g=$(basename "$f" .bin); g=$((10#${g#gen_}))
+        [ "$g" -lt "$keep" ] && rm -f "$f"
+    done
+    for f in "$dir"/nets/gen_*.nnue; do   # 세대 망은 최근 3개만
+        [ -e "$f" ] || continue
+        g=$(basename "$f" .nnue); g=$((10#${g#gen_}))
+        [ "$g" -lt $(( gen - 3 )) ] && rm -f "$f"
+    done
+    tar -czf "$WORK/state-$run.tar.gz" -C runs "$run"
+    ensure_release "$STATE_TAG" "원격 학습 상태 (자동 관리, 직접 지우지 마세요)"
+    gh release upload "$STATE_TAG" "$WORK/state-$run.tar.gz" --clobber
+    ensure_release "$NET_TAG" "원격 학습 결과 망. dolus.nnue = 마지막으로 학습한 실행의 best"
+    cp "$dir/nets/best.nnue" "$WORK/$run-best.nnue"
+    cp "$dir/nets/best.nnue" "$WORK/dolus.nnue"
+    cp "$dir/log.csv" "$WORK/$run-log.csv" 2>/dev/null || true
+    gh release upload "$NET_TAG" "$WORK/$run-best.nnue" "$WORK/dolus.nnue" --clobber
+    [ -e "$WORK/$run-log.csv" ] && gh release upload "$NET_TAG" "$WORK/$run-log.csv" --clobber
+    echo "상태 저장: 세대 $gen, $(du -h "$WORK/state-$run.tar.gz" | cut -f1)"
+}
+
+set_active() {
+    echo "$1" > "$WORK/active-run.txt"
+    ensure_release "$STATE_TAG" "원격 학습 상태 (자동 관리, 직접 지우지 마세요)"
+    gh release upload "$STATE_TAG" "$WORK/active-run.txt" --clobber
+}
+
+train() {  # $1 실행 이름, $2 제한 초. 시간이 되면 stop 을 보내 진행 중인 게임·배치를 마치고 저장
+    local run=$1 limit=$2
+    ./dolus3 train start "$run" threads "$THREADS" workers "$THREADS" < <(sleep "$limit"; echo stop)
+}
+
+summary() {  # GitHub 실행 요약에 진행 상황
+    [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+    {
+        echo "### Dolus 학습: $1"
+        echo '```'
+        ./dolus3 train status "$1"
+        echo '```'
+        echo "결과 망: 릴리스 \`$NET_TAG\` 의 \`$1-best.nnue\` (또는 \`dolus.nnue\`)"
+    } >> "$GITHUB_STEP_SUMMARY"
+}
+
+cmd=${1:-}
+case "$cmd" in
+start)
+    run=$2 mode=$3 gens=$4 hidden=$5 from=${6:-} extra=${7:-} limit=$8
+    [[ "$gens" =~ ^[0-9]+$ ]] || { echo "목표 세대는 숫자: $gens"; exit 1; }
+    [[ -z "$from" || "$from" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "from 실행 이름 오류: $from"; exit 1; }
+    [[ "$run" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실행 이름은 영문·숫자·_·- 만: $run"; exit 1; }
+    if fetch_state "$run"; then
+        echo "이미 있는 실행 '$run' 을 이어서 학습합니다 (새로 시작하려면 다른 이름)."
+    else
+        fromArg=()
+        if [ -n "$from" ]; then
+            fetch_state "$from" || { echo "from 실행 '$from' 의 상태가 없습니다"; exit 1; }
+            fromArg=(from "runs/$from/nets/best.nnue")
+        fi
+        ./dolus3 train new "$run" "$mode" "${fromArg[@]}"
+        ./dolus3 train config "$run" hidden "$hidden"
+        ./dolus3 train config "$run" max_gens "$gens"
+        for kv in $extra; do ./dolus3 train config "$run" "${kv%%=*}" "${kv#*=}"; done
+    fi
+    [ "$gens" -gt 0 ] && ./dolus3 train config "$run" max_gens "$gens"
+    set_active "$run"
+    train "$run" "$limit" || true
+    save_state "$run"
+    summary "$run"
+    ;;
+continue)
+    limit=$2
+    gh release download "$STATE_TAG" -p active-run.txt -O "$WORK/active-run.txt" 2>/dev/null || { echo "진행 중인 실행 없음"; exit 0; }
+    run=$(tr -d '[:space:]' < "$WORK/active-run.txt")
+    [ -n "$run" ] || { echo "진행 중인 실행 없음"; exit 0; }
+    fetch_state "$run" || { echo "상태 파일 없음: $run"; exit 1; }
+    gen=$(current_gen "$run"); target=$(target_gens "$run")
+    if [ "${target:-0}" -gt 0 ] && [ "${gen:-0}" -ge "$target" ]; then
+        echo "실행 '$run' 은 목표 세대($target)에 도달했습니다. 새 실행은 Actions 에서 수동으로 시작하세요."
+        summary "$run"
+        exit 0
+    fi
+    train "$run" "$limit" || true
+    save_state "$run"
+    summary "$run"
+    ;;
+*)
+    echo "사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra> <limit_sec> | continue <limit_sec>"
+    exit 1
+    ;;
+esac

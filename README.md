@@ -46,6 +46,13 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 - 망: GUI 옵션 `EvalFile`에 `.nnue` 경로를 지정합니다(기본값은 `dolus.cfg`의 `net_path`). 망이 없으면 `info string` 경고 후 HCE로 둡니다.
 - Chess960은 GUI가 `UCI_Chess960`을 켜면 캐슬을 "킹 → 룩 칸"으로 주고받습니다.
 
+## 원격 학습 (GitHub Actions)
+- 저장소를 공개로 바꾸면(Settings → General → Change visibility) Actions를 무료로 씁니다.
+- 시작: Actions → `train` → Run workflow. 입력은 실행 이름, 모드(fast/deep), 목표 세대, 망 타입(128/256), 이어받을 실행(`from_run`, 그 실행의 best로 시작), 추가 설정(`키=값 …`).
+- 이후 6시간마다 예약 작업이 마지막으로 시작한 실행을 목표 세대까지 이어서 학습합니다(작업 하나당 약 5시간 학습 후 `stop`으로 저장).
+- 결과: Releases의 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`(가장 최근 best)가 올라갑니다. 이어하기 상태는 `train-state` 릴리스에 둡니다.
+- 스크립트: `tools/ci_train.sh`, 워크플로: `.github/workflows/train.yml`.
+
 ## 빌드
 - Cxxdroid: `src/main.cpp`를 열고 플래그 `-O3 -std=c++17 -pthread`로 실행합니다.
 - Linux/Colab: `make`(빌드), `make check`(문법/의존성 검사), `make debug`(새니타이저 빌드)

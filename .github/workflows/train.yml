@@ -1,0 +1,73 @@
+# Dolus 원격 학습 (GitHub Actions)
+#  - 수동 실행(Actions → train → Run workflow): 새 학습 실행을 시작하거나, 같은 이름이면 이어서 학습
+#  - 예약 실행(6시간마다): 마지막으로 시작한 실행(active-run.txt)을 목표 세대까지 이어서 학습
+#  - 한 번에 최대 약 5시간 학습 후 stop → 체크포인트 저장 → 릴리스 'train-state' 에 상태 보관
+#  - 결과 망: 릴리스 'latest-net' (<run>-best.nnue, <run>-log.csv, dolus.nnue)
+name: train
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_name:
+        description: "실행 이름 (영문·숫자·_·-). 이미 있으면 이어서 학습"
+        required: true
+        default: "fast1"
+      mode:
+        description: "모드"
+        type: choice
+        options: [fast, deep]
+        default: fast
+      max_gens:
+        description: "목표 세대 (0 = 무한)"
+        required: true
+        default: "200"
+      hidden:
+        description: "망 타입 (새 실행만)"
+        type: choice
+        options: ["128", "256"]
+        default: "128"
+      from_run:
+        description: "DEEP 시작 망: 이 실행의 best (비우면 무작위 초기화)"
+        required: false
+        default: ""
+      extra:
+        description: "추가 설정 (새 실행만, 'k=v k=v' 예: games_per_gen=500 lr=0.001)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "23 */6 * * *"
+
+permissions:
+  contents: write  # 릴리스에 상태·결과 망 올리기
+
+concurrency:
+  group: dolus-train
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TRAIN_LIMIT_SEC: "18000"  # 5시간 뒤 stop (빌드·상태 저장 여유를 남긴다)
+    steps:
+      - uses: actions/checkout@v4
+      - name: 빌드
+        run: make -j"$(nproc)"
+      - name: 단위 테스트 (학습 제외 빠른 묶음)
+        run: ./dolus3 test unit nnue
+      - name: 학습 시작
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          IN_RUN: ${{ inputs.run_name }}
+          IN_MODE: ${{ inputs.mode }}
+          IN_GENS: ${{ inputs.max_gens }}
+          IN_HIDDEN: ${{ inputs.hidden }}
+          IN_FROM: ${{ inputs.from_run }}
+          IN_EXTRA: ${{ inputs.extra }}
+        run: tools/ci_train.sh start "$IN_RUN" "$IN_MODE" "$IN_GENS" "$IN_HIDDEN" "$IN_FROM" "$IN_EXTRA" "$TRAIN_LIMIT_SEC"
+      - name: 학습 이어서
+        if: github.event_name == 'schedule'
+        run: tools/ci_train.sh continue "$TRAIN_LIMIT_SEC"
