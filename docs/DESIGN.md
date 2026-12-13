@@ -312,7 +312,7 @@ negamax(α, β, depth, ply, pvNode, cutNode):
 | aspiration, null_move, lmr, history, check_ext, qsearch | 켬 | (프리셋 `v1`은 모두 끔) |
 | rfp, lmp, futility | 켬 | `prune_rfp`, `prune_lmp`, `prune_futility` / `+rfp` … |
 | iir, see_prune | 끔 (SPRT 미판정) | `prune_iir`, `prune_see` / `+iir`, `+see` |
-| trap (함정 수 보정, §4.4) | 끔 (SPRT 결과에 따름) | `trap_adjust` / `+trap` |
+| trap (함정 수 보정, §4.4) | 끔 (SPRT 미판정) | `trap_adjust` / `+trap` |
 
   - 엔진 대국 프리셋: `v1`(M3 탐색), `v2`(가지치기 모두 끔), `v3`(현재 기본). 프리셋 뒤에 `+기법`/`-기법`을 붙여 비교합니다(예: `v3+trap`, `v2+rfp`).
 
@@ -499,7 +499,7 @@ d 12/19  -0.45 (흑 입장)  nodes 3,452,100  nps 412k  2.37s  hash 23.4%  tt 41
 
 - 통과 폰 추가: 연결 +30%, 경로가 빔 +20%, 보호 +15%, 엔드게임에서 킹 거리(아군 −2, 상대 +5 / 칸), 규칙의 사각형을 벗어난 폰 엔드게임 +300(eg).
 
-#### 5.1.4 교환 성향 (`hce_exchange`, 기본 끔)
+#### 5.1.4 교환 성향 (`hce_exchange`, 기본 끔: SPRT 미판정)
 - 의도: 유리하면 변수를 줄여 승리를 굳히도록 기물 교환을 유도하고 상대의 교환 제안을 거절하지 않게, 불리하면 변수를 남기도록 교환을 피하게 합니다.
 - 계산 (백 기준 cp, 카테고리 밖이라 배수 없음):
   ```
@@ -752,8 +752,8 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 | `random_margin`, `random_until_ply`, `random_candidates`, `random_mode`, `random_temp` | 0, 0, 4, uniform, 1 | 근사 최선수 랜덤 선택 |
 | `prune_rfp`, `prune_lmp`, `prune_futility` | true | 가지치기 (§4.2) |
 | `prune_iir`, `prune_see` | false | 가지치기 (SPRT 미판정) |
-| `trap_adjust` | (SPRT 결과) | 함정 수 보정, 탐색 루트 (§4.4) |
-| `hce_exchange` | (SPRT 결과) | HCE 교환 성향 (§5.1.4) |
+| `trap_adjust` | false (SPRT 미판정) | 함정 수 보정, 탐색 루트 (§4.4) |
+| `hce_exchange` | false (SPRT 미판정) | HCE 교환 성향 (§5.1.4) |
 
 ### 7.5 학습 명령 (`train …`)
 | 명령 | 기능 |
