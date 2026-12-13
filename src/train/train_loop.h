@@ -101,7 +101,10 @@ public:
         TrainConfig cfg;
         cfg.mode = mode;
         cfg.from = from;
-        if (mode == TrainMode::FAST) cfg.epochs = 1;  // 3.1: 같은 데이터 반복을 줄인다 (SPRT H1)
+        if (mode == TrainMode::FAST) {
+            cfg.epochs = 1;             // 3.1: 같은 데이터 반복을 줄인다 (SPRT H1)
+            cfg.gate_max_games = 2000;  // 깊이 1 게이트는 빨라서 작은 향상도 판정될 때까지 둔다 (DEEP 은 400)
+        }
         cfg.workers = std::max(1, int(std::thread::hardware_concurrency()) / 2);
         cfg.train_threads = cfg.workers;
         if (!cfg.save(dir + "/config.cfg")) {

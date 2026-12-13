@@ -94,7 +94,7 @@ struct TrainConfig {
     int anneal_gens = 0;
     bool record_hce = false;
     bool filter_check = true, filter_capture = true, adjudicate = true;
-    int gate_every = 2, gate_max_games = 400;  // 두 모드 공통. 게이트 탐색 제한은 자기대국과 같다
+    int gate_every = 2, gate_max_games = 400;  // 두 모드 공통 (새 FAST 실행은 최대 2000판). 게이트 탐색 제한은 자기대국과 같다
     double gate_elo0 = 0, gate_elo1 = 10;
 
     void to_kv(util::KvConfig& kv) const {
