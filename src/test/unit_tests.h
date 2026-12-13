@@ -1537,6 +1537,9 @@ inline std::vector<TestCase> all_tests() {
         train::TrainConfig d0, d1;
         DOLUS_CHECK(d1.set("dendrites", "0") && d1.set("out_buckets", "1") && d0.hash() == d1.hash());
         DOLUS_CHECK(d1.set("dendrites", "8") && d0.hash() != d1.hash());
+        train::TrainConfig q0;
+        q0.fast_quiet_only = false;  // 3.0 동작이면 해시에서 빠지고, 켜면 들어간다
+        DOLUS_CHECK(q0.hash() != d0.hash() && d0.fast_quiet_only);
         DOLUS_CHECK(!d1.set("out_buckets", "4") && !d1.set("dendrites", "9") && !d1.set("lr_schedule", "linear"));
         return true;
     }});

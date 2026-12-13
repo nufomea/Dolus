@@ -46,7 +46,7 @@ struct TrainConfig {
     int workers = 1;            // 자기대국 동시 게임 수 (결과에 영향 없음)
     int train_threads = 1;      // 학습 쓰레드 수 (결과에 영향 없음: 기울기 샤드 고정)
     int games_per_gen = 500;
-    int epochs = 2;
+    int epochs = 2;             // 새 FAST 실행은 1 (TrainRun::create, 3.1 SPRT H1), DEEP 은 2
     int window_gens = 4;
     int batch = 512;
     double lr = 1e-3;
@@ -80,7 +80,8 @@ struct TrainConfig {
     double fast_gamma = 0.99;
     double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
     double w_trap = 0.0;  // 함정 수 추세 항 (targets.h trap_trend). 0 = 끔 (기력 검증 전까지 기본 끔)
-    bool fast_quiet_only = false;  // 학습·검증에 조용한 샘플만 (SF_NOISY 없는 것). 데이터는 모두 기록된다
+    bool fast_quiet_only = true;   // 학습·검증에 조용한 샘플만 (SF_NOISY 없는 것). 데이터는 모두 기록된다.
+                                   // SPRT H1 (2 시드) 로 기본 켬. 이 키가 없는 이전 설정 파일은 끔으로 읽는다 (load)
     int quiet_margin = 60;         // 기록 시: |정적 재료 − 재료 QS| > margin 이면 시끄러운 샘플
 
     // ---- 모드 B (DEEP, §6.4)
@@ -269,6 +270,7 @@ struct TrainConfig {
             if (err) *err = "설정 파일을 읽을 수 없음: " + path;
             return false;
         }
+        if (!kv.has("fast_quiet_only")) fast_quiet_only = false;  // 3.1 이전 실행: 이전 동작 유지
         for (const auto& [k, v] : kv.items())
             if (!set(k, v, err)) {
                 if (err) *err = k + ": " + *err;
@@ -287,11 +289,13 @@ struct TrainConfig {
         util::KvConfig kv;
         to_kv(kv);
         static const char* ignore[] = {"workers", "train_threads", "ckpt_every_games", "ckpt_every_batches", "max_gens"};
-        // 3.1 에서 생긴 키: 기본값이면 해시에서 뺀다 (3.0 체크포인트 재개 시 헛된 '설정 바뀜' 알림 방지)
+        // 3.1 에서 생긴 키: 3.0 과 같은 동작인 값이면 해시에서 뺀다 (3.0 체크포인트 재개 시 헛된 '설정 바뀜' 알림 방지)
         static const char* added31[] = {"w_trap", "fast_quiet_only", "quiet_margin", "lr_schedule", "lr_min",
                                         "lr_cosine_gens", "out_buckets", "dendrites"};
         util::KvConfig def;
-        TrainConfig{}.to_kv(def);
+        TrainConfig legacy;
+        legacy.fast_quiet_only = false;  // 3.0 동작
+        legacy.to_kv(def);
         uint32_t h = 2166136261u;
         for (const auto& [k, v] : kv.items()) {
             bool skip = false;
