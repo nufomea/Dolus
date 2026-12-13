@@ -5,9 +5,9 @@
 //
 // 포함할 내용:
 //   - class TrainRun { create(name, mode, from); open(name); run(RunControl&) (체크포인트 있으면 재개)
-//   -   loop: selfplay → train → quantize/export → (DEEP: gate) → checkpoint → log.csv
-//   -   DEEP: 자기대국은 nets/best.nnue 로. gate_every 세대마다 새 망 vs best 게이트(Chess960 배치 + 8수 쌍, SPRT),
-//       H1 채택일 때만 best 교체. 불합격이어도 학습 가중치는 그대로 이어서 학습한다.
+//   -   loop: selfplay → train → quantize/export → (gate_every 세대마다 gate) → checkpoint → log.csv
+//   -   두 모드 모두: 자기대국은 nets/best.nnue 로. gate_every 세대마다 새 망 vs best 게이트(Chess960 배치 + 8수 쌍, SPRT,
+//       탐색 제한은 그 모드의 자기대국과 같음), H1 채택일 때만 best 교체. 불합격이어도 학습 가중치는 그대로 이어서 학습한다.
 //       게이트 쌍은 번호 순서대로 확정하고 판정도 그 순서로 내리므로 결과가 쓰레드 수와 무관하며 중단·재개된다.
 //   -   stop 요청 시 진행 중 게임/배치 완료 후 저장. RunControl::on_poll 로 status 출력 }
 //   - list_runs(), export_net(name, file), print_status(name)
@@ -165,16 +165,14 @@ public:
             st_ = TrainState{};
             st_.mode = uint32_t(cfg_.mode);
             st_.rng = util::Rng(cfg_.seed).save();
-            if (cfg_.mode == TrainMode::DEEP) {
-                // 시작 망(지정 망 또는 무작위 초기화)이 첫 best
-                if (!eval::save_network(*tr_.net.quantize(), best_path())) {
-                    out << "망 저장 실패: " << best_path() << "\n";
-                    return 1;
-                }
-                st_.best_net = best_path();
-                if (cfg_.from.empty())
-                    out << "주의: 모드 B 를 무작위 초기화 망으로 시작합니다 (보통은 모드 A 의 best.nnue 를 from 으로 지정).\n";
+            // 시작 망(지정 망 또는 무작위 초기화)이 첫 best
+            if (!eval::save_network(*tr_.net.quantize(), best_path())) {
+                out << "망 저장 실패: " << best_path() << "\n";
+                return 1;
             }
+            st_.best_net = best_path();
+            if (cfg_.mode == TrainMode::DEEP && cfg_.from.empty())
+                out << "주의: 모드 B 를 무작위 초기화 망으로 시작합니다 (보통은 모드 A 의 best.nnue 를 from 으로 지정).\n";
             if (!save()) {
                 out << "체크포인트 저장 실패\n";
                 return 1;
@@ -248,13 +246,9 @@ private:
             out << "데이터 파일을 열 수 없음: " << path << "\n";
             return false;
         }
-        std::shared_ptr<const eval::Network> net;
-        if (cfg_.mode == TrainMode::DEEP) {
-            net = best_network(out);
-            if (!net) return false;
-        } else {
-            net = std::shared_ptr<const eval::Network>(tr_.net.quantize());
-        }
+        // 자기대국은 best 로 (게이트를 통과한 망만 데이터를 만든다)
+        const std::shared_ptr<const eval::Network> net = best_network(out);
+        if (!net) return false;
         util::Stopwatch sw;
         double baseMs = st_.selfplay_ms;
         bool ioError = false;
@@ -369,15 +363,14 @@ private:
         st_.train_ms = baseMs + double(sw.elapsed_ms());
         const EvalStats vs = tr_.evaluate(cfg_, val, st_.gen, cfg_.train_threads);
         const double trainLoss = st_.loss_count ? st_.loss_sum / double(st_.loss_count) : 0.0;
-        // 내보내기: 세대 망. 모드 A 는 게이트 없이 최신 망이 best
+        // 내보내기: 세대 망. best 는 게이트를 통과할 때만 바뀐다
         auto qnet = tr_.net.quantize();
         const std::string np = net_path(st_.gen);
         const bool fast = cfg_.mode == TrainMode::FAST;
-        if (!eval::save_network(*qnet, np) || (fast && !eval::save_network(*qnet, best_path()))) {
+        if (!eval::save_network(*qnet, np)) {
             out << "망 저장 실패: " << np << "\n";
             return false;
         }
-        if (fast) st_.best_net = best_path();
         st_.val_loss = vs.loss;
         st_.val_mae = vs.mae_hce;
         st_.train_samples = int64_t(data.size());
@@ -391,7 +384,7 @@ private:
                               int(st_.train_ms / 1000), np.c_str());
             out << buf;
         }
-        const bool gateNow = !fast && cfg_.gate_every > 0 && (st_.gen + 1) % cfg_.gate_every == 0;
+        const bool gateNow = cfg_.gate_every > 0 && (st_.gen + 1) % cfg_.gate_every == 0;
         if (gateNow) {
             st_.phase = Phase::GATE;
             st_.gate_pairs = st_.gate_w = st_.gate_d = st_.gate_l = 0;
@@ -447,7 +440,20 @@ private:
         return bestNet_;
     }
 
-    // 게이트 엔진: NNUE 고정 망, 쓰레드 1, 랜덤 선택 끔 (결정적)
+    // 게이트 탐색 제한: 그 모드의 자기대국과 같다 (FAST: 깊이 1·fast_max_nodes, DEEP: deep_depth·deep_nodes)
+    search::SearchLimits gate_limits() const {
+        search::SearchLimits lim;
+        if (cfg_.mode == TrainMode::FAST) {
+            lim.depth = 1;
+            lim.nodes = uint64_t(cfg_.fast_max_nodes);
+        } else {
+            lim.depth = cfg_.deep_depth;
+            lim.nodes = uint64_t(cfg_.deep_nodes);
+        }
+        return lim;
+    }
+
+    // 게이트 엔진: NNUE 고정 망, 쓰레드 1, 랜덤 선택 끔 (결정적). 탐색 기법은 자기대국과 같다 (FAST 정지 탐색 설정 포함)
     std::unique_ptr<search::Engine> make_gate_engine(std::shared_ptr<const eval::Network> net) const {
         auto e = std::make_unique<search::Engine>();
         search::EngineOptions o = e->options();
@@ -456,6 +462,7 @@ private:
         o.eval_mode = eval::EvalMode::NNUE;
         o.keep_tt = false;
         o.random_seed = 1;
+        o.features.qsearch = cfg_.mode == TrainMode::FAST ? cfg_.fast_qsearch : true;
         o.selection.random_margin_cp = 0;
         e->set_options(o);
         e->set_fixed_network(std::move(net));
@@ -472,11 +479,10 @@ private:
         const int maxPairs = (cfg_.gate_max_games + 1) / 2;
         const uint64_t seed = mix_seed(cfg_.seed, 0x6A7E, uint64_t(st_.gen));
         auto decided = [&]() { return gate_sprt().decide() != 0 || st_.gate_pairs >= maxPairs; };
+        const search::SearchLimits lim = gate_limits();
         if (ctl.verbose && st_.gate_pairs == 0)
-            out << "  게이트: 새 망 vs best, 노드 " << cfg_.gate_nodes << ", SPRT(" << cfg_.gate_elo0 << ", " << cfg_.gate_elo1
-                << "), 최대 " << 2 * maxPairs << "판 (동시 " << cfg_.workers << ")\n";
-        search::SearchLimits lim;
-        lim.nodes = uint64_t(cfg_.gate_nodes);
+            out << "  게이트: 새 망 vs best, 깊이 " << lim.depth << "·노드 " << lim.nodes << " (자기대국과 같음), SPRT("
+                << cfg_.gate_elo0 << ", " << cfg_.gate_elo1 << "), 최대 " << 2 * maxPairs << "판 (동시 " << cfg_.workers << ")\n";
         const game::Adjudication adj = deep_adjudication(cfg_);
         struct PairResult { int w = 0, d = 0, l = 0; };
         std::mutex mtx;
@@ -582,7 +588,7 @@ private:
     TrainState st_;
     Trainer tr_;
     int64_t batchesPerEpoch_ = 0;
-    std::shared_ptr<const eval::Network> bestNet_;  // DEEP: 자기대국·게이트 상대 (best.nnue 캐시)
+    std::shared_ptr<const eval::Network> bestNet_;  // 자기대국·게이트 상대 (best.nnue 캐시)
 };
 
 // 진행 상황 한 줄

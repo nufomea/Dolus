@@ -94,7 +94,7 @@ struct TrainConfig {
     int anneal_gens = 0;
     bool record_hce = false;
     bool filter_check = true, filter_capture = true, adjudicate = true;
-    int gate_every = 2, gate_nodes = 5000, gate_max_games = 400;
+    int gate_every = 2, gate_max_games = 400;  // 두 모드 공통. 게이트 탐색 제한은 자기대국과 같다
     double gate_elo0 = 0, gate_elo1 = 10;
 
     void to_kv(util::KvConfig& kv) const {
@@ -157,7 +157,6 @@ struct TrainConfig {
         kv.set("filter_capture", filter_capture);
         kv.set("adjudicate", adjudicate);
         kv.set("gate_every", gate_every);
-        kv.set("gate_nodes", gate_nodes);
         kv.set("gate_max_games", gate_max_games);
         kv.set("gate_elo0", gate_elo0);
         kv.set("gate_elo1", gate_elo1);
@@ -242,7 +241,6 @@ struct TrainConfig {
             else if (k == "filter_capture") filter_capture = b();
             else if (k == "adjudicate") adjudicate = b();
             else if (k == "gate_every") gate_every = std::max(1, std::stoi(v));
-            else if (k == "gate_nodes") gate_nodes = std::max(1, std::stoi(v));
             else if (k == "gate_max_games") gate_max_games = std::max(2, std::stoi(v));
             else if (k == "gate_elo0") gate_elo0 = std::stod(v);
             else if (k == "gate_elo1") gate_elo1 = std::stod(v);

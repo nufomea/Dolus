@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <sstream>
 #include <functional>
 #include <iostream>
 #include <set>
@@ -1763,7 +1764,6 @@ inline std::vector<TestCase> all_tests() {
             cfg.ckpt_every_games = 2;
             cfg.ckpt_every_batches = 2;
             cfg.gate_every = 1;
-            cfg.gate_nodes = 600;
             cfg.gate_max_games = 12;
             cfg.gate_elo0 = elo0;
             cfg.gate_elo1 = elo1;
@@ -1857,7 +1857,7 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
-    t.push_back({"train", "모드 A 2세대: 중단→재개(쓰레드 수 변경 포함) == 중단 없는 실행 (비트 일치)", [](std::string& msg) {
+    t.push_back({"train", "모드 A 2세대 + 게이트: 중단→재개(쓰레드 수 변경, 게이트 중 포함) == 중단 없는 실행 (비트 일치)", [](std::string& msg) {
         auto setup = [](const std::string& name) {
             const std::string dir = train::run_dir(name);
             for (const char* f : {"/config.cfg", "/checkpoint.bin", "/checkpoint.prev.bin", "/log.csv", "/data/gen_00000.bin",
@@ -1874,6 +1874,8 @@ inline std::vector<TestCase> all_tests() {
             cfg.ckpt_every_games = 3;
             cfg.ckpt_every_batches = 2;
             cfg.seed = 77;
+            cfg.gate_every = 1;
+            cfg.gate_max_games = 10;
             return cfg.save(dir + "/config.cfg");
         };
         auto run = [](const std::string& name, int threads, const std::function<bool(const train::RunProgress&)>& stopIf) {
@@ -1896,14 +1898,26 @@ inline std::vector<TestCase> all_tests() {
         // B: 중단 지점 4곳 (자기대국 중, 학습 중, 다음 세대 자기대국 중, 다음 세대 학습 중), 쓰레드 수를 바꿔 가며 재개
         DOLUS_CHECK(run(".unit_runB", 3, [](const train::RunProgress& p) { return p.gen == 0 && p.phase == train::Phase::SELFPLAY && p.games >= 5; }) == 0);
         DOLUS_CHECK(run(".unit_runB", 2, [](const train::RunProgress& p) { return p.phase == train::Phase::TRAIN && p.batch >= 3; }) == 0);
+        DOLUS_CHECK(run(".unit_runB", 3, [](const train::RunProgress& p) { return p.gen == 0 && p.phase == train::Phase::GATE && p.gate_pairs >= 1; }) == 0);
         DOLUS_CHECK(run(".unit_runB", 4, [](const train::RunProgress& p) { return p.gen == 1 && p.games >= 4; }) == 0);
         DOLUS_CHECK(run(".unit_runB", 1, [](const train::RunProgress& p) { return p.gen == 1 && p.phase == train::Phase::TRAIN && p.epoch == 1 && p.batch >= 1; }) == 0);
         DOLUS_CHECK(run(".unit_runB", 3, nullptr) == 0);
         const std::string A = train::run_dir(".unit_runA"), B = train::run_dir(".unit_runB");
-        for (const char* f : {"/data/gen_00000.bin", "/data/gen_00001.bin", "/nets/gen_00000.nnue", "/nets/gen_00001.nnue"}) {
+        for (const char* f : {"/data/gen_00000.bin", "/data/gen_00001.bin", "/nets/gen_00000.nnue", "/nets/gen_00001.nnue", "/nets/best.nnue"}) {
             std::vector<uint8_t> x, y;
             DOLUS_CHECK_MSG(util::read_file(A + f, x) && util::read_file(B + f, y), f);
             DOLUS_CHECK_MSG(!x.empty() && x == y, std::string("다름: ") + f);
+        }
+        {   // 게이트 열(log.csv 13번째)이 두 실행에서 같고, 세대마다 게이트가 있었다
+            std::ifstream la(A + "/log.csv"), lb(B + "/log.csv");
+            std::string x, y;
+            int rows = 0;
+            while (std::getline(la, x) && std::getline(lb, y)) {
+                if (rows++ == 0) continue;
+                auto col = [](const std::string& l, int k) { std::stringstream ss(l); std::string c; for (int i = 0; i <= k; ++i) std::getline(ss, c, ','); return c; };
+                DOLUS_CHECK_MSG(col(x, 12) == col(y, 12) && (col(x, 12).rfind("pass", 0) == 0 || col(x, 12).rfind("fail", 0) == 0), x);
+            }
+            DOLUS_CHECK(rows == 3);
         }
         auto ta = std::make_unique<train::Trainer>(), tb = std::make_unique<train::Trainer>();
         train::TrainState sa, sb;
