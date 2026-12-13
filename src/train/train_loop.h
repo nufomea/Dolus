@@ -466,6 +466,7 @@ private:
         o.eval_mode = eval::EvalMode::NNUE;
         o.keep_tt = false;
         o.random_seed = 1;
+        o.features = search::SearchFeatures::v3();  // 자기대국과 같은 3.0 탐색 기법
         o.selection.random_margin_cp = 0;
         e->set_options(o);
         e->set_fixed_network(std::move(net));

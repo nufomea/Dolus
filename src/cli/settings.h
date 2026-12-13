@@ -27,6 +27,7 @@ namespace dolus::cli {
 
 // 사용자 설정 (dolus.cfg 에 저장)
 struct Settings {
+    static constexpr int SettingsRev = 2;  // 설정 파일 판 (2: 3.1, iir·see 기본 켬)
     search::EngineOptions engine;
     search::SearchLimits limits;   // 대국 기본 제한
     bool live_stats = true;
@@ -63,17 +64,20 @@ struct Settings {
         sel.temperature = kv.get_double("random_temp", sel.temperature);
         auto& f = engine.features;
         f.rfp = kv.get_bool("prune_rfp", f.rfp);
-        f.iir = kv.get_bool("prune_iir", f.iir);
         f.lmp = kv.get_bool("prune_lmp", f.lmp);
         f.futility = kv.get_bool("prune_futility", f.futility);
-        f.see_prune = kv.get_bool("prune_see", f.see_prune);
-        f.trap = kv.get_bool("trap_adjust", f.trap);
+        // 설정 판 2 (3.1): iir·see 기본 켬. 이전 파일은 그때 기본값(끔)을 그대로 저장했으므로 두 키를 무시하고 새 기본값을 쓴다
+        if (kv.get_int("settings_rev", 1) >= SettingsRev) {
+            f.iir = kv.get_bool("prune_iir", f.iir);
+            f.see_prune = kv.get_bool("prune_see", f.see_prune);
+        }
         engine.hce_exchange = kv.get_bool("hce_exchange", engine.hce_exchange);
         return true;
     }
 
     bool save() const {
         util::KvConfig kv;
+        kv.set("settings_rev", SettingsRev);
         kv.set("eval_mode", eval::eval_mode_name(engine.eval_mode));
         kv.set("hce_weight", engine.hce_weight);
         kv.set("threads", engine.threads);
@@ -98,7 +102,6 @@ struct Settings {
         kv.set("prune_lmp", f.lmp);
         kv.set("prune_futility", f.futility);
         kv.set("prune_see", f.see_prune);
-        kv.set("trap_adjust", f.trap);
         kv.set("hce_exchange", engine.hce_exchange);
         return kv.save(path, "Dolus 3.0 설정");
     }
@@ -135,7 +138,6 @@ struct Settings {
                 if (!engine.features.set_phase2(key.substr(6), value == "true" || value == "on" || value == "1"))
                     throw std::invalid_argument("prune_rfp|prune_iir|prune_lmp|prune_futility|prune_see");
             }
-            else if (key == "trap_adjust") engine.features.trap = value == "true" || value == "on" || value == "1";
             else if (key == "hce_exchange") engine.hce_exchange = value == "true" || value == "on" || value == "1";
             else throw std::invalid_argument("알 수 없는 키");
         } catch (const std::exception& e) {
@@ -170,7 +172,6 @@ struct Settings {
             << "prune_lmp      " << onoff(engine.features.lmp) << "\n"
             << "prune_futility " << onoff(engine.features.futility) << "\n"
             << "prune_see      " << onoff(engine.features.see_prune) << "\n"
-            << "trap_adjust    " << onoff(engine.features.trap) << "   (함정 수 보정: 깊이에 따른 루트 점수 추세)\n"
             << "hce_exchange   " << onoff(engine.hce_exchange) << "   (HCE 교환 성향: 재료 차 × 교환 진행도)\n";
     }
 };

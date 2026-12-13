@@ -55,6 +55,7 @@ inline std::unique_ptr<search::Engine> make_selfplay_engine(const TrainConfig& c
     o.eval_mode = eval::EvalMode::NNUE;  // 학습 엔진은 항상 nnue (설정으로 바꿀 수 없음)
     o.keep_tt = false;
     o.random_seed = 1;
+    o.features = search::SearchFeatures::v3();  // 학습 탐색은 3.0 기법으로 고정 (재현성; iir·see 는 대국 SPRT 로만 검증됨)
     o.features.qsearch = cfg.mode == TrainMode::FAST ? cfg.fast_qsearch : true;
     auto& sel = o.selection;
     if (cfg.mode == TrainMode::FAST) {

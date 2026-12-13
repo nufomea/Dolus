@@ -6,8 +6,8 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 - 기획서: [docs/DESIGN.md](docs/DESIGN.md)
 - 변경 기록: [docs/CHANGELOG.md](docs/CHANGELOG.md)
 - 현재 버전: **3.1**
-  - 탐색: PVS·Aspiration·NMP(검증)·LMR·히스토리·단계식 수 정렬·체크 연장, 가지치기(RFP·LMP·Futility), Lazy SMP, 근사 최선수 랜덤 선택, 함정 수 보정(선택)
-  - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON, 출력 버킷·수지상 가지 선택), HCE(9개 카테고리, 교환 성향 선택), hybrid
+  - 탐색: PVS·Aspiration·NMP(검증)·LMR·히스토리·단계식 수 정렬·체크 연장, 가지치기(RFP·LMP·Futility·IIR·SEE), Lazy SMP, 근사 최선수 랜덤 선택
+  - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON, 은닉 크기 망별 설정, 출력 버킷·수지상 가지(잔차 학습) 선택), HCE(9개 카테고리, 교환 성향 선택), hybrid
   - 학습(FAST): 조용한 샘플 위주 학습, 에폭 1 (3.1 SPRT로 기본 켬), 코사인 학습률 선택
   - 학습: 모드 A(FAST, 깊이 1 + HCE 정답), 모드 B(DEEP, 얕은 탐색 + 게이트 SPRT), 중단·재개 비트 일치, Chess960 시작 배치
   - 대국: 대화형 CLI(평가치는 둔 쪽 입장으로 표시), UCI(UCI_Chess960), 종료 시 수순 출력
@@ -34,7 +34,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ./dolus3 test match v2 v1 games 400 time 50 conc 4 sprt 0 10   # 탐색 v2 대 v1 SPRT
 ./dolus3 uci                      # UCI 모드 (GUI 엔진 등록 시 실행 파일만 지정하면 자동으로 UCI 로 동작)
 ./dolus3 test uci                 # UCI 자기 시험
-./dolus3 test match v3+trap v3 games 800 time 20 conc 4 adj on sprt 0 10  # 기법 SPRT (+rfp, +trap, +exch …)
+./dolus3 test match v4-see v4 games 800 time 20 conc 4 adj on sprt 0 10  # 기법 SPRT (+/-rfp, iir, see, exch …)
 ./dolus3 test perft 5             # 시작 포지션 perft
 ./dolus3 test divide 3 <FEN>      # 수별 perft
 ./dolus3                          # 대화형: help, test ..., quit

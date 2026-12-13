@@ -62,34 +62,37 @@ struct SearchFeatures {
     bool history = true;     // 버터플라이·캡처 히스토리, 카운터무브 (끄면 MVV-LVA + 킬러)
     bool check_ext = true;
     bool qsearch = true;     // 끄면 깊이 0 에서 정적 평가 (학습 FAST 모드 선택 사항)
-    // [Phase 2] (M10 실험, DESIGN §4.2). SPRT 를 통과한 것만 기본으로 켠다 (rfp, lmp, futility)
+    // [Phase 2] (M10 실험, DESIGN §4.2). SPRT 를 통과한 것만 기본으로 켠다 (rfp, lmp, futility; 3.1: iir, see)
     bool rfp = true;        // Reverse futility: !PV, depth ≤ 6, eval − 80·depth ≥ β → eval
-    bool iir = false;        // IIR: TT 수가 없고 depth ≥ 4 → depth − 1
+    bool iir = true;        // IIR: TT 수가 없고 depth ≥ 4 → depth − 1
     bool lmp = true;        // LMP: !PV, depth ≤ 8, 조용한 수 moveCount > 3 + depth² → 나머지 조용한 수 생략
     bool futility = true;   // Futility: depth ≤ 6, eval + 100 + 100·depth ≤ α 인 조용한(체크 아닌) 수 생략
-    bool see_prune = false;  // SEE 가지치기: depth ≤ 6, 조용한 수 SEE < −50·depth, 캡처 SEE < −100·depth 생략
-    // 함정 수 보정 (탐색 루트, search.h TrapCfg): 깊이에 따라 점수가 오르는 루트 수는 가점, 내리는 수는 감점
-    bool trap = false;
+    bool see_prune = true;  // SEE 가지치기: depth ≤ 6, 조용한 수 SEE < −50·depth, 캡처 SEE < −100·depth 생략
 
     static SearchFeatures v1() {
         SearchFeatures f{false, false, false, false, false};
-        f.rfp = f.lmp = f.futility = false;
+        f.rfp = f.iir = f.lmp = f.futility = f.see_prune = false;
         return f;
     }
     // M5~M9 의 탐색 (Phase 2 모두 끔): SPRT 비교용 프리셋 v2
     static SearchFeatures v2() {
         SearchFeatures f;
-        f.rfp = f.lmp = f.futility = false;
+        f.rfp = f.iir = f.lmp = f.futility = f.see_prune = false;
         return f;
     }
-    // 이름으로 스위치 켜기/끄기 (Phase 2: rfp, iir, lmp, futility, see; 함정 수 보정: trap). 모르는 이름이면 false
+    // 3.0 의 탐색 (iir·see 끔): 비교용 프리셋 v3
+    static SearchFeatures v3() {
+        SearchFeatures f;
+        f.iir = f.see_prune = false;
+        return f;
+    }
+    // 이름으로 스위치 켜기/끄기 (Phase 2: rfp, iir, lmp, futility, see). 모르는 이름이면 false
     bool set_phase2(const std::string& name, bool on) {
         if (name == "rfp") rfp = on;
         else if (name == "iir") iir = on;
         else if (name == "lmp") lmp = on;
         else if (name == "futility") futility = on;
         else if (name == "see") see_prune = on;
-        else if (name == "trap") trap = on;
         else return false;
         return true;
     }

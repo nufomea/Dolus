@@ -989,46 +989,16 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
-    t.push_back({"search", "함정 수 보정: 추세 → bonus (상한 처리·상한값·메이트 제외), 켜도 합법·결정적", [](std::string& msg) {
-        search::RootMove rm;
-        rm.trendVal.assign(8, 0);
-        rm.trendKind.assign(8, 0);
-        auto put = [&](int d, Value v, uint8_t k) { rm.trendVal[size_t(d)] = v; rm.trendKind[size_t(d)] = k; };
-        put(3, -40, 2); put(5, 0, 2);
-        DOLUS_CHECK(search::trap_bonus(rm, 6) == 20);           // 나빴다가 좋아짐: +40 × 50%
-        put(3, 60, 2);
-        DOLUS_CHECK(search::trap_bonus(rm, 6) == -30);          // 좋았다가 나빠짐: −60 × 50% (상한 30)
-        put(3, 60, 1);
-        DOLUS_CHECK(search::trap_bonus(rm, 6) == 0);            // 이전 값이 상한이면 오른 쪽만 인정
-        put(3, -400, 1);
-        DOLUS_CHECK(search::trap_bonus(rm, 6) == search::TrapCfg::Cap);
-        put(5, 0, 1);
-        DOLUS_CHECK(search::trap_bonus(rm, 6) == 0);            // 최근 값이 정확값이 아니면 0
-        put(5, mate_in(3), 2);
-        DOLUS_CHECK(search::trap_bonus(rm, 6) == 0);            // 메이트 제외
-        DOLUS_CHECK(search::trap_bonus(rm, 4) == 0);            // 최소 깊이 미만
-        // 실제 탐색: 켜도 합법수, 같은 설정이면 같은 결과
-        for (const std::string& f : base_fens()) {
-            StateInfo si;
-            Position pos;
-            DOLUS_CHECK(pos.set(f, si));
-            if (!has_legal_move(pos)) continue;
-            search::Move best[2];
-            for (int k = 0; k < 2; ++k) {
-                search::Engine e;
-                search::EngineOptions o = e.options();
-                o.eval_mode = eval::EvalMode::HCE;
-                o.hash_mb = 4;
-                o.features.trap = true;
-                e.set_options(o);
-                search::SearchLimits lim;
-                lim.depth = 8;
-                const search::SearchResult r = e.go(f, {}, lim);
-                DOLUS_CHECK_MSG(r.ok && MoveList<LEGAL>(pos).contains(r.best), f);
-                best[k] = r.best;
-            }
-            DOLUS_CHECK_MSG(best[0] == best[1], f);
-        }
+    t.push_back({"search", "기법 스위치 프리셋: 기본(v4) iir·see 켬, v3 = 3.0, v1·v2 Phase 2 끔, 이름 스위치", [](std::string& msg) {
+        const search::SearchFeatures d, v3 = search::SearchFeatures::v3(), v2 = search::SearchFeatures::v2(),
+                                     v1 = search::SearchFeatures::v1();
+        DOLUS_CHECK(d.rfp && d.iir && d.lmp && d.futility && d.see_prune);
+        DOLUS_CHECK(v3.rfp && !v3.iir && v3.lmp && v3.futility && !v3.see_prune);
+        for (const auto& f : {v2, v1}) DOLUS_CHECK(!f.rfp && !f.iir && !f.lmp && !f.futility && !f.see_prune);
+        DOLUS_CHECK(v2.null_move && v2.lmr && !v1.null_move && !v1.lmr);
+        search::SearchFeatures f = v3;
+        DOLUS_CHECK(f.set_phase2("iir", true) && f.set_phase2("see", true) && f.iir && f.see_prune);
+        DOLUS_CHECK(!f.set_phase2("trap", true) && !f.set_phase2("xyz", true));
         return true;
     }});
 
