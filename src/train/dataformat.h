@@ -4,7 +4,7 @@
 // 책임: 학습 샘플 포맷과 데이터 파일 입출력 (DESIGN §6.1).
 //
 // 포함할 내용:
-//   - struct PackedSample (40B, static_assert): occupancy, pieces[16], flags(stm·castling·ep·HCE 기록 여부), ep_file, rule50, result·search_score·hce·hce_prev_own 은 모두 그 포지션의 차례 기준, plies_to_end, ply
+//   - struct PackedSample (40B, static_assert): occupancy, pieces[16], flags(stm·castling·ep·HCE 기록 여부), ep_file, rule50, result·search_score·hce·hce_prev_own·trap 은 모두 그 포지션의 차례 기준, plies_to_end, ply
 //   - pack(const Position&, ...) / unpack(PackedSample, Position&, StateInfo&)
 //   - class DataWriter { open_append(path), append_game(samples), committed_count() }
 //   - read_samples(path, out) (꼬리 부분 무시), sample_count, sample_features(학습용 특징 직접 추출)
@@ -33,7 +33,7 @@ using namespace core;
 
 // 40바이트 학습 샘플. 파일에는 아래 순서의 리틀엔디언으로 기록한다(구조체 메모리를 그대로 쓰지 않음).
 // occupancy 8 | pieces 16 (니블×32, 점유 비트 순서) | flags 1 | ep_file 1 | rule50 1 | result 1 |
-// plies_to_end 2 | search_score 2 | hce 2 | hce_prev_own 2 | ply 2 | pad 2
+// plies_to_end 2 | search_score 2 | hce 2 | hce_prev_own 2 | ply 2 | trap 2
 // 점수·결과는 모두 그 포지션의 차례 기준이다.
 enum SampleFlags : uint8_t {
     SF_BLACK_TO_MOVE = 1,
@@ -54,6 +54,7 @@ struct PackedSample {
     int16_t hce = 0;
     int16_t hce_prev_own = 0;
     uint16_t ply = 0;
+    int16_t trap = 0;  // FAST: 같은 쪽 HCE 의 앞으로 두 번(s_{t+2}, s_{t+4}) 추세로 만든 함정 수 값 (targets.h trap_trend)
 
     static constexpr size_t BYTES = 40;
 
@@ -75,7 +76,7 @@ struct PackedSample {
         w.i16(hce);
         w.i16(hce_prev_own);
         w.u16(ply);
-        w.u16(0);
+        w.i16(trap);
         std::memcpy(out, w.data().data(), BYTES);
     }
     void read(const uint8_t* in) {
@@ -91,6 +92,7 @@ struct PackedSample {
         hce = r.i16();
         hce_prev_own = r.i16();
         ply = r.u16();
+        trap = r.i16();
     }
     bool operator==(const PackedSample& o) const {
         uint8_t a[BYTES], b[BYTES];
@@ -245,6 +247,18 @@ private:
 };
 
 // 파일 전체를 메모리로 읽는다 (덜 쓴 꼬리 레코드는 무시). limit >= 0 이면 앞의 limit 개만
+// 샘플 i 가 속한 게임 번호 (파일 안에서 0부터). 게임 안에서는 plies_to_end 가 계속 줄어들므로
+// 다음 샘플의 plies_to_end 가 같거나 커지면 새 게임이 시작된 것이다 (FAST·DEEP 모두, 필터로 빠진 수가 있어도 성립).
+inline std::vector<int32_t> game_index(const std::vector<PackedSample>& v) {
+    std::vector<int32_t> g(v.size());
+    int32_t cur = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i > 0 && v[i].plies_to_end >= v[i - 1].plies_to_end) ++cur;
+        g[i] = cur;
+    }
+    return g;
+}
+
 inline bool read_samples(const std::string& path, std::vector<PackedSample>& out, int64_t limit = -1) {
     std::vector<uint8_t> bytes;
     if (!util::read_file(path, bytes)) return false;

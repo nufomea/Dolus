@@ -32,6 +32,7 @@ struct HceBreakdown {
     Value white[CAT_NB] = {};  // 배수 적용 + tapered
     Value black[CAT_NB] = {};
     Value total[CAT_NB] = {};  // 백 − 흑
+    Value exchange = 0;        // 교환 성향 항 (백 기준, 꺼져 있으면 0)
     Value sum = 0;             // 최종 평가 (표시용, 백 기준)
     int phase = 0;             // 0(엔드게임) ~ 24(중반)
 };
@@ -535,9 +536,22 @@ inline Score scaled(Score s, double mul) { return Score(int(std::lround(s.mg * m
 
 }  // namespace hce_detail
 
+// 교환 성향 스위치 기본값 (SPRT 로 검증해 정한다; 엔진 옵션 hce_exchange 의 기본값)
+inline constexpr bool HceExchangeDefault = false;
+
+// 교환 성향 항 (백 기준 cp): clamp(D, ±cap) × (24 − phase)/24 × pct/100
+inline Value exchange_term(const Position& pos, const HceWeights& w, int phase) {
+    auto mat = [&](Color c) {
+        return pos.non_pawn_material(c) + PieceValue[PAWN] * pos.count(c, PAWN);
+    };
+    const int d = std::clamp(int(mat(WHITE) - mat(BLACK)), -w.exchangeCap, w.exchangeCap);
+    return Value(d * (24 - phase) * w.exchangePct / (24 * 100));
+}
+
 // 수작업 평가. 반환값은 차례 기준 centipawn. 내부 합산은 백−흑으로 한 뒤 마지막에 한 번 부호를 맞춘다.
+// exchange: 교환 성향 항을 더할지 (엔진은 EvalContext::exchange 로 넘긴다)
 inline Value evaluate_hce(const Position& pos, PawnCache& pawns, HceBreakdown* bd = nullptr,
-                          const HceWeights& w = g_hceWeights) {
+                          const HceWeights& w = g_hceWeights, bool exchange = HceExchangeDefault) {
     using namespace hce_detail;
     tables.init();
     EvalInfo ei;
@@ -589,8 +603,11 @@ inline Value evaluate_hce(const Position& pos, PawnCache& pawns, HceBreakdown* b
         }
     }
     Value v = taper(total, phase);
+    const Value ex = exchange ? exchange_term(pos, w, phase) : 0;
+    v += ex;
     v = std::clamp(v, Value(-MATE_IN_MAX_PLY + 1), Value(MATE_IN_MAX_PLY - 1));
     if (bd) {
+        bd->exchange = ex;
         bd->sum = v;
         bd->phase = phase;
     }

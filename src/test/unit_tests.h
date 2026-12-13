@@ -620,6 +620,41 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"eval", "HCE 교환 성향: 색 대칭, 앞선 쪽은 기물이 줄수록 가점, 스위치 끄면 0", [](std::string& msg) {
+        eval::PawnCache pc;
+        const eval::HceWeights& w = eval::g_hceWeights;
+        for (const std::string& f : sample_fens()) {
+            StateInfo sa, sb;
+            Position a, b;
+            DOLUS_CHECK_MSG(a.set(f, sa) && b.set(Position::flip_fen(f), sb), f);
+            const Value va = eval::evaluate_hce(a, pc, nullptr, w, true), vb = eval::evaluate_hce(b, pc, nullptr, w, true);
+            DOLUS_CHECK_MSG(va == vb, f + " : " + std::to_string(va) + " vs " + std::to_string(vb));
+        }
+        // 백이 룩 하나 앞섬: 퀸이 남아 있을 때보다 퀸을 교환한 뒤의 가점이 크고, 색을 바꾸면 부호만 바뀐다
+        auto term = [&](const char* fen) {
+            StateInfo si;
+            Position pos;
+            pos.set(fen, si);
+            eval::HceBreakdown bd;
+            eval::evaluate_hce(pos, pc, &bd, w, true);
+            return bd.exchange;
+        };
+        const Value withQ = term("3qk3/8/8/8/8/8/8/R2QK3 w - - 0 1");
+        const Value noQ = term("4k3/8/8/8/8/8/8/R3K3 w - - 0 1");
+        const Value blackUp = term("r3k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        DOLUS_CHECK_MSG(withQ > 0 && noQ > withQ && blackUp == -noQ,
+                        std::to_string(withQ) + " " + std::to_string(noQ) + " " + std::to_string(blackUp));
+        DOLUS_CHECK(noQ == Value(480 * 22 * w.exchangePct / 2400));  // D × (24 − phase)/24 × pct%
+        StateInfo si;
+        Position pos;
+        pos.set("4k3/8/8/8/8/8/8/R3K3 w - - 0 1", si);
+        eval::HceBreakdown bd;
+        DOLUS_CHECK(eval::evaluate_hce(pos, pc, &bd, w, true) - eval::evaluate_hce(pos, pc, nullptr, w, false) == noQ);
+        eval::evaluate_hce(pos, pc, &bd, w, false);
+        DOLUS_CHECK(bd.exchange == 0);
+        return true;
+    }});
+
     t.push_back({"eval", "HCE 분해 합 ≈ 총점, 폰 캐시 일관성", [](std::string& msg) {
         eval::PawnCache cached, tiny(1);
         for (const std::string& f : sample_fens()) {
@@ -950,6 +985,49 @@ inline std::vector<TestCase> all_tests() {
             if (c.best) DOLUS_CHECK_MSG(game::to_uci(r.best) == c.best, std::string(c.fen) + " " + game::to_uci(r.best));
             const bool whiteToMove = std::string(c.fen).find(" w ") != std::string::npos;
             DOLUS_CHECK(r.stm == (whiteToMove ? WHITE : BLACK));
+        }
+        return true;
+    }});
+
+    t.push_back({"search", "함정 수 보정: 추세 → bonus (상한 처리·상한값·메이트 제외), 켜도 합법·결정적", [](std::string& msg) {
+        search::RootMove rm;
+        rm.trendVal.assign(8, 0);
+        rm.trendKind.assign(8, 0);
+        auto put = [&](int d, Value v, uint8_t k) { rm.trendVal[size_t(d)] = v; rm.trendKind[size_t(d)] = k; };
+        put(3, -40, 2); put(5, 0, 2);
+        DOLUS_CHECK(search::trap_bonus(rm, 6) == 20);           // 나빴다가 좋아짐: +40 × 50%
+        put(3, 60, 2);
+        DOLUS_CHECK(search::trap_bonus(rm, 6) == -30);          // 좋았다가 나빠짐: −60 × 50% (상한 30)
+        put(3, 60, 1);
+        DOLUS_CHECK(search::trap_bonus(rm, 6) == 0);            // 이전 값이 상한이면 오른 쪽만 인정
+        put(3, -400, 1);
+        DOLUS_CHECK(search::trap_bonus(rm, 6) == search::TrapCfg::Cap);
+        put(5, 0, 1);
+        DOLUS_CHECK(search::trap_bonus(rm, 6) == 0);            // 최근 값이 정확값이 아니면 0
+        put(5, mate_in(3), 2);
+        DOLUS_CHECK(search::trap_bonus(rm, 6) == 0);            // 메이트 제외
+        DOLUS_CHECK(search::trap_bonus(rm, 4) == 0);            // 최소 깊이 미만
+        // 실제 탐색: 켜도 합법수, 같은 설정이면 같은 결과
+        for (const std::string& f : base_fens()) {
+            StateInfo si;
+            Position pos;
+            DOLUS_CHECK(pos.set(f, si));
+            if (!has_legal_move(pos)) continue;
+            search::Move best[2];
+            for (int k = 0; k < 2; ++k) {
+                search::Engine e;
+                search::EngineOptions o = e.options();
+                o.eval_mode = eval::EvalMode::HCE;
+                o.hash_mb = 4;
+                o.features.trap = true;
+                e.set_options(o);
+                search::SearchLimits lim;
+                lim.depth = 8;
+                const search::SearchResult r = e.go(f, {}, lim);
+                DOLUS_CHECK_MSG(r.ok && MoveList<LEGAL>(pos).contains(r.best), f);
+                best[k] = r.best;
+            }
+            DOLUS_CHECK_MSG(best[0] == best[1], f);
         }
         return true;
     }});
@@ -1397,7 +1475,7 @@ inline std::vector<TestCase> all_tests() {
         Position pos;
         DOLUS_CHECK(pos.set(base_fens()[1], si));
         std::vector<train::PackedSample> game(5, train::pack(pos));
-        for (int i = 0; i < 5; ++i) game[i].ply = uint16_t(i);
+        for (int i = 0; i < 5; ++i) { game[i].ply = uint16_t(i); game[i].plies_to_end = uint16_t(5 - i); }
         {
             train::DataWriter w;
             DOLUS_CHECK(w.open_append(path) && w.append_game(game) && w.append_game(game) && w.sync());
@@ -1411,6 +1489,10 @@ inline std::vector<TestCase> all_tests() {
         }
         std::vector<train::PackedSample> v;
         DOLUS_CHECK(train::read_samples(path, v) && v.size() == 10 && v[7].ply == 2);
+        {   // 게임 경계: 남은 수가 줄지 않으면 새 게임 (검증 세트를 게임 단위로 나눌 때 사용)
+            const auto gi = train::game_index(v);
+            DOLUS_CHECK(gi[0] == 0 && gi[4] == 0 && gi[5] == 1 && gi[9] == 1);
+        }
         DOLUS_CHECK(train::truncate_to(path, 5) && train::sample_count(path) == 5);
         DOLUS_CHECK(util::file_size(path) == 5 * 40);
         std::remove(path.c_str());
@@ -1466,6 +1548,16 @@ inline std::vector<TestCase> all_tests() {
         s.hce_prev_own = 50;
         const double expect = 1.0 * std::pow(0.99, 10) * 10 + 1.0 * 2.5 + 0.5 * 2.0;
         DOLUS_CHECK(std::abs(train::target_fast(s, cfg) - expect) < 1e-4);
+        // 함정 수 추세: 내려갔다 오르면 +, 올랐다 내려가면 −, 한 방향이면 0, 상한
+        DOLUS_CHECK(train::trap_trend(0, -80, 50) == 80 && train::trap_trend(0, -80, -20) == 60);
+        DOLUS_CHECK(train::trap_trend(0, 90, 10) == -80 && train::trap_trend(0, 50, 100) == 0);
+        DOLUS_CHECK(train::trap_trend(0, -900, 900) == train::TrapTrendCap);
+        s.trap = 120;
+        DOLUS_CHECK(std::abs(train::target_fast(s, cfg) - expect) < 1e-4);  // w_trap 기본 0
+        cfg.w_trap = 0.5;
+        DOLUS_CHECK(std::abs(train::target_fast(s, cfg) - (expect + 0.5 * 1.2)) < 1e-4);
+        cfg.w_trap = 0.0;
+        s.trap = 0;
         s.hce = 5000;
         DOLUS_CHECK(train::target_fast(s, cfg) == train::TARGET_CLIP);
         // 같은 데이터·시드 → 쓰레드 1 / 5 의 결과 가중치가 같다
@@ -1543,6 +1635,8 @@ inline std::vector<TestCase> all_tests() {
                 const auto& s = g1.samples[i];
                 DOLUS_CHECK(s.has_hce());
                 DOLUS_CHECK(s.hce_prev_own == (i >= 2 ? g1.samples[i - 2].hce : s.hce));
+                DOLUS_CHECK(s.trap == (i + 4 < g1.samples.size()
+                                           ? train::trap_trend(s.hce, g1.samples[i + 2].hce, g1.samples[i + 4].hce) : 0));
                 if (g1.result == game::GameResult::DRAW) DOLUS_CHECK(s.result == 0);
                 else DOLUS_CHECK(s.result == ((g1.result == game::GameResult::WHITE_WIN) == (s.stm() == WHITE) ? 1 : -1));
                 if (i) DOLUS_CHECK(s.stm() != g1.samples[i - 1].stm());

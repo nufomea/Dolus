@@ -67,6 +67,8 @@ struct Settings {
         f.lmp = kv.get_bool("prune_lmp", f.lmp);
         f.futility = kv.get_bool("prune_futility", f.futility);
         f.see_prune = kv.get_bool("prune_see", f.see_prune);
+        f.trap = kv.get_bool("trap_adjust", f.trap);
+        engine.hce_exchange = kv.get_bool("hce_exchange", engine.hce_exchange);
         return true;
     }
 
@@ -96,6 +98,8 @@ struct Settings {
         kv.set("prune_lmp", f.lmp);
         kv.set("prune_futility", f.futility);
         kv.set("prune_see", f.see_prune);
+        kv.set("trap_adjust", f.trap);
+        kv.set("hce_exchange", engine.hce_exchange);
         return kv.save(path, "Dolus 3.0 설정");
     }
 
@@ -131,6 +135,8 @@ struct Settings {
                 if (!engine.features.set_phase2(key.substr(6), value == "true" || value == "on" || value == "1"))
                     throw std::invalid_argument("prune_rfp|prune_iir|prune_lmp|prune_futility|prune_see");
             }
+            else if (key == "trap_adjust") engine.features.trap = value == "true" || value == "on" || value == "1";
+            else if (key == "hce_exchange") engine.hce_exchange = value == "true" || value == "on" || value == "1";
             else throw std::invalid_argument("알 수 없는 키");
         } catch (const std::exception& e) {
             if (err) *err = e.what();
@@ -163,7 +169,9 @@ struct Settings {
             << "prune_iir      " << onoff(engine.features.iir) << "\n"
             << "prune_lmp      " << onoff(engine.features.lmp) << "\n"
             << "prune_futility " << onoff(engine.features.futility) << "\n"
-            << "prune_see      " << onoff(engine.features.see_prune) << "\n";
+            << "prune_see      " << onoff(engine.features.see_prune) << "\n"
+            << "trap_adjust    " << onoff(engine.features.trap) << "   (함정 수 보정: 깊이에 따른 루트 점수 추세)\n"
+            << "hce_exchange   " << onoff(engine.hce_exchange) << "   (HCE 교환 성향: 재료 차 × 교환 진행도)\n";
     }
 };
 

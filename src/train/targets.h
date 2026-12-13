@@ -4,7 +4,8 @@
 // 책임: 모드별 학습 타깃 계산 (단위 cp/100, 차례 기준).
 //
 // 포함할 내용:
-//   - float target_fast(const PackedSample&, const FastCfg&) : w_res·γ^n·R + w_hce·hce/100 + w_imp·(hce - hce_prev_own)/100
+//   - float target_fast(const PackedSample&, const FastCfg&) : w_res·γ^n·R + w_hce·hce/100 + w_imp·(hce - hce_prev_own)/100 + w_trap·trap/100
+//   - int trap_trend(h0, h2, h4) : 같은 쪽 HCE 가 내려갔다가 오르면 +, 올랐다가 내려가면 − (함정 수 보정)
 //   - float target_deep(const PackedSample&, const DeepCfg&, int gen) : (1-λ-h)·S + λ·γ^n·R·0.4 + h·hce/100, h는 선택(기본 0 → (1-λ)·S + λ·G), h0>0이면 anneal_gens에 따라 감소 또는 고정
 //   - (DEEP 필터: 체크 중/캡처 최선수는 자기대국 기록 단계에서 거른다)
 //   - clip ±20
@@ -28,13 +29,26 @@ constexpr float TARGET_CLIP = 20.0f;  // ±2000cp
 
 inline float clip_target(float t) { return std::max(-TARGET_CLIP, std::min(TARGET_CLIP, t)); }
 
-// 모드 A (FAST): w_res·γ^n·R + w_hce·hce/100 + w_imp·(hce − hce_prev_own)/100,  R = ±10 / 0 (차례 기준)
+// 함정 수 추세 (cp, 차례 기준). h0 = hce(s_t), h2 = hce(s_{t+2}), h4 = hce(s_{t+4}) — 모두 s_t 의 차례 쪽 관점.
+//   내려갔다가 오름 (h2 < h0, h4 > h2): +min(h0 − h2, h4 − h2)   → s_t 에서 둔 쪽이 함정을 판 것 (가점)
+//   올랐다가 내려감 (h2 > h0, h4 < h2): −min(h2 − h0, h2 − h4)   → 상대 함정에 걸려든 것 (감점)
+//   그 밖 0. ±TrapTrendCap 으로 자른다. 상대 차례 샘플은 자기 관점의 h 로 따로 계산되므로 부호가 자연히 반대가 된다.
+constexpr int TrapTrendCap = 300;
+inline int trap_trend(int h0, int h2, int h4) {
+    int t = 0;
+    if (h2 < h0 && h4 > h2) t = std::min(h0 - h2, h4 - h2);
+    else if (h2 > h0 && h4 < h2) t = -std::min(h2 - h0, h2 - h4);
+    return std::clamp(t, -TrapTrendCap, TrapTrendCap);
+}
+
+// 모드 A (FAST): w_res·γ^n·R + w_hce·hce/100 + w_imp·(hce − hce_prev_own)/100 + w_trap·trap/100,  R = ±10 / 0 (차례 기준)
 inline float target_fast(const PackedSample& s, const TrainConfig& c) {
     const double R = 10.0 * s.result;
     const double G = std::pow(c.fast_gamma, double(s.plies_to_end)) * R;
     const double H = s.hce / 100.0;
     const double I = (s.hce - s.hce_prev_own) / 100.0;
-    return clip_target(float(c.w_res * G + c.w_hce * H + c.w_imp * I));
+    const double T = s.trap / 100.0;
+    return clip_target(float(c.w_res * G + c.w_hce * H + c.w_imp * I + c.w_trap * T));
 }
 
 // 모드 B (DEEP): (1−λ−h)·S + λ·G + h·H.  G = γ^n·R(±1)·4,  S = clip(score, ±2000)/100

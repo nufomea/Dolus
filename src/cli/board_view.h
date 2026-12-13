@@ -5,7 +5,7 @@
 //
 // 포함할 내용:
 //   - void print_board(std::ostream&, const Position&, bool flipped, Move lastMove)
-//   - 평가 막대(백 기준) 표시, 기물 기호(영문자)
+//   - 평가 막대(호출자가 넘긴 관점; 대국 화면은 둔 쪽 입장) 표시, 기물 기호(영문자)
 //
 // 사용처: cli/play_session.h
 // 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::cli, 상대 경로 include.
@@ -56,9 +56,9 @@ inline void print_board(std::ostream& out, const Position& pos, bool flipped, Mo
     out << "\n";
 }
 
-// 백 기준 평가 막대: [#####|.....]  (+1.20)
-inline std::string eval_bar(Value white, int width = 20) {
-    const double clipped = std::clamp(white / 100.0, -5.0, 5.0);
+// 평가 막대: [#####.....] — 넘긴 관점에서 유리할수록 # 가 많다 (±5폰에서 포화)
+inline std::string eval_bar(Value v, int width = 20) {
+    const double clipped = std::clamp(v / 100.0, -5.0, 5.0);
     const int filled = int((clipped + 5.0) / 10.0 * width + 0.5);
     std::string bar = "[";
     for (int i = 0; i < width; ++i) bar += i < filled ? '#' : '.';

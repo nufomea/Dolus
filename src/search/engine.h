@@ -40,7 +40,7 @@ public:
     void set_options(const EngineOptions& o) {
         const bool resize = o.hash_mb != opt_.hash_mb;
         const bool evalChanged = o.eval_mode != opt_.eval_mode || o.hce_weight != opt_.hce_weight
-                              || o.hce_weights != opt_.hce_weights;
+                              || o.hce_weights != opt_.hce_weights || o.hce_exchange != opt_.hce_exchange;
         const bool reseed = o.random_seed != opt_.random_seed;
         opt_ = o;
         if (resize) tt_.resize(opt_.hash_mb);
@@ -100,6 +100,7 @@ private:
             ctx.mode = opt_.eval_mode;
             ctx.hce_weight = opt_.hce_weight;
             ctx.weights = opt_.hce_weights ? opt_.hce_weights.get() : &eval::g_hceWeights;
+            ctx.exchange = opt_.hce_exchange;
             w.set_features(opt_.features);
             if (fixedNet_) ctx.set_fixed_network(fixedNet_);
             else if (ctx.fixedNet) ctx.set_fixed_network(nullptr);

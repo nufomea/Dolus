@@ -112,7 +112,7 @@ private:
 
     void send_id() {
         std::ostringstream o;
-        o << "id name Dolus 3.0\n"
+        o << "id name Dolus 3.1\n"
           << "id author Dolus team\n"
           << "option name Hash type spin default " << opt_.hash_mb << " min 1 max 4096\n"
           << "option name Threads type spin default " << opt_.threads << " min 1 max 256\n"

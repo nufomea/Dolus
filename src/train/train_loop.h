@@ -297,7 +297,9 @@ private:
         return true;
     }
 
-    // 학습 데이터: 최근 window_gens 세대. 최신 세대의 val_every 번째마다 검증 세트로 뺀다
+    // 학습 데이터: 최근 window_gens 세대. 검증 세트는 "게임 단위"로 뺀다: 최신 세대의 val_every 번째 게임마다 하나.
+    // (같은 게임의 포지션은 결과·평가가 강하게 얽혀 있어서, 포지션 단위로 나누면 검증 손실이 암기 정도를 따라간다.)
+    // 이전 세대에서도 같은 번호의 게임은 학습에서 뺀다(고정 홀드아웃).
     void load_window(std::vector<PackedSample>& train, std::vector<PackedSample>& val) const {
         train.clear();
         val.clear();
@@ -305,12 +307,11 @@ private:
         for (int g = g0; g <= st_.gen; ++g) {
             std::vector<PackedSample> v;
             read_samples(data_path(g), v, g == st_.gen ? st_.committed_samples : -1);
-            if (g == st_.gen) {
-                for (size_t i = 0; i < v.size(); ++i)
-                    (int64_t(i) % cfg_.val_every == cfg_.val_every - 1 ? val : train).push_back(v[i]);
-            } else {
-                for (size_t i = 0; i < v.size(); ++i)
-                    if (int64_t(i) % cfg_.val_every != cfg_.val_every - 1) train.push_back(v[i]);
+            const std::vector<int32_t> gi = game_index(v);
+            for (size_t i = 0; i < v.size(); ++i) {
+                const bool held = gi[i] % cfg_.val_every == cfg_.val_every - 1;
+                if (!held) train.push_back(v[i]);
+                else if (g == st_.gen) val.push_back(v[i]);
             }
         }
     }

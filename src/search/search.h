@@ -41,18 +41,48 @@ using namespace core;
 
 struct RootMove {
     Move move = MOVE_NONE;
-    Value score = -VALUE_INF;
+    Value score = -VALUE_INF;      // 정렬·비교용 (함정 수 보정 bonus 포함)
     Value prevScore = -VALUE_INF;
+    Value raw = -VALUE_INF;        // 보고용 (bonus 뺀 탐색 점수)
+    Value prevRaw = -VALUE_INF;
+    Value bonus = 0;               // 이번 반복의 함정 수 보정 (TrapCfg)
     uint64_t nodes = 0;
     std::vector<Move> pv;
+    // 함정 수 보정용 깊이별 기록: trendVal[d] = 깊이 d 에서의 탐색 점수(bonus 제외), trendKind[d] = 0 없음, 1 상한, 2 정확
+    std::vector<Value> trendVal;
+    std::vector<uint8_t> trendKind;
+    Value lastVal = 0;             // 이번 root_search 에서 나온 값과 종류 (반복 완료 시 trend 에 기록)
+    uint8_t lastKind = 0;
 };
+
+// 함정 수 보정 (탐색 루트, SearchFeatures::trap). 깊이 d 반복을 시작할 때 각 루트 수에
+//   t = v(d−1) − v(d−3)   (같은 홀짝 깊이끼리 비교; v(d−1) 은 정확값이어야 하고, v(d−3) 이 상한이면 t = max(0, t))
+//   bonus = clamp(t × pct / 100, ±cap)
+// 을 주고, 그 수를 창 (α − bonus, β − bonus) 로 탐색해 bonus 를 더한 값으로 비교한다(수마다 고정 오프셋이라 α-β 가 그대로 성립).
+// 얕을 때 나빠 보이다가 깊을수록 좋아지는 수(상대가 걸려드는 함정)는 가점, 반대(내가 걸려드는 함정)는 감점.
+// 보고 점수(UCI·CLI·결과)는 bonus 를 뺀 원래 탐색 점수다. 메이트 점수에는 적용하지 않는다.
+struct TrapCfg {
+    static constexpr int MinDepth = 5, Pct = 50, Cap = 30;
+};
+
+// 함정 수 보정값 (TrapCfg 참고). 기록이 모자라거나 메이트 점수면 0
+inline Value trap_bonus(const RootMove& rm, int depth) {
+    const int a = depth - 1, b = depth - 3;
+    if (depth < TrapCfg::MinDepth || int(rm.trendKind.size()) <= a) return 0;
+    if (rm.trendKind[size_t(a)] != 2 || rm.trendKind[size_t(b)] == 0) return 0;
+    const Value va = rm.trendVal[size_t(a)], vb = rm.trendVal[size_t(b)];
+    if (std::abs(va) >= MATE_IN_MAX_PLY || std::abs(vb) >= MATE_IN_MAX_PLY) return 0;
+    int t = va - vb;
+    if (rm.trendKind[size_t(b)] == 1) t = std::max(0, t);
+    return Value(std::clamp(t * TrapCfg::Pct / 100, -TrapCfg::Cap, TrapCfg::Cap));
+}
 
 struct SearchResult {
     bool ok = true;
     std::string error;
     Move best = MOVE_NONE;
     Move ponder = MOVE_NONE;
-    Value score_stm = 0;  // 차례 기준 (표시할 때만 stats.h 의 white_view 로 변환)
+    Value score_stm = 0;  // 차례 기준 (CLI 도 이 관점 그대로 "백/흑 입장"으로 표시)
     Color stm = WHITE;
     IterationInfo last;
     SearchStats stats;
@@ -174,7 +204,7 @@ public:
         const RootMove& best = rootMoves_[0];
         res.best = best.move;
         res.ponder = best.pv.size() > 1 ? best.pv[1] : MOVE_NONE;
-        res.score_stm = best.score == -VALUE_INF ? best.prevScore : best.score;
+        res.score_stm = best.raw == -VALUE_INF ? best.prevRaw : best.raw;
         if (res.score_stm == -VALUE_INF) res.score_stm = 0;
         stats_.nodes = nodes();
         stats_.time_ms = sw_.elapsed_ms();
@@ -270,7 +300,9 @@ private:
             const Move prevBestMove = rootMoves_[0].move;
             for (RootMove& rm : rootMoves_) {
                 rm.prevScore = rm.score;
+                rm.prevRaw = rm.raw;
                 rm.nodes = 0;
+                rm.bonus = feat_.trap ? trap_bonus(rm, depth) : 0;
             }
             const Value prevBest = rootMoves_[0].prevScore;
 
@@ -282,7 +314,7 @@ private:
 
             Value v = 0;
             while (true) {
-                for (RootMove& rm : rootMoves_) rm.score = -VALUE_INF;
+                for (RootMove& rm : rootMoves_) rm.score = rm.raw = -VALUE_INF;
                 v = root_search(alpha, beta, depth);
                 if (stopped()) break;
                 if (v <= alpha && alpha > -VALUE_INF) {         // fail low: 아래쪽을 넓힌다
@@ -304,15 +336,22 @@ private:
                                            [](const RootMove& a, const RootMove& b) { return a.score < b.score; });
                 if (haveCompleted && it->score != -VALUE_INF && it->score > prevBest) {
                     std::rotate(rootMoves_.begin(), it, it + 1);
-                    const Value sc = rootMoves_[0].score;
-                    for (RootMove& rm : rootMoves_) rm.score = rm.prevScore;
+                    const Value sc = rootMoves_[0].score, rw = rootMoves_[0].raw;
+                    for (RootMove& rm : rootMoves_) {
+                        rm.score = rm.prevScore;
+                        rm.raw = rm.prevRaw;
+                    }
                     rootMoves_[0].score = sc;
+                    rootMoves_[0].raw = rw;
                 } else {
                     auto pb = std::find_if(rootMoves_.begin(), rootMoves_.end(),
                                            [&](const RootMove& r) { return r.move == prevBestMove; });
                     std::rotate(rootMoves_.begin(), pb, pb + 1);
-                    for (RootMove& rm : rootMoves_) rm.score = rm.prevScore;
-                    if (!haveCompleted) rootMoves_[0].score = 0;  // 깊이 1 도 못 끝냄: 정렬된 첫 수
+                    for (RootMove& rm : rootMoves_) {
+                        rm.score = rm.prevScore;
+                        rm.raw = rm.prevRaw;
+                    }
+                    if (!haveCompleted) rootMoves_[0].score = rootMoves_[0].raw = 0;  // 깊이 1 도 못 끝냄: 정렬된 첫 수
                 }
                 break;
             }
@@ -323,13 +362,22 @@ private:
             });
             haveCompleted = true;
             completedDepth_ = depth;
+            if (feat_.trap)
+                for (RootMove& rm : rootMoves_) {
+                    if (rm.trendVal.size() <= size_t(depth)) {
+                        rm.trendVal.resize(size_t(depth) + 1, 0);
+                        rm.trendKind.resize(size_t(depth) + 1, 0);
+                    }
+                    rm.trendVal[size_t(depth)] = rm.lastVal;
+                    rm.trendKind[size_t(depth)] = rm.lastKind;
+                }
             lastIterMs = sw_.elapsed_ms() - iterStart;
             if (id_ != 0) continue;  // 헬퍼: 보고·종료 판단은 메인만
 
             IterationInfo info;
             info.depth = depth;
             info.seldepth = stats_.seldepth;
-            info.score_stm = rootMoves_[0].score;
+            info.score_stm = rootMoves_[0].raw;
             info.stm = pos_.side_to_move();
             info.bound = BOUND_EXACT;
             info.nodes = total_nodes();
@@ -352,30 +400,38 @@ private:
     }
 
     // 루트 PVS. fail high 이면 그 수를 맨 앞으로 옮기고 곧바로 반환한다.
+    // 각 수는 자기 bonus 만큼 옮긴 창으로 탐색하고, 비교는 bonus 를 더한 값으로 한다 (bonus 0 이면 일반 PVS 와 같다).
     Value root_search(Value alpha, Value beta, int depth) {
         Value best = -VALUE_INF;
         for (size_t i = 0; i < rootMoves_.size(); ++i) {
             RootMove& rm = rootMoves_[i];
             const uint64_t nodesBefore = nodes();
             const Move m = rm.move;
+            const Value bo = rm.bonus;
+            auto shift = [bo](Value x) { return x <= -VALUE_INF || x >= VALUE_INF ? x : Value(std::clamp(x - bo, -VALUE_INF + 1, VALUE_INF - 1)); };
+            const Value a0 = shift(alpha), b0 = shift(beta);
             const bool givesCheck = pos_.gives_check(m);
             const int ext = (feat_.check_ext && givesCheck && pos_.see_ge(m, 0)) ? 1 : 0;
             ss_[0].currentMove = m;
             ss_[0].movedPiece = pos_.piece_on(from_sq(m));
             make_move(m, sst_[0]);
-            Value v;
+            Value r;
             if (i == 0) {
-                v = -negamax(-beta, -alpha, depth - 1 + ext, 1, true, false);
+                r = -negamax(-b0, -a0, depth - 1 + ext, 1, true, false);
             } else {
-                v = -negamax(-alpha - 1, -alpha, depth - 1 + ext, 1, false, true);
-                if (v > alpha && v < beta && !stopped()) v = -negamax(-beta, -alpha, depth - 1 + ext, 1, true, false);
+                r = -negamax(-a0 - 1, -a0, depth - 1 + ext, 1, false, true);
+                if (r > a0 && r < b0 && !stopped()) r = -negamax(-b0, -a0, depth - 1 + ext, 1, true, false);
             }
             unmake_move(m);
             rm.nodes += nodes() - nodesBefore;
             if (stopped()) return best;
+            const Value v = std::abs(r) >= MATE_IN_MAX_PLY ? r : Value(r + bo);  // 비교용 값
+            rm.lastVal = r;
+            rm.lastKind = r <= a0 ? 1 : r < b0 ? 2 : 0;  // 상한 / 정확 / 하한(기록 안 함)
 
             if (i == 0 || v > alpha) {
                 rm.score = v;
+                rm.raw = r;
                 rm.pv.assign(1, m);
                 for (int k = 1; k < pvLen_[1]; ++k) rm.pv.push_back(pv_[1][k]);
             }

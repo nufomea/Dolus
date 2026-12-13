@@ -6,7 +6,7 @@
 // 포함할 내용:
 //   - enum class TrainMode { FAST, DEEP }, LossKind { MSE, HUBER, SIGMOID }
 //   - struct TrainConfig { 공통(workers, games_per_gen, epochs, window_gens, batch, lr, wd, lr_decay(세대 단위), max_plies,
-//       loss, mirror_aug, ckpt 주기 ...), RandomPosConfig, FAST(fast_*, w_res/w_hce/w_imp), DEEP(deep_*, lambda, h0, gate_*) }
+//       loss, mirror_aug, ckpt 주기 ...), RandomPosConfig, FAST(fast_*, w_res/w_hce/w_imp/w_trap), DEEP(deep_*, lambda, h0, gate_*) }
 //   - load/save(kvconfig), set(key, value), uint32_t hash() (결과에 영향 주는 키만)
 //   - 색 반전 증강은 구조상 항등(입력이 같음)이라 두지 않는다 (DESIGN §6.1)
 //
@@ -54,7 +54,7 @@ struct TrainConfig {
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
     bool mirror_aug = false;    // 좌우 반전 (캐슬링 없는 샘플만, 확률 0.5)
-    int val_every = 50;         // 최신 세대 샘플 중 N개마다 1개를 검증 세트로 (학습 제외)
+    int val_every = 50;         // N번째 게임마다 1판을 검증 세트로 (게임 단위, 학습 제외)
     int ckpt_every_games = 50;
     int ckpt_every_batches = 2000;
     int max_gens = 0;           // 0 = 무한 (stop 까지)
@@ -71,6 +71,7 @@ struct TrainConfig {
     double fast_epsilon = 0.05;
     double fast_gamma = 0.99;
     double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
+    double w_trap = 0.0;  // 함정 수 추세 항 (targets.h trap_trend). 0 = 끔 (기력 검증 전까지 기본 끔)
 
     // ---- 모드 B (DEEP, §6.4)
     int deep_depth = 6;
@@ -125,6 +126,7 @@ struct TrainConfig {
         kv.set("w_res", w_res);
         kv.set("w_hce", w_hce);
         kv.set("w_imp", w_imp);
+        kv.set("w_trap", w_trap);
         kv.set("deep_depth", deep_depth);
         kv.set("deep_nodes", deep_nodes);
         kv.set("deep_random_margin", deep_random_margin);
@@ -195,6 +197,7 @@ struct TrainConfig {
             else if (k == "w_res") w_res = std::stod(v);
             else if (k == "w_hce") w_hce = std::stod(v);
             else if (k == "w_imp") w_imp = std::stod(v);
+            else if (k == "w_trap") w_trap = std::stod(v);
             else if (k == "deep_depth") deep_depth = std::max(1, std::stoi(v));
             else if (k == "deep_nodes") deep_nodes = std::max(1, std::stoi(v));
             else if (k == "deep_random_margin") deep_random_margin = std::max(0, std::stoi(v));

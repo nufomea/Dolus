@@ -68,6 +68,8 @@ struct SearchFeatures {
     bool lmp = true;        // LMP: !PV, depth ≤ 8, 조용한 수 moveCount > 3 + depth² → 나머지 조용한 수 생략
     bool futility = true;   // Futility: depth ≤ 6, eval + 100 + 100·depth ≤ α 인 조용한(체크 아닌) 수 생략
     bool see_prune = false;  // SEE 가지치기: depth ≤ 6, 조용한 수 SEE < −50·depth, 캡처 SEE < −100·depth 생략
+    // 함정 수 보정 (탐색 루트, search.h TrapCfg): 깊이에 따라 점수가 오르는 루트 수는 가점, 내리는 수는 감점
+    bool trap = false;
 
     static SearchFeatures v1() {
         SearchFeatures f{false, false, false, false, false};
@@ -80,13 +82,14 @@ struct SearchFeatures {
         f.rfp = f.lmp = f.futility = false;
         return f;
     }
-    // 이름으로 Phase 2 스위치 켜기/끄기 (rfp, iir, lmp, futility, see). 모르는 이름이면 false
+    // 이름으로 스위치 켜기/끄기 (Phase 2: rfp, iir, lmp, futility, see; 함정 수 보정: trap). 모르는 이름이면 false
     bool set_phase2(const std::string& name, bool on) {
         if (name == "rfp") rfp = on;
         else if (name == "iir") iir = on;
         else if (name == "lmp") lmp = on;
         else if (name == "futility") futility = on;
         else if (name == "see") see_prune = on;
+        else if (name == "trap") trap = on;
         else return false;
         return true;
     }
@@ -101,6 +104,7 @@ struct EngineOptions {
     bool phase2_pruning = false;
     SearchFeatures features;
     std::shared_ptr<const eval::HceWeights> hce_weights;  // null = 전역 g_hceWeights
+    bool hce_exchange = eval::HceExchangeDefault;         // HCE 교환 성향 항 (재료 차 × 교환 진행도)
     SelectionPolicy selection;   // 근사 최선수 랜덤 선택 (기본 끔)
     uint64_t random_seed = 0;    // 0 = 매번 다른 시드
     std::string net_path = "nets/dolus.nnue";

@@ -137,7 +137,7 @@ public:
     }
 
     std::string pgn(std::map<std::string, std::string> tags = {}) const {
-        if (!tags.count("Event")) tags["Event"] = "Dolus 3.0 game";
+        if (!tags.count("Event")) tags["Event"] = "Dolus 3.1 game";
         if (!tags.count("Site")) tags["Site"] = "?";
         if (!tags.count("Date")) tags["Date"] = "????.??.??";
         if (!tags.count("Round")) tags["Round"] = "-";

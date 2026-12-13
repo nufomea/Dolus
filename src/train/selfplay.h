@@ -30,6 +30,7 @@
 #include "../search/engine.h"
 #include "../eval/hce.h"  // 정답 구성요소 계산 전용
 #include "dataformat.h"
+#include "targets.h"  // trap_trend
 #include "train_config.h"
 #include "trainer.h"  // mix_seed
 
@@ -117,6 +118,7 @@ inline SelfplayGame play_fast_game(search::Engine& e, const TrainConfig& cfg, ui
     for (size_t i = 0; i < T; ++i) {
         PackedSample& smp = out.samples[i];
         smp.plies_to_end = uint16_t(T - 1 - i);
+        if (i + 4 < T) smp.trap = int16_t(trap_trend(smp.hce, out.samples[i + 2].hce, out.samples[i + 4].hce));
         const Color stm = smp.stm();
         if (out.result == game::GameResult::DRAW) smp.result = 0;
         else {

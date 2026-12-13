@@ -73,17 +73,21 @@ struct SearchStats {
 struct GameStatEntry {
     int ply = 0;
     std::string san;
-    Value score_white = 0;  // 표시용 기록
+    Color mover = WHITE;    // 이 수를 둔 쪽
+    Value score_mover = 0;  // 표시용 기록 (둔 쪽 입장 = 그 탐색의 차례 기준 점수)
     int depth = 0;
     uint64_t nodes = 0;
     int64_t time_ms = 0;
 };
 
 // ---------------------------------------------------------------- 포맷
-// 표시 전용: 차례 기준 → 백 기준
+// 차례 기준 → 백 기준 (조기 판정 등 백 기준이 필요한 곳용; CLI 표시는 차례(둔 쪽) 기준 그대로 쓴다)
 inline Value white_view(Value v, Color stm) { return stm == WHITE ? v : -v; }
 
-// 점수 문자열 (호출자가 넘긴 관점 그대로; CLI 는 백 기준을 넘긴다): "+0.45", 메이트는 "#3" / "#-3"
+// 표시 관점 이름: "백 입장" / "흑 입장"
+inline const char* side_label(Color c) { return c == WHITE ? "백 입장" : "흑 입장"; }
+
+// 점수 문자열 (호출자가 넘긴 관점 그대로; CLI 는 차례 기준을 넘긴다): "+0.45", 메이트는 "#3" / "#-3"
 inline std::string format_score(Value white) {
     char buf[32];
     if (white >= MATE_IN_MAX_PLY) {
@@ -118,8 +122,8 @@ inline std::string format_nps(uint64_t nps) {
 inline std::string format_iteration_cli(const IterationInfo& it, const std::string& pvText) {
     char buf[256];
     const char* bound = it.bound == BOUND_LOWER ? " (하한)" : it.bound == BOUND_UPPER ? " (상한)" : "";
-    std::snprintf(buf, sizeof(buf), "d %d/%d  %s%s (백)  nodes %s  nps %s  %.2fs  hash %.1f%%  tt %.0f%%",
-                  it.depth, it.seldepth, format_score(white_view(it.score_stm, it.stm)).c_str(), bound,
+    std::snprintf(buf, sizeof(buf), "d %d/%d  %s%s (%s)  nodes %s  nps %s  %.2fs  hash %.1f%%  tt %.0f%%",
+                  it.depth, it.seldepth, format_score(it.score_stm).c_str(), bound, side_label(it.stm),
                   format_count(it.nodes).c_str(), format_nps(it.nps).c_str(), it.time_ms / 1000.0,
                   it.hashfull / 10.0, it.tt_hit_rate);
     return std::string(buf) + "\n  pv: " + pvText;

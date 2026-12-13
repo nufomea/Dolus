@@ -47,9 +47,10 @@ inline std::vector<std::string> split_words(const std::string& line) {
 inline void print_eval(std::ostream& out, Position& pos, search::Engine& engine) {
     eval::PawnCache pc(256);
     eval::HceBreakdown bd;
-    eval::evaluate_hce(pos, pc, &bd);  // 반환값(차례 기준) 대신 표시용 백 기준 합계 bd.sum 사용
+    const Color stm = pos.side_to_move();
+    const Value hceStm = eval::evaluate_hce(pos, pc, &bd, eval::g_hceWeights, engine.options().hce_exchange);  // 차례 기준 (bd.sum 은 백 기준)
     char buf[160];
-    out << "HCE 카테고리 (배수·tapered 적용, 폰 단위, 백 기준)\n";
+    out << "HCE 카테고리 (배수·tapered 적용, 폰 단위; 표는 백·흑 각각과 백-흑)\n";
     std::snprintf(buf, sizeof(buf), "  %-14s %8s %8s %9s\n", "카테고리", "백", "흑", "백-흑");
     out << buf;
     for (int c = 0; c < eval::CAT_NB; ++c) {
@@ -57,16 +58,21 @@ inline void print_eval(std::ostream& out, Position& pos, search::Engine& engine)
                       bd.white[c] / 100.0, bd.black[c] / 100.0, bd.total[c] / 100.0);
         out << buf;
     }
-    std::snprintf(buf, sizeof(buf), "  HCE 합계: %s  (phase %d/24)\n", search::format_score(bd.sum).c_str(), bd.phase);
+    if (engine.options().hce_exchange) {
+        std::snprintf(buf, sizeof(buf), "  교환 성향 (백 기준): %+.2f\n", bd.exchange / 100.0);
+        out << buf;
+    }
+    std::snprintf(buf, sizeof(buf), "  HCE 합계: %s (%s, 백 기준 %s)  (phase %d/24)\n", search::format_score(hceStm).c_str(),
+                  search::side_label(stm), search::format_score(bd.sum).c_str(), bd.phase);
     out << buf;
     const auto mode = engine.options().eval_mode;
     out << "  엔진 평가 모드: " << eval::eval_mode_name(mode);
     std::string why;
     if (!engine.ready(&why)) out << " — " << why << "\n";
-    else out << " → " << search::format_score(search::white_view(eval::evaluate(pos, engine.eval_context()), pos.side_to_move())) << "\n";
+    else out << " → " << search::format_score(eval::evaluate(pos, engine.eval_context())) << " (" << search::side_label(stm) << ")\n";
     if (const auto net = eval::current_network()) {
         const Value nn = eval::evaluate_full(*net, pos);
-        out << "  NNUE 단독: " << search::format_score(search::white_view(nn, pos.side_to_move())) << "  ("
+        out << "  NNUE 단독: " << search::format_score(nn) << " (" << search::side_label(stm) << ")  ("
             << eval::current_network_path() << ")\n";
     }
 }
@@ -202,7 +208,8 @@ private:
         search::GameStatEntry e;
         e.ply = int(game_.ply_count());
         e.san = san;
-        e.score_white = search::white_view(r.score_stm, r.stm);
+        e.mover = r.stm;
+        e.score_mover = r.score_stm;
         e.depth = r.last.depth;
         e.nodes = r.stats.nodes;
         e.time_ms = r.stats.time_ms;
@@ -235,10 +242,10 @@ private:
     void print_result_line(const std::string& who, const search::SearchResult& r, std::string san = "") {
         if (san.empty()) san = game::to_san(game_.pos(), r.best);
         const auto& s = r.stats;
-        std::cout << who << ": " << san << "  (" << search::format_score(search::white_view(r.score_stm, r.stm)) << " 백 기준, d " << r.last.depth
+        std::cout << who << ": " << san << "  (" << search::format_score(r.score_stm) << " " << search::side_label(r.stm) << ", d " << r.last.depth
                   << ", " << search::format_count(s.nodes) << " 노드, "
                   << search::format_nps(s.time_ms ? s.nodes * 1000 / uint64_t(s.time_ms) : s.nodes) << " nps, "
-                  << s.time_ms / 1000.0 << "s)  " << eval_bar(search::white_view(r.score_stm, r.stm)) << "\n";
+                  << s.time_ms / 1000.0 << "s)  " << eval_bar(r.score_stm) << "\n";
         if (s.candidates > 1)
             std::cout << "  랜덤 선택: 후보 " << s.candidates << "개 중 " << (s.chosen == s.original_best ? "최선수 유지" : "다른 수")
                       << " (원래 최선 " << game::to_uci(s.original_best) << ")\n";
@@ -397,7 +404,7 @@ private:
                     std::cout << "  랜덤 선택    후보 " << lastResult_.stats.candidates << ", 고른 수 " << game::to_uci(lastResult_.stats.chosen)
                               << ", 원래 최선 " << game::to_uci(lastResult_.stats.original_best) << "\n";
                 for (const auto& it : lastResult_.stats.iterations)
-                    std::cout << "  d" << it.depth << "  " << search::format_score(search::white_view(it.score_stm, it.stm)) << "  "
+                    std::cout << "  d" << it.depth << "  " << search::format_score(it.score_stm) << " (" << search::side_label(it.stm) << ")  "
                               << search::format_count(it.nodes) << " 노드  " << it.time_ms << "ms\n";
             }
             return true;
@@ -406,8 +413,8 @@ private:
             if (gstats_.empty()) std::cout << "엔진이 둔 수가 없습니다.\n";
             for (const auto& e : gstats_)
                 std::cout << "  " << (e.ply + 1) / 2 << (e.ply % 2 ? ". " : "... ") << e.san << "  "
-                          << search::format_score(e.score_white) << "  d" << e.depth << "  "
-                          << search::format_count(e.nodes) << " 노드  " << e.time_ms << "ms  " << eval_bar(e.score_white, 10) << "\n";
+                          << search::format_score(e.score_mover) << " (" << search::side_label(e.mover) << ")  d" << e.depth << "  "
+                          << search::format_count(e.nodes) << " 노드  " << e.time_ms << "ms  " << eval_bar(e.score_mover, 10) << "\n";
             return true;
         }
         if (c == "eval") { print_eval(std::cout, game_.pos(), engine_); return true; }
@@ -421,8 +428,8 @@ private:
         if (c == "fen") { std::cout << game_.pos().fen() << "\n"; return true; }
         if (c == "pgn") {
             std::map<std::string, std::string> tags;
-            tags["White"] = engineSide_[WHITE] ? "Dolus 3.0" : "사람";
-            tags["Black"] = engineSide_[BLACK] ? "Dolus 3.0" : "사람";
+            tags["White"] = engineSide_[WHITE] ? "Dolus 3.1" : "사람";
+            tags["Black"] = engineSide_[BLACK] ? "Dolus 3.1" : "사람";
             const std::string pgn = game_.pgn(tags);
             if (w.size() >= 2) {
                 std::ofstream f(arg(1));
@@ -570,7 +577,7 @@ private:
             "  threads <n>, hash <MB>, evalmode nnue|hce|hybrid [w], net <file>,\n"
             "  random <cp> [until_ply] [K] [uniform|weighted] [온도]  근사 최선수 랜덤 선택 (random 0 = 끔)\n"
             "  stats [live on|off]         마지막 탐색 통계 / 실시간 반복 정보\n"
-            "  history                     수별 평가치 이력\n"
+            "  history                     엔진이 둔 수별 평가치 이력 (점수는 둔 쪽 입장)\n"
             "  eval                        HCE 카테고리 분해 + 현재 모드 평가\n"
             "  board, moves, fen, pgn [file], movelist(수순), clearhash, save(설정 저장), quit\n";
     }

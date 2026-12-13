@@ -146,6 +146,11 @@ struct HceWeights {
     int passedKingOwn = 2, passedKingTheir = 5;  // eg, 칸 거리 1당
     Score unstoppable{0, 300};
 
+    // 교환 성향 (카테고리 밖, 배수 없음): 재료 차 D(폰 포함, ±exchangeCap 으로 자름) × 교환 진행도 p × exchangePct%.
+    // p = (24 − phase) / 24. 앞선 쪽은 기물이 줄수록 가점 → 교환을 유도·수락, 뒤진 쪽은 교환을 피한다.
+    // 켜고 끄는 스위치는 엔진 옵션 hce_exchange (EvalContext::exchange).
+    int exchangePct = 10, exchangeCap = 600;
+
     // ---------------------------------------------------- 저장/로드
     // 키 형식: Score 는 "mg eg", 정수는 "n", 배열은 공백 구분
     void save(util::KvConfig& kv) const { const_cast<HceWeights*>(this)->visit(kv, true); }
@@ -210,6 +215,7 @@ private:
         arr("passedMg", passedMg, 8); arr("passedEg", passedEg, 8);
         DOLUS_I(passedConnectedPct); DOLUS_I(passedFreePct); DOLUS_I(passedProtectedPct);
         DOLUS_I(passedKingOwn); DOLUS_I(passedKingTheir); DOLUS_S(unstoppable);
+        DOLUS_I(exchangePct); DOLUS_I(exchangeCap);
 #undef DOLUS_S
 #undef DOLUS_I
     }

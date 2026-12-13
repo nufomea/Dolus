@@ -1,12 +1,18 @@
-# Dolus 3.0
+# Dolus 3.1
 
 모바일(Cxxdroid)에서 빌드·대국·학습이 가능한 UCI 체스 엔진입니다.
 NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합니다.
 
 - 기획서: [docs/DESIGN.md](docs/DESIGN.md)
-- 현재 단계: **M10 완료** (UCI 프로토콜(GUI 연결, UCI_Chess960), 대국 종료 시 수순 출력, [Phase 2] 가지치기 실험; NNUE 학습 모드 B: 얕은 탐색 자기대국 → 학습 → 게이트(SPRT)로 best 채택; Chess960 규칙 지원(FEN·캐슬링·perft960); NNUE 학습 모드 A: 무작위 포지션·Chess960 시작 배치 자기대국 → 학습 → 양자화, 중단·재개 비트 일치; NNUE 추론: 증분·지연 갱신 accumulator, 루트 캐시, 양자화 int16, 망 파일 입출력·체크섬, AVX2/NEON; Lazy SMP 멀티쓰레드 탐색, 근사 최선수 랜덤 선택, 보드·수 생성·perft, 표기법·대국 규칙·PGN, 탐색 v2(Aspiration·NMP+검증·LMR·히스토리·단계식 수 정렬·체크 연장), HCE, 대국·분석 CLI, 벤치·엔진 대국 SPRT). `train` 으로 망을 학습한 뒤 `net runs/<name>/nets/best.nnue` 로 불러 NNUE 모드로 둡니다(또는 `set eval_mode hce`). 평가값은 엔진 내부에서 차례 기준이고 화면에는 백 기준으로 표시합니다.
+- 변경 기록: [docs/CHANGELOG.md](docs/CHANGELOG.md)
+- 현재 버전: **3.1**
+  - 탐색: PVS·Aspiration·NMP(검증)·LMR·히스토리·단계식 수 정렬·체크 연장, 가지치기(RFP·LMP·Futility), Lazy SMP, 근사 최선수 랜덤 선택, 함정 수 보정(선택)
+  - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON), HCE(9개 카테고리, 교환 성향 선택), hybrid
+  - 학습: 모드 A(FAST, 깊이 1 + HCE 정답), 모드 B(DEEP, 얕은 탐색 + 게이트 SPRT), 중단·재개 비트 일치, Chess960 시작 배치
+  - 대국: 대화형 CLI(평가치는 둔 쪽 입장으로 표시), UCI(UCI_Chess960), 종료 시 수순 출력
+- 평가값은 엔진 내부에서 차례 기준이고, 대국 화면에는 둔 쪽 입장(`(백 입장)`/`(흑 입장)`)으로 표시합니다.
 
-## 실행 (M10)
+## 실행
 ```
 ./dolus3                          # 대화형. NNUE 망이 생길 때까지 먼저 `set eval_mode hce`, `save`
                                   #   → play / analyze / analyze fen <FEN>
@@ -19,6 +25,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ./dolus3 train new a1 fast        # 학습 실행 만들기 (runs/a1/config.cfg)
 ./dolus3 train config a1 games_per_gen 500
 ./dolus3 train start a1 threads 4 # 학습 (실행 중 stop / status). 다시 start/resume 하면 이어서
+                                  #   loss 읽는 법은 기획서 §6.1 (train_loss 증가는 기력 저하 신호가 아님)
 ./dolus3 train status a1          # 진행 상황, log.csv 마지막 행
 ./dolus3 train new b1 deep from runs/a1/nets/best.nnue   # 모드 B: 모드 A 망에서 시작
 ./dolus3 train start b1 threads 4 # 자기대국 → 학습 → (2세대마다) 게이트, 합격한 망만 runs/b1/nets/best.nnue
@@ -26,7 +33,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ./dolus3 test match v2 v1 games 400 time 50 conc 4 sprt 0 10   # 탐색 v2 대 v1 SPRT
 ./dolus3 uci                      # UCI 모드 (GUI 엔진 등록 시 실행 파일만 지정하면 자동으로 UCI 로 동작)
 ./dolus3 test uci                 # UCI 자기 시험
-./dolus3 test match v2+rfp v2 games 800 time 20 conc 4 adj on sprt 0 10   # Phase 2 기법 SPRT
+./dolus3 test match v3+trap v3 games 800 time 20 conc 4 adj on sprt 0 10  # 기법 SPRT (+rfp, +trap, +exch …)
 ./dolus3 test perft 5             # 시작 포지션 perft
 ./dolus3 test divide 3 <FEN>      # 수별 perft
 ./dolus3                          # 대화형: help, test ..., quit
