@@ -124,14 +124,6 @@ inline void apply_delta(const Network& net, const int16_t* src, int16_t* dst, co
 class RootCache {
 public:
     // pos 의 양 관점 accumulator 를 out 에 만든다. 반환: 증분으로 만들었으면 true
-    bool build(const Network& net, const Position& pos, Accumulator& out) {
-        return with_hidden(net, [&](auto h) { return build_t<decltype(h)::value>(net, pos, out); });
-    }
-    void clear() { valid_ = false; }
-    uint64_t hits() const { return hits_; }
-    uint64_t misses() const { return misses_; }
-
-private:
     template <int H>
     bool build_t(const Network& net, const Position& pos, Accumulator& out) {
         Bitboard bb[PIECE_NB] = {};
@@ -182,6 +174,14 @@ private:
         return incremental;
     }
 
+    bool build(const Network& net, const Position& pos, Accumulator& out) {
+        return with_hidden(net, [&](auto h) { return build_t<decltype(h)::value>(net, pos, out); });
+    }
+    void clear() { valid_ = false; }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+
+private:
     Accumulator acc_;
     Bitboard bb_[PIECE_NB] = {};
     int castling_ = 0;
@@ -227,9 +227,6 @@ public:
     }
 
     // 현재(최상단) accumulator 를 계산해 돌려준다
-    const Accumulator& top(const Network& net, const Position& pos) {
-        return with_hidden(net, [&](auto h) -> const Accumulator& { return top_t<decltype(h)::value>(net, pos); });
-    }
     template <int H>
     const Accumulator& top_t(const Network& net, const Position& pos) {
         Accumulator& cur = acc_[idx_];
@@ -256,6 +253,10 @@ public:
             }
         }
         return cur;
+    }
+
+    const Accumulator& top(const Network& net, const Position& pos) {
+        return with_hidden(net, [&](auto h) -> const Accumulator& { return top_t<decltype(h)::value>(net, pos); });
     }
 
     uint64_t updates() const { return updates_; }

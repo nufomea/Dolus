@@ -25,7 +25,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ./dolus3 test nnue-gen nets/test.nnue   # 무작위 시험 망 파일 생성 → 대화형에서 `net nets/test.nnue`
 ./dolus3 train new a1 fast        # 학습 실행 만들기 (runs/a1/config.cfg)
 ./dolus3 train config a1 games_per_gen 500
-./dolus3 train config a1 hidden 128   # 망 타입 H128 (기본 256, 학습 시작 전에만)
+./dolus3 train config a1 hidden 256   # 망 타입 H256 (기본 128, 학습 시작 전에만)
 ./dolus3 train start a1 threads 4 # 학습 (실행 중 stop / status). 다시 start/resume 하면 이어서
                                   #   loss 읽는 법은 기획서 §6.1 (train_loss 증가는 기력 저하 신호가 아님)
 ./dolus3 train status a1          # 진행 상황, log.csv 마지막 행

@@ -57,7 +57,7 @@ struct TrainConfig {
     LrSchedule lr_schedule = LrSchedule::STEP;
     double lr_min = 5e-5;       // cosine: 바닥 학습률
     int lr_cosine_gens = 200;   // cosine: 이 세대에 lr_min 에 닿고 이후 유지
-    int hidden = 256;           // 망 타입: 은닉 크기 128 | 256. 학습 시작 때 정하고 이후 바꿀 수 없다
+    int hidden = 128;           // 망 타입: 은닉 크기 128 | 256 (기본 128: 3.1 SPRT H1). 학습 시작 때 정하고 이후 바꿀 수 없다
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
     bool mirror_aug = false;    // 좌우 반전 (캐슬링 없는 샘플만, 확률 0.5)

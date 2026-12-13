@@ -1506,8 +1506,8 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK(c.lr_at_gen(30) > c.lr_at_gen(31));
         // 망 타입은 128 | 256 만, 바꾸면 해시가 바뀐다
         train::TrainConfig d0, d1;
-        DOLUS_CHECK(d1.set("hidden", "256") && d0.hash() == d1.hash() && d0.fast_quiet_only);
-        DOLUS_CHECK(d1.set("hidden", "128") && d0.hash() != d1.hash());
+        DOLUS_CHECK(d0.hidden == 128 && d1.set("hidden", "128") && d0.hash() == d1.hash() && d0.fast_quiet_only);
+        DOLUS_CHECK(d1.set("hidden", "256") && d0.hash() != d1.hash());
         DOLUS_CHECK(!d1.set("hidden", "192") && !d1.set("hidden", "64") && !d1.set("lr_schedule", "linear"));
         return true;
     }});
