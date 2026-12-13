@@ -1,13 +1,12 @@
 // ======================================================================
-// Dolus 3.0 — src/eval/nnue_arch.h
+// Dolus 3.1 — src/eval/nnue_arch.h
 // ======================================================================
 // 책임: NNUE 구조 상수와 파일 헤더 정의.
 //
 // 포함할 내용:
 //   - constexpr int PSQ_FEATURES = 768, EXTRA_FEATURES = 12 (castling 4 + ep 8), INPUTS = 780
-//   - constexpr int HIDDEN = 256 (최대, 망별 hidden), QA = 255, QB = 64, SCALE = 400
-//   - constexpr char NNUE_MAGIC[8] = "DLS3NNUE"; NNUE_VERSION; arch_hash()
-//   - 출력층 확장 (파일 v2): 출력 버킷 OUT_BUCKETS_MAX(남은 기물 수 기준), 수지상 가지 DENDRITES_MAX
+//   - constexpr int HIDDEN = 256, HIDDEN_SMALL = 128 (망 타입 H256·H128), QA = 255, QB = 64, SCALE = 400
+//   - NNUE_MAGIC "DLS3NNUE", NNUE_VERSION, arch_hash()
 //   - 학습 단위: 망 출력 1.0 = 100cp
 //
 // 사용처: eval/nnue_features.h, train/float_net.h
@@ -28,8 +27,10 @@ constexpr int CASTLING_FEATURES = 4;  // 우리 K, 우리 Q, 상대 K, 상대 Q
 constexpr int EP_FEATURES = 8;        // 앙파상 파일
 constexpr int EXTRA_FEATURES = CASTLING_FEATURES + EP_FEATURES;
 constexpr int INPUTS = PSQ_FEATURES + EXTRA_FEATURES;  // 780
-constexpr int HIDDEN = 256;      // 은닉 크기의 최대값 = 배열 행 간격. 망마다 실제 크기 hidden(16의 배수, ≤ HIDDEN)을 쓴다
-constexpr int HIDDEN_MIN = 16;
+constexpr int HIDDEN = 256;        // 은닉 크기의 최대값 (H256 타입). 배열은 이 크기로 잡는다
+constexpr int HIDDEN_SMALL = 128;  // H128 타입
+// 지원하는 은닉 크기는 두 타입뿐이다. 계산 커널은 H 를 컴파일 타임 상수로 받아 루프 길이가 고정된다 (nnue_accumulator.h)
+constexpr bool valid_hidden(int h) { return h == HIDDEN || h == HIDDEN_SMALL; }
 constexpr int QA = 255;    // Feature Transformer 양자화 배율
 constexpr int QB = 64;     // 출력 가중치 양자화 배율
 constexpr int SCALE = 400;  // 기본 출력 배율 (파일 헤더 값이 실제로 쓰인다)
@@ -38,30 +39,17 @@ constexpr int SCALE = 400;  // 기본 출력 배율 (파일 헤더 값이 실제
 constexpr int MAX_ACTIVE = 32 + CASTLING_FEATURES + 1;
 
 constexpr char NNUE_MAGIC[8] = {'D', 'L', 'S', '3', 'N', 'N', 'U', 'E'};
-constexpr uint32_t NNUE_VERSION = 2;     // v2: 출력 버킷·수지상 가지 개수를 헤더에 둔다. v1(버킷 1, 가지 0)도 읽고 쓴다
-constexpr uint32_t NNUE_VERSION_V1 = 1;
+constexpr uint32_t NNUE_VERSION = 3;  // v3 (3.1): H128·H256 두 타입, 출력 1개. 이전 형식은 읽지 않는다
 
-// 출력층 확장 (DESIGN §5.2.1)
-//  - 출력 버킷: 남은 기물 수(킹 포함 2~32)로 나눠 버킷마다 출력 가중치를 따로 둔다. 1 = 버킷 없음
-//  - 수지상 가지: 출력 뉴런에 비선형 가지 B개를 붙인다. 가지 k: z = d_k·h + e_k, 기여 = a_k·clamp(z,0,1)². 0 = 없음
-constexpr int OUT_BUCKETS_MAX = 8;
-constexpr int DENDRITES_MAX = 8;
-
-// 버킷 번호: pieces = 보드의 전체 기물 수 (킹 포함)
-constexpr int out_bucket(int pieces, int nb) {
-    return nb <= 1 ? 0 : (pieces <= 2 ? 0 : ((pieces - 2) * nb / 32 < nb ? (pieces - 2) * nb / 32 : nb - 1));
-}
-
-// 구조 식별값: 입력/은닉 크기, 활성화, 출력 결합 방식을 FNV-1a 로 섞는다.
+// 구조 식별값: 입력 크기, 활성화, 출력 결합 방식을 FNV-1a 로 섞는다 (은닉 크기는 헤더의 H).
 // 구조가 바뀌면 값이 달라져 맞지 않는 망 파일을 거부한다.
 constexpr uint32_t fnv1a(const char* s, uint32_t h = 2166136261u) {
     return *s ? fnv1a(s + 1, (h ^ uint32_t(uint8_t(*s))) * 16777619u) : h;
 }
 constexpr uint32_t arch_hash() {
-    return fnv1a("dolus3:psq768+castle4+ep8:ft-shared:screlu:concat-stm-them:out1")
-         ^ (uint32_t(INPUTS) << 16) ^ uint32_t(HIDDEN);
+    return fnv1a("dolus3:psq768+castle4+ep8:ft-shared:screlu:concat-stm-them:out1") ^ (uint32_t(INPUTS) << 16);
 }
 
-static_assert(HIDDEN % 16 == 0, "HIDDEN 은 SIMD 폭(16)의 배수여야 한다");
+static_assert(HIDDEN % 16 == 0 && HIDDEN_SMALL % 16 == 0, "은닉 크기는 SIMD 폭(16)의 배수여야 한다");
 
 }  // namespace dolus::eval

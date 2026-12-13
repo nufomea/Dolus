@@ -148,8 +148,7 @@ public:
                 out << "주의: 결과에 영향을 주는 설정이 체크포인트 이후 바뀌었습니다. 새 설정으로 계속합니다"
                        " (중단 없이 돌린 결과와 비트 일치는 보장되지 않음).\n";
         } else {
-            tr_.net.hidden = cfg_.hidden;
-            tr_.init(cfg_.seed);
+            tr_.init(cfg_.seed, cfg_.hidden);
             if (!cfg_.from.empty()) {
                 std::string err;
                 auto n = eval::load_network(cfg_.from, &err);
@@ -183,15 +182,6 @@ public:
             if (ctl.verbose) out << "새 학습 시작: " << dir_ << " (" << train_mode_name(cfg_.mode) << ")\n";
         }
         st_.cfg_hash = cfg_.hash();
-        // 출력 버킷·수지상 가지 설정 적용 (켜면 버킷 0 복사·가지 a = 0 이라 망 출력은 그대로)
-        if (tr_.net.nb != cfg_.out_buckets || tr_.net.nd != cfg_.dendrites) {
-            const int oldNb = tr_.net.nb, oldNd = tr_.net.nd;
-            if (tr_.net.set_shape(cfg_.out_buckets, cfg_.dendrites))
-                for (int b = 1; b < OB_MAX; ++b) tr_.opt.copy_bucket0(b, cfg_.dendrites);
-            if (ctl.verbose)
-                out << "출력층 구조: 버킷 " << oldNb << "→" << cfg_.out_buckets << ", 수지상 가지 " << oldNd << "→"
-                    << cfg_.dendrites << "\n";
-        }
         while (!ctl.stop.load() && (cfg_.max_gens == 0 || st_.gen < cfg_.max_gens)) {
             if (st_.phase == Phase::SELFPLAY) {
                 if (!selfplay_phase(ctl)) return 1;
@@ -466,7 +456,6 @@ private:
         o.eval_mode = eval::EvalMode::NNUE;
         o.keep_tt = false;
         o.random_seed = 1;
-        o.features = search::SearchFeatures::v3();  // 자기대국과 같은 3.0 탐색 기법
         o.selection.random_margin_cp = 0;
         e->set_options(o);
         e->set_fixed_network(std::move(net));

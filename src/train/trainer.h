@@ -41,8 +41,6 @@ inline uint64_t mix_seed(uint64_t a, uint64_t b, uint64_t c = 0, uint64_t d = 0)
 }
 
 // 손실과 dL/dy (단위 cp/100)
-// 출력 버킷 (엔진 eval::bucket_of 와 같은 규칙: 기물 수 기준)
-inline int sample_bucket(const PackedSample& s, int nb) { return eval::out_bucket(core::popcount(s.occupancy), nb); }
 
 inline double loss_and_grad(LossKind k, float y, float t, float& dy) {
     const double e = double(y) - t;
@@ -101,10 +99,14 @@ public:
 
     Trainer() : shard_(SHARDS), shardLoss_(SHARDS) {}
 
-    void init(uint64_t seed) {
+    // hidden: 망 타입 (128 | 256)
+    void init(uint64_t seed, int hidden = eval::HIDDEN) {
+        net.resize(hidden);
         util::Rng rng(mix_seed(seed, 0xF10A7));
         net.init(rng);
-        opt.reset();
+        opt.resize(net.param_count());
+        for (Grad& g : shard_) g.resize(hidden);
+        total_.resize(hidden);
     }
 
     // 에폭의 샘플 순서 (gen, epoch 로 결정)
@@ -121,6 +123,10 @@ public:
                        size_t begin, size_t end, int gen, int epoch, double lr, int threads) {
         const size_t len = end - begin;
         const float inv = 1.0f / float(len);
+        if (total_.hidden != net.hidden) {  // 체크포인트에서 망 타입을 읽은 뒤 처음 호출
+            for (Grad& g : shard_) g.resize(net.hidden);
+            total_.resize(net.hidden);
+        }
         parallel_for(SHARDS, threads, [&](int k) {
             Grad& g = shard_[k];
             g.clear();
@@ -134,13 +140,10 @@ public:
                                  && (mix_seed(cfg.seed, uint64_t(gen), uint64_t(epoch), i) & 1);
                 int nu, nt;
                 sample_features(s, mirror, us, nu, them, nt);
-                const float y = net.forward(us, nu, them, nt, sample_bucket(s, net.nb), f);
-                const float t = compute_target(s, cfg, gen);
-                float dy, dyBase;
-                lsum += loss_and_grad(cfg.loss, y, t, dy);  // 보고하는 손실은 최종 출력(본체 + 가지) 기준
-                if (net.nd) loss_and_grad(cfg.loss, f.yBase, t, dyBase);  // 본체는 가지 없이 원래 정답을 배운다
-                else dyBase = dy;
-                backward(net, us, nu, them, nt, f, dyBase * inv, dy * inv, g);
+                const float y = net.forward(us, nu, them, nt, f);
+                float dy;
+                lsum += loss_and_grad(cfg.loss, y, compute_target(s, cfg, gen), dy);
+                backward(net, us, nu, them, nt, f, dy * inv, g);
             }
             shardLoss_[k] = lsum;
         });
@@ -171,7 +174,7 @@ public:
                 const PackedSample& s = data[i];
                 int nu, nt;
                 sample_features(s, false, us, nu, them, nt);
-                const float y = net.forward(us, nu, them, nt, sample_bucket(s, net.nb), f);
+                const float y = net.forward(us, nu, them, nt, f);
                 float dy;
                 l[k] += loss_and_grad(cfg.loss, y, compute_target(s, cfg, gen), dy);
                 if (s.has_hce()) {

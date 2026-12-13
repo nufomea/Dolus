@@ -137,12 +137,13 @@ inline std::shared_ptr<const eval::Network> test_network(uint64_t seed = 7) {
 // 부동소수 기준 순전파 (양자화 망을 실수로 되돌려 계산). 정수 경로와 cp 차이 검증용
 inline double float_reference_cp(const eval::Network& net, const Position& pos) {
     using namespace eval;
+    const int H = net.hidden;
     std::vector<double> acc[2];
     for (Color persp : {WHITE, BLACK}) {
-        acc[persp].assign(HIDDEN, 0.0);
+        acc[persp].assign(H, 0.0);
         int idx[MAX_ACTIVE];
         const int n = active_features(pos, persp, idx);
-        for (int i = 0; i < HIDDEN; ++i) {
+        for (int i = 0; i < H; ++i) {
             double v = net.ftB[i];
             for (int k = 0; k < n; ++k) v += net.row(idx[k])[i];
             acc[persp][i] = v / QA;
@@ -150,11 +151,11 @@ inline double float_reference_cp(const eval::Network& net, const Position& pos) 
     }
     const Color us = pos.side_to_move();
     double out = 0;
-    for (int i = 0; i < HIDDEN; ++i) {
+    for (int i = 0; i < H; ++i) {
         const double a = std::clamp(acc[us][i], 0.0, 1.0), b = std::clamp(acc[~us][i], 0.0, 1.0);
-        out += a * a * net.outW[i] / QB + b * b * net.outW[HIDDEN + i] / QB;
+        out += a * a * net.outW[i] / QB + b * b * net.outW[H + i] / QB;
     }
-    out += double(net.outB[0]) / (double(QA) * QB);
+    out += double(net.outB) / (double(QA) * QB);
     return out * net.scale;
 }
 
@@ -1503,151 +1504,68 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK(std::abs(c.lr_at_gen(0) - 1e-3) < 1e-12 && std::abs(c.lr_at_gen(100) - 5e-5) < 1e-12);
         DOLUS_CHECK(std::abs(c.lr_at_gen(50) - (5e-5 + 0.5 * 9.5e-4)) < 1e-12 && c.lr_at_gen(400) == c.lr_at_gen(100));
         DOLUS_CHECK(c.lr_at_gen(30) > c.lr_at_gen(31));
-        // 3.1 에서 생긴 키는 기본값이면 해시에 들어가지 않고, 바꾸면 들어간다
+        // 망 타입은 128 | 256 만, 바꾸면 해시가 바뀐다
         train::TrainConfig d0, d1;
-        DOLUS_CHECK(d1.set("dendrites", "0") && d1.set("out_buckets", "1") && d0.hash() == d1.hash());
-        DOLUS_CHECK(d1.set("dendrites", "8") && d0.hash() != d1.hash());
-        train::TrainConfig q0;
-        q0.fast_quiet_only = false;  // 3.0 동작이면 해시에서 빠지고, 켜면 들어간다
-        DOLUS_CHECK(q0.hash() != d0.hash() && d0.fast_quiet_only);
-        DOLUS_CHECK(!d1.set("out_buckets", "4") && !d1.set("dendrites", "9") && !d1.set("lr_schedule", "linear"));
+        DOLUS_CHECK(d1.set("hidden", "256") && d0.hash() == d1.hash() && d0.fast_quiet_only);
+        DOLUS_CHECK(d1.set("hidden", "128") && d0.hash() != d1.hash());
+        DOLUS_CHECK(!d1.set("hidden", "192") && !d1.set("hidden", "64") && !d1.set("lr_schedule", "linear"));
         return true;
     }});
 
-    t.push_back({"train", "H128·출력 버킷·수지상 가지(잔차 학습): 역전파 == 수치 미분, 양자화 ≈ float, 파일 v2 왕복", [](std::string& msg) {
-        constexpr int HS = eval::HIDDEN, H = 128;
-        auto net = std::make_unique<train::FloatNet>();
-        net->hidden = H;
-        util::Rng rng(9);
-        net->init(rng);
-        DOLUS_CHECK(net->ftW[HS + H] == 0.0f && net->outW[H] == 0.0f);  // 쓰지 않는 칸은 0
+    t.push_back({"train", "float 망 H128·H256: 역전파 == 수치 미분, 양자화 ≈ float (SCALE 100), 파일 왕복, 되돌리기", [](std::string& msg) {
         StateInfo si;
         Position pos;
         DOLUS_CHECK(pos.set(base_fens()[1], si));
         const train::PackedSample s = train::pack(pos);
         int us[eval::MAX_ACTIVE], th[eval::MAX_ACTIVE], nu, nt;
         train::sample_features(s, false, us, nu, th, nt);
-        // 켜기 직전·직후 출력이 같아야 한다 (버킷 0 복사, 가지 a = 0)
-        train::Fwd f;
-        const int bk = train::sample_bucket(s, eval::OUT_BUCKETS_MAX);
-        const float before = net->forward(us, nu, th, nt, 0, f);
-        DOLUS_CHECK(net->set_shape(eval::OUT_BUCKETS_MAX, 4));
-        DOLUS_CHECK(bk > 0 && std::abs(net->forward(us, nu, th, nt, bk, f) - before) < 1e-6);
-        for (int k = 0; k < 4; ++k) {
-            const int idx = bk * train::DN_MAX + k;
-            net->dA[idx] = float(rng.real01() - 0.5);
-            net->dB[idx] = 0.2f + 0.1f * k;
-        }
-        auto g = std::make_unique<train::Grad>();
-        g->clear();
-        const float y0 = net->forward(us, nu, th, nt, bk, f);
-        DOLUS_CHECK(std::abs(y0 - f.yBase) > 1e-4);  // 가지가 출력에 기여
-        train::backward(*net, us, nu, th, nt, f, 1.0f, 1.0f, *g);  // dyBase = dyFull = 1
-        // 가지 매개변수 → ∂y/∂θ, 본체 매개변수 → ∂yBase/∂θ (가지 기울기는 본체로 흐르지 않음)
-        auto numeric = [&](float& w, bool full) {
-            const float keep = w, h = 1e-3f;
-            train::Fwd ff;
-            w = keep + h;
-            double yp = net->forward(us, nu, th, nt, bk, ff);
-            if (!full) yp = ff.yBase;
-            w = keep - h;
-            double ym = net->forward(us, nu, th, nt, bk, ff);
-            if (!full) ym = ff.yBase;
-            w = keep;
-            return (yp - ym) / (2 * h);
-        };
-        const size_t H2 = 2 * HS;
-        int zin = 0;
-        for (int k = 0; k < 4; ++k) {
-            const int idx = bk * train::DN_MAX + k;
-            zin += f.z[k] > 0 && f.z[k] < 1;
-            DOLUS_CHECK(std::abs(numeric(net->dA[idx], true) - g->dA[idx]) < 1e-3);
-            DOLUS_CHECK(std::abs(numeric(net->dB[idx], true) - g->dB[idx]) < 2e-3);
-            for (size_t i = 3; i < size_t(H); i += 37) {
-                DOLUS_CHECK(std::abs(numeric(net->dW[idx * H2 + i], true) - g->dW[idx * H2 + i]) < 2e-3);
-                DOLUS_CHECK(std::abs(numeric(net->dW[idx * H2 + HS + i], true) - g->dW[idx * H2 + HS + i]) < 2e-3);
+        for (const int H : {eval::HIDDEN_SMALL, eval::HIDDEN}) {
+            const std::string tag = "H" + std::to_string(H) + ": ";
+            auto net = std::make_unique<train::FloatNet>();
+            net->resize(H);
+            util::Rng rng(5);
+            net->init(rng);
+            DOLUS_CHECK(net->ftW.size() == size_t(eval::INPUTS) * H && net->param_count() == size_t(eval::INPUTS + 3) * H + 1);
+            auto g = std::make_unique<train::Grad>();
+            g->resize(H);
+            train::Fwd f;
+            const float y0 = net->forward(us, nu, th, nt, f);
+            train::backward(*net, us, nu, th, nt, f, 1.0f, *g);  // dy = 1 → dθ = ∂y/∂θ
+            auto numeric = [&](float& w) {
+                const float keep = w, h = 1e-3f;
+                train::Fwd ff;
+                w = keep + h;
+                const double yp = net->forward(us, nu, th, nt, ff);
+                w = keep - h;
+                const double ym = net->forward(us, nu, th, nt, ff);
+                w = keep;
+                return (yp - ym) / (2 * h);
+            };
+            int checked = 0;
+            for (int i = 0; i < H; i += 17) {
+                DOLUS_CHECK_MSG(std::abs(numeric(net->outW[i]) - g->outW[i]) < 1e-3, tag);
+                DOLUS_CHECK_MSG(std::abs(numeric(net->outW[H + i]) - g->outW[H + i]) < 1e-3, tag);
+                DOLUS_CHECK_MSG(std::abs(numeric(net->ftB[i]) - g->ftB[i]) < 2e-3, tag);
+                const size_t k = size_t(us[0]) * H + i;
+                DOLUS_CHECK_MSG(std::abs(numeric(net->ftW[k]) - g->ftW[k]) < 2e-3, tag);
+                ++checked;
             }
+            DOLUS_CHECK(std::abs(numeric(net->outB) - g->outB) < 1e-3 && checked > 6);
+            auto q = net->quantize();
+            DOLUS_CHECK(q->scale == 100 && q->dotFits32 && q->hidden == H);
+            const Value cp = eval::evaluate_full(*q, pos);
+            DOLUS_CHECK_MSG(std::abs(cp - 100.0 * y0) < 3.0, tag + std::to_string(cp) + " vs " + std::to_string(100.0 * y0));
+            // 파일 왕복 (크기는 타입별), float 로 되돌리기
+            const std::vector<uint8_t> bytes = eval::serialize(*q);
+            DOLUS_CHECK(bytes.size() == eval::nnue_file_size(H));
+            auto q2 = std::make_unique<eval::Network>();
+            DOLUS_CHECK(eval::deserialize(bytes, *q2) && q2->hidden == H && eval::evaluate_full(*q2, pos) == cp);
+            auto back = std::make_unique<train::FloatNet>();
+            back->from_network(*q2);
+            train::Fwd fb;
+            DOLUS_CHECK(back->hidden == H && std::abs(back->forward(us, nu, th, nt, fb) - y0) < 0.03);
         }
-        DOLUS_CHECK(zin >= 2);
-        int differ = 0;
-        for (int i = 0; i < H; i += 11) {
-            DOLUS_CHECK(std::abs(numeric(net->outW[bk * H2 + i], false) - g->outW[bk * H2 + i]) < 1e-3);
-            DOLUS_CHECK(std::abs(numeric(net->outW[bk * H2 + HS + i], false) - g->outW[bk * H2 + HS + i]) < 1e-3);
-            DOLUS_CHECK(std::abs(numeric(net->ftB[i], false) - g->ftB[i]) < 2e-3);
-            differ += std::abs(numeric(net->ftB[i], true) - g->ftB[i]) > 1e-3;
-            const size_t k = size_t(us[1]) * HS + i;
-            DOLUS_CHECK(std::abs(numeric(net->ftW[k], false) - g->ftW[k]) < 2e-3);
-        }
-        DOLUS_CHECK(differ > 0);  // 최종 출력 기준 기울기와는 다르다 = 차단이 실제로 일어남
-        DOLUS_CHECK(g->ftB[H] == 0.0f && g->outW[bk * H2 + H] == 0.0f);
-        DOLUS_CHECK(std::abs(numeric(net->outB[bk], false) - g->outB[bk]) < 1e-3);
-        DOLUS_CHECK(g->usedBucket[bk] && !g->usedBucket[bk == 1 ? 2 : 1]);
-        auto q = net->quantize();
-        DOLUS_CHECK(q->hidden == H && q->nBuckets == 8 && q->nDendrites == 4 && q->dotFits32);
-        const Value cp = eval::evaluate_full(*q, pos);
-        DOLUS_CHECK_MSG(std::abs(cp - 100.0 * y0) < 3.0, std::to_string(cp) + " vs " + std::to_string(100.0 * y0));
-        // 파일 v2 왕복 + float 로 되돌리기
-        const std::vector<uint8_t> bytes = eval::serialize(*q);
-        DOLUS_CHECK(bytes.size() == eval::nnue_file_size(8, 4, H));
-        auto q2 = std::make_unique<eval::Network>();
-        DOLUS_CHECK(eval::deserialize(bytes, *q2));
-        DOLUS_CHECK(q2->hidden == H && eval::evaluate_full(*q2, pos) == cp);
-        auto back = std::make_unique<train::FloatNet>();
-        back->from_network(*q2);
-        DOLUS_CHECK(back->nb == 8 && back->nd == 4 && back->hidden == H);
-        train::Fwd fb;
-        DOLUS_CHECK(std::abs(back->forward(us, nu, th, nt, bk, fb) - y0) < 0.03);
-        // H 256·버킷·가지 없는 망은 v1 파일 그대로, H 128 망은 v2
-        auto plain = std::make_unique<train::FloatNet>();
-        plain->init(rng);
-        DOLUS_CHECK(eval::serialize(*plain->quantize()).size() == eval::NNUE_FILE_SIZE);
-        plain->hidden = H;
-        plain->zero_unused();
-        auto pq = plain->quantize();
-        const std::vector<uint8_t> pb = eval::serialize(*pq);
-        DOLUS_CHECK(pb.size() == eval::nnue_file_size(1, 0, H) && pb.size() < eval::NNUE_FILE_SIZE);
-        auto pq2 = std::make_unique<eval::Network>();
-        DOLUS_CHECK(eval::deserialize(pb, *pq2) && eval::evaluate_full(*pq2, pos) == eval::evaluate_full(*pq, pos));
-        return true;
-    }});
-
-    t.push_back({"train", "float 망: 역전파 == 수치 미분, 양자화 출력 ≈ float (SCALE 100)", [](std::string& msg) {
-        auto net = std::make_unique<train::FloatNet>();
-        util::Rng rng(5);
-        net->init(rng);
-        StateInfo si;
-        Position pos;
-        DOLUS_CHECK(pos.set(base_fens()[1], si));
-        const train::PackedSample s = train::pack(pos);
-        int us[eval::MAX_ACTIVE], th[eval::MAX_ACTIVE], nu, nt;
-        train::sample_features(s, false, us, nu, th, nt);
-        std::vector<float> au(eval::HIDDEN), at(eval::HIDDEN);
-        auto g = std::make_unique<train::Grad>();
-        g->clear();
-        const float y0 = net->forward(us, nu, th, nt, au.data(), at.data());
-        train::backward(*net, us, nu, th, nt, au.data(), at.data(), 1.0f, *g);  // dy = 1 → dθ = ∂y/∂θ
-        auto numeric = [&](float& w) {
-            const float keep = w, h = 1e-3f;
-            w = keep + h;
-            const double yp = net->forward(us, nu, th, nt, au.data(), at.data());
-            w = keep - h;
-            const double ym = net->forward(us, nu, th, nt, au.data(), at.data());
-            w = keep;
-            return (yp - ym) / (2 * h);
-        };
-        int checked = 0;
-        for (int i = 0; i < eval::HIDDEN; i += 17) {
-            DOLUS_CHECK(std::abs(numeric(net->outW[i]) - g->outW[i]) < 1e-3);
-            DOLUS_CHECK(std::abs(numeric(net->ftB[i]) - g->ftB[i]) < 2e-3);
-            const size_t k = size_t(us[0]) * eval::HIDDEN + i;
-            DOLUS_CHECK(std::abs(numeric(net->ftW[k]) - g->ftW[k]) < 2e-3);
-            ++checked;
-        }
-        DOLUS_CHECK(std::abs(numeric(net->outB[0]) - g->outB[0]) < 1e-3 && checked > 10);
-        auto q = net->quantize();
-        DOLUS_CHECK(q->scale == 100 && q->dotFits32);
-        const Value cp = eval::evaluate_full(*q, pos);
-        DOLUS_CHECK_MSG(std::abs(cp - 100.0 * y0) < 3.0, std::to_string(cp) + " vs " + std::to_string(100.0 * y0));
+        DOLUS_CHECK(eval::nnue_file_size(eval::HIDDEN) == eval::NNUE_FILE_SIZE && eval::nnue_file_size(128) < eval::NNUE_FILE_SIZE);
         return true;
     }});
 

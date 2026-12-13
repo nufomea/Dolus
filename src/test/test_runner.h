@@ -40,8 +40,8 @@ inline void print_test_help(std::ostream& out) {
            "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, nnue, search, smp, train, perft)\n"
            "test random-pos <N> [프로필] [seed]  무작위 학습 시작 포지션 N개 검증\n"
            "test bench [깊이]            고정 포지션 벤치, HCE (노드 서명, NPS)\n"
-           "test bench-nnue [깊이]       같은 벤치를 NNUE 경로로 (무작위 시험 망, 서명·NPS)\n"
-           "test nnue-gen <file> [seed]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
+           "test bench-nnue [깊이] [128|256]  같은 벤치를 NNUE 경로로 (망 타입별 무작위 시험 망, 서명·NPS)\n"
+           "test nnue-gen <file> [seed] [128|256]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]\n"
            "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = M5~M9 탐색, v3 = 3.0(v2+rfp·lmp·futility), v4 = 현재(v3+iir·see), hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
            "                             nnue:<file> = 현재 탐색 + 그 망). 프리셋(망 파일) 뒤 +기법/-기법: rfp, iir, lmp, futility, see, exch\n"
@@ -134,26 +134,37 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
     }
     if (cmd == "bench-nnue") {
         const int depth = args.size() > 2 ? std::stoi(args[2]) : BenchDepth;
-        const BenchResult br = run_bench(depth, data_path("bench.epd"), out, true, true);
+        const int hidden = args.size() > 3 ? std::stoi(args[3]) : eval::HIDDEN;
+        if (!eval::valid_hidden(hidden)) {
+            out << "사용법: test bench-nnue [깊이] [128|256]\n";
+            return 1;
+        }
+        const BenchResult br = run_bench(depth, data_path("bench.epd"), out, true, true, hidden);
         if (!br.ok) return 1;
-        if (depth == BenchDepth && NnueBenchSignature != 0 && br.nodes != NnueBenchSignature) {
-            out << "서명 불일치: 기준 " << NnueBenchSignature << " (탐색·NNUE 가 바뀌었으면 NnueBenchSignature 갱신)\n";
+        const uint64_t sig = hidden == eval::HIDDEN ? NnueBenchSignature : NnueBenchSignature128;
+        if (depth == BenchDepth && sig != 0 && br.nodes != sig) {
+            out << "서명 불일치: 기준 " << sig << " (탐색·NNUE 가 바뀌었으면 NnueBenchSignature(128) 갱신)\n";
             return 1;
         }
         return 0;
     }
     if (cmd == "nnue-gen") {
         if (args.size() < 3) {
-            out << "사용법: test nnue-gen <file> [seed]\n";
+            out << "사용법: test nnue-gen <file> [seed] [128|256]\n";
             return 1;
         }
         const uint64_t seed = args.size() > 3 ? std::stoull(args[3]) : NnueBenchSeed;
-        auto net = eval::make_random_network(seed);
+        const int hidden = args.size() > 4 ? std::stoi(args[4]) : eval::HIDDEN;
+        if (!eval::valid_hidden(hidden)) {
+            out << "은닉 크기는 128 또는 256\n";
+            return 1;
+        }
+        auto net = eval::make_random_network(seed, hidden);
         if (!eval::save_network(*net, args[2])) {
             out << "저장 실패: " << args[2] << "\n";
             return 1;
         }
-        out << "무작위 시험 망 저장: " << args[2] << " (seed " << seed << ", " << eval::NNUE_FILE_SIZE
+        out << "무작위 시험 망 저장: " << args[2] << " (seed " << seed << ", H" << hidden << ", " << eval::nnue_file_size(hidden)
             << " 바이트). 학습되지 않은 망이라 기력은 의미가 없습니다.\n";
         return 0;
     }
@@ -262,8 +273,10 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         bool c = br.ok && (BenchSignature == 0 || br.nodes == BenchSignature);
         if (br.ok && !c) out << "벤치 서명 불일치: 기준 " << BenchSignature << "\n";
         const BenchResult bn = run_bench(BenchDepth, data_path("bench.epd"), out, false, true);
-        const bool d = bn.ok && (NnueBenchSignature == 0 || bn.nodes == NnueBenchSignature);
-        if (bn.ok && !d) out << "NNUE 벤치 서명 불일치: 기준 " << NnueBenchSignature << "\n";
+        const BenchResult bs = run_bench(BenchDepth, data_path("bench.epd"), out, false, true, eval::HIDDEN_SMALL);
+        const bool d = bn.ok && (NnueBenchSignature == 0 || bn.nodes == NnueBenchSignature) && bs.ok
+                    && (NnueBenchSignature128 == 0 || bs.nodes == NnueBenchSignature128);
+        if (bn.ok && !d) out << "NNUE 벤치 서명 불일치: 기준 H256 " << NnueBenchSignature << ", H128 " << NnueBenchSignature128 << "\n";
         c = c && d;
         out << "test all: " << (a && b && c ? "전부 통과" : "실패 있음") << "\n";
         return a && b && c ? 0 : 1;

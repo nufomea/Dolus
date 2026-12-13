@@ -57,9 +57,7 @@ struct TrainConfig {
     LrSchedule lr_schedule = LrSchedule::STEP;
     double lr_min = 5e-5;       // cosine: 바닥 학습률
     int lr_cosine_gens = 200;   // cosine: 이 세대에 lr_min 에 닿고 이후 유지
-    int out_buckets = 1;        // 출력 버킷 수 (1 | 8, 기물 수 기준)
-    int dendrites = 0;          // 출력층 수지상 가지 수 (0 ~ 8). 본체가 틀린 만큼(정답 − 본체 출력)을 배운다
-    int hidden = 256;           // 은닉 크기 (16의 배수, 16 ~ 256). 학습 시작 때 정하고 이후 바꿀 수 없다
+    int hidden = 256;           // 망 타입: 은닉 크기 128 | 256. 학습 시작 때 정하고 이후 바꿀 수 없다
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
     bool mirror_aug = false;    // 좌우 반전 (캐슬링 없는 샘플만, 확률 0.5)
@@ -82,7 +80,7 @@ struct TrainConfig {
     double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
     double w_trap = 0.0;  // 함정 수 추세 항 (targets.h trap_trend). 0 = 끔 (기력 검증 전까지 기본 끔)
     bool fast_quiet_only = true;   // 학습·검증에 조용한 샘플만 (SF_NOISY 없는 것). 데이터는 모두 기록된다.
-                                   // SPRT H1 (2 시드) 로 기본 켬. 이 키가 없는 이전 설정 파일은 끔으로 읽는다 (load)
+                                   // SPRT H1 (2 시드) 로 기본 켬
     int quiet_margin = 60;         // 기록 시: |정적 재료 − 재료 QS| > margin 이면 시끄러운 샘플
 
     // ---- 모드 B (DEEP, §6.4)
@@ -118,8 +116,6 @@ struct TrainConfig {
         kv.set("lr_schedule", lr_schedule == LrSchedule::COSINE ? "cosine" : "step");
         kv.set("lr_min", lr_min);
         kv.set("lr_cosine_gens", lr_cosine_gens);
-        kv.set("out_buckets", out_buckets);
-        kv.set("dendrites", dendrites);
         kv.set("hidden", hidden);
         kv.set("max_plies", max_plies);
         kv.set("loss", loss_name(loss));
@@ -227,20 +223,10 @@ struct TrainConfig {
             }
             else if (k == "lr_min") lr_min = std::max(0.0, std::stod(v));
             else if (k == "lr_cosine_gens") lr_cosine_gens = std::max(1, std::stoi(v));
-            else if (k == "out_buckets") {
-                const int n = std::stoi(v);
-                if (n != 1 && n != eval::OUT_BUCKETS_MAX) throw std::invalid_argument("out_buckets");
-                out_buckets = n;
-            }
             else if (k == "hidden") {
                 const int n = std::stoi(v);
-                if (n < eval::HIDDEN_MIN || n > eval::HIDDEN || n % 16) throw std::invalid_argument("hidden");
+                if (!eval::valid_hidden(n)) throw std::invalid_argument("hidden");
                 hidden = n;
-            }
-            else if (k == "dendrites") {
-                const int n = std::stoi(v);
-                if (n < 0 || n > eval::DENDRITES_MAX) throw std::invalid_argument("dendrites");
-                dendrites = n;
             }
             else if (k == "deep_depth") deep_depth = std::max(1, std::stoi(v));
             else if (k == "deep_nodes") deep_nodes = std::max(1, std::stoi(v));
@@ -277,7 +263,6 @@ struct TrainConfig {
             if (err) *err = "설정 파일을 읽을 수 없음: " + path;
             return false;
         }
-        if (!kv.has("fast_quiet_only")) fast_quiet_only = false;  // 3.1 이전 실행: 이전 동작 유지
         for (const auto& [k, v] : kv.items())
             if (!set(k, v, err)) {
                 if (err) *err = k + ": " + *err;
@@ -296,18 +281,10 @@ struct TrainConfig {
         util::KvConfig kv;
         to_kv(kv);
         static const char* ignore[] = {"workers", "train_threads", "ckpt_every_games", "ckpt_every_batches", "max_gens"};
-        // 3.1 에서 생긴 키: 3.0 과 같은 동작인 값이면 해시에서 뺀다 (3.0 체크포인트 재개 시 헛된 '설정 바뀜' 알림 방지)
-        static const char* added31[] = {"w_trap", "fast_quiet_only", "quiet_margin", "lr_schedule", "lr_min",
-                                        "lr_cosine_gens", "out_buckets", "dendrites", "hidden"};
-        util::KvConfig def;
-        TrainConfig legacy;
-        legacy.fast_quiet_only = false;  // 3.0 동작
-        legacy.to_kv(def);
         uint32_t h = 2166136261u;
         for (const auto& [k, v] : kv.items()) {
             bool skip = false;
             for (const char* ig : ignore) skip |= k == ig;
-            for (const char* a : added31) skip |= k == a && def.get(k) == v;
             if (skip) continue;
             for (char c : k + "=" + v + ";") h = (h ^ uint32_t(uint8_t(c))) * 16777619u;
         }

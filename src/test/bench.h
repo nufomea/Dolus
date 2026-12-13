@@ -30,6 +30,7 @@ inline constexpr int BenchDepth = 9;
 inline constexpr uint64_t BenchSignature = 234064;  // 3.1 (Phase 2: rfp·iir·lmp·futility·see 켬, HCE, 깊이 9, 1 쓰레드)
 inline constexpr uint64_t NnueBenchSignature = 187998;    // 3.1 (Phase 2 켬, iir·see 포함, 무작위 망 seed 7, 깊이 9, 1 쓰레드)
 inline constexpr uint64_t NnueBenchSeed = 7;
+inline constexpr uint64_t NnueBenchSignature128 = 397503;  // H128 시험 망 (같은 시드, 깊이 9, 1 쓰레드)
 
 inline std::vector<std::string> load_bench_fens(const std::string& path) {
     std::vector<std::string> fens;
@@ -51,7 +52,9 @@ struct BenchResult {
 };
 
 // 포지션마다 새 대국처럼(TT·캐시 비움) 고정 깊이 탐색. 노드 합계가 서명이다 (결정적).
-inline BenchResult run_bench(int depth, const std::string& path, std::ostream& out, bool verbose = true, bool nnue = false) {
+// nnue: 고정 시드 무작위 시험 망으로 (hidden: 망 타입 128 | 256)
+inline BenchResult run_bench(int depth, const std::string& path, std::ostream& out, bool verbose = true, bool nnue = false,
+                             int hidden = eval::HIDDEN) {
     BenchResult br;
     // NNUE 벤치: 공유 망을 시험 망으로 잠시 바꾸고 끝나면 되돌린다
     struct Restore {
@@ -66,7 +69,7 @@ inline BenchResult run_bench(int depth, const std::string& path, std::ostream& o
         restore.net = eval::current_network();
         restore.path = eval::current_network_path();
         restore.active = true;
-        eval::set_network(std::shared_ptr<const eval::Network>(eval::make_random_network(NnueBenchSeed)), "<bench>");
+        eval::set_network(std::shared_ptr<const eval::Network>(eval::make_random_network(NnueBenchSeed, hidden)), "<bench>");
     }
     const std::vector<std::string> fens = load_bench_fens(path);
     if (fens.empty()) {
@@ -97,7 +100,7 @@ inline BenchResult run_bench(int depth, const std::string& path, std::ostream& o
     }
     br.time_ms = sw.elapsed_ms();
     br.ok = true;
-    out << (nnue ? "NNUE 벤치 (무작위 시험 망, " + std::string(util::SIMD_NAME) + "): 깊이 " : "벤치 (HCE): 깊이 ") << depth << ", " << br.positions << "개 포지션, 노드(서명) " << br.nodes << ", "
+    out << (nnue ? "NNUE 벤치 (무작위 시험 망 H" + std::to_string(hidden) + ", " + std::string(util::SIMD_NAME) + "): 깊이 " : "벤치 (HCE): 깊이 ") << depth << ", " << br.positions << "개 포지션, 노드(서명) " << br.nodes << ", "
         << br.time_ms << " ms, NPS " << search::format_nps(br.time_ms ? br.nodes * 1000 / uint64_t(br.time_ms) : br.nodes)
         << "\n";
     return br;

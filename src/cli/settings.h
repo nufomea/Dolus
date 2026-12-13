@@ -27,7 +27,6 @@ namespace dolus::cli {
 
 // 사용자 설정 (dolus.cfg 에 저장)
 struct Settings {
-    static constexpr int SettingsRev = 2;  // 설정 파일 판 (2: 3.1, iir·see 기본 켬)
     search::EngineOptions engine;
     search::SearchLimits limits;   // 대국 기본 제한
     bool live_stats = true;
@@ -66,18 +65,14 @@ struct Settings {
         f.rfp = kv.get_bool("prune_rfp", f.rfp);
         f.lmp = kv.get_bool("prune_lmp", f.lmp);
         f.futility = kv.get_bool("prune_futility", f.futility);
-        // 설정 판 2 (3.1): iir·see 기본 켬. 이전 파일은 그때 기본값(끔)을 그대로 저장했으므로 두 키를 무시하고 새 기본값을 쓴다
-        if (kv.get_int("settings_rev", 1) >= SettingsRev) {
-            f.iir = kv.get_bool("prune_iir", f.iir);
-            f.see_prune = kv.get_bool("prune_see", f.see_prune);
-        }
+        f.iir = kv.get_bool("prune_iir", f.iir);
+        f.see_prune = kv.get_bool("prune_see", f.see_prune);
         engine.hce_exchange = kv.get_bool("hce_exchange", engine.hce_exchange);
         return true;
     }
 
     bool save() const {
         util::KvConfig kv;
-        kv.set("settings_rev", SettingsRev);
         kv.set("eval_mode", eval::eval_mode_name(engine.eval_mode));
         kv.set("hce_weight", engine.hce_weight);
         kv.set("threads", engine.threads);

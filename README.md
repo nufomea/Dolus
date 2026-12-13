@@ -7,7 +7,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 - 변경 기록: [docs/CHANGELOG.md](docs/CHANGELOG.md)
 - 현재 버전: **3.1**
   - 탐색: PVS·Aspiration·NMP(검증)·LMR·히스토리·단계식 수 정렬·체크 연장, 가지치기(RFP·LMP·Futility·IIR·SEE), Lazy SMP, 근사 최선수 랜덤 선택
-  - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON, 은닉 크기 망별 설정, 출력 버킷·수지상 가지(잔차 학습) 선택), HCE(9개 카테고리, 교환 성향 선택), hybrid
+  - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON, 망 타입 H128·H256 선택), HCE(9개 카테고리, 교환 성향 선택), hybrid
   - 학습(FAST): 조용한 샘플 위주 학습, 에폭 1 (3.1 SPRT로 기본 켬), 코사인 학습률 선택
   - 학습: 모드 A(FAST, 깊이 1 + HCE 정답), 모드 B(DEEP, 얕은 탐색 + 게이트 SPRT), 중단·재개 비트 일치, Chess960 시작 배치
   - 대국: 대화형 CLI(평가치는 둔 쪽 입장으로 표시), UCI(UCI_Chess960), 종료 시 수순 출력
@@ -25,6 +25,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ./dolus3 test nnue-gen nets/test.nnue   # 무작위 시험 망 파일 생성 → 대화형에서 `net nets/test.nnue`
 ./dolus3 train new a1 fast        # 학습 실행 만들기 (runs/a1/config.cfg)
 ./dolus3 train config a1 games_per_gen 500
+./dolus3 train config a1 hidden 128   # 망 타입 H128 (기본 256, 학습 시작 전에만)
 ./dolus3 train start a1 threads 4 # 학습 (실행 중 stop / status). 다시 start/resume 하면 이어서
                                   #   loss 읽는 법은 기획서 §6.1 (train_loss 증가는 기력 저하 신호가 아님)
 ./dolus3 train status a1          # 진행 상황, log.csv 마지막 행
