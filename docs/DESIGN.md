@@ -488,7 +488,7 @@ d 12/19  -0.45 (흑 입장)  nodes 3,452,100  nps 412k  2.37s  hash 23.4%  tt 41
 
 - 통과 폰 추가: 연결 +30%, 경로가 빔 +20%, 보호 +15%, 엔드게임에서 킹 거리(아군 −2, 상대 +5 / 칸), 규칙의 사각형을 벗어난 폰 엔드게임 +300(eg).
 
-#### 5.1.4 교환 성향 (`hce_exchange`, 기본 끔: SPRT 미판정)
+#### 5.1.4 교환 성향 (`hce_exchange`, 기본 끔: 사용자 선택)
 - 의도: 유리하면 변수를 줄여 승리를 굳히도록 기물 교환을 유도하고 상대의 교환 제안을 거절하지 않게, 불리하면 변수를 남기도록 교환을 피하게 합니다.
 - 계산 (백 기준 cp, 카테고리 밖이라 배수 없음):
   ```
@@ -500,6 +500,7 @@ d 12/19  -0.45 (흑 입장)  nodes 3,452,100  nps 412k  2.37s  hash 23.4%  tt 41
   - 예: 룩 하나 앞섬(480), 퀸이 있을 때 phase 10 → +28, 퀸을 바꾼 뒤 phase 2 → +44.
 - tapered 합계에 더한 뒤 메이트 범위 밖으로 자릅니다. `eval` 분해표에 "교환 성향" 줄로 보입니다.
 - 스위치는 엔진 옵션 `hce_exchange`(EvalContext로 전달)이고, 계수는 `HceWeights`의 `exchangePct`, `exchangeCap`입니다.
+- 3.1 측정(수당 20ms, 3000판)은 +8.6 Elo로 미판정이었습니다. 기력 차이는 작고 대국 성향(앞서면 교환, 뒤지면 회피)을 바꾸는 기능이라 사용자가 고르게 둡니다.
 - 학습 타깃의 HCE(`selfplay.h`)는 `HceExchangeDefault`를 따릅니다.
 
 ### 5.2 NNUE (`nnue_*.h`)
@@ -767,7 +768,7 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 | `random_margin`, `random_until_ply`, `random_candidates`, `random_mode`, `random_temp` | 0, 0, 4, uniform, 1 | 근사 최선수 랜덤 선택 |
 | `prune_rfp`, `prune_lmp`, `prune_futility` | true | 가지치기 (§4.2) |
 | `prune_iir`, `prune_see` | true (3.1) | 가지치기 (§4.2). 설정 판(`settings_rev`)이 없는 이전 `dolus.cfg`는 이 두 키를 무시하고 새 기본값을 씁니다(이전 기본값 false가 그대로 저장돼 있기 때문) |
-| `hce_exchange` | false (SPRT 미판정) | HCE 교환 성향 (§5.1.4) |
+| `hce_exchange` | false (사용자 선택) | HCE 교환 성향, 대국 성향 (§5.1.4) |
 
 ### 7.5 학습 명령 (`train …`)
 | 명령 | 기능 |
