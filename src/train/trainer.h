@@ -135,9 +135,12 @@ public:
                 int nu, nt;
                 sample_features(s, mirror, us, nu, them, nt);
                 const float y = net.forward(us, nu, them, nt, sample_bucket(s, net.nb), f);
-                float dy;
-                lsum += loss_and_grad(cfg.loss, y, compute_target(s, cfg, gen), dy);
-                backward(net, us, nu, them, nt, f, dy * inv, g);
+                const float t = compute_target(s, cfg, gen);
+                float dy, dyBase;
+                lsum += loss_and_grad(cfg.loss, y, t, dy);  // 보고하는 손실은 최종 출력(본체 + 가지) 기준
+                if (net.nd) loss_and_grad(cfg.loss, f.yBase, t, dyBase);  // 본체는 가지 없이 원래 정답을 배운다
+                else dyBase = dy;
+                backward(net, us, nu, them, nt, f, dyBase * inv, dy * inv, g);
             }
             shardLoss_[k] = lsum;
         });

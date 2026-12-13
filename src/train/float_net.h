@@ -42,6 +42,7 @@ constexpr uint64_t DENDRITE_SEED = 0xDE4D417EULL;  // 가지 초기값 전용 �
 struct Fwd {
     float accUs[eval::HIDDEN], accThem[eval::HIDDEN];
     float z[DN_MAX];  // 수지상 가지 입력 (clamp 전)
+    float yBase = 0;  // 본체(선형 출력층)만의 출력. 가지는 정답 − yBase 를 배운다 (잔차 학습)
     int bucket = 0;
 };
 
@@ -49,9 +50,12 @@ struct Fwd {
 // (체크포인트·Adam 상태 크기가 설정과 무관하게 일정).
 //   h_i = clamp(acc_i, 0, 1)²                       (us 관점 H개 + them 관점 H개 = 2H)
 //   y   = outB[b] + Σ outW[b]·h + Σ_k dA[b][k] · clamp(z_k, 0, 1)²,   z_k = dB[b][k] + Σ dW[b][k]·h
+// 은닉 크기 hidden(≤ HIDDEN)은 망마다 정한다. 배열의 행 간격은 항상 HIDDEN 이고 앞의 hidden 칸만 쓴다
+// (2H 행은 [차례 관점: 0..hidden) [상대 관점: HIDDEN..HIDDEN+hidden)).
 struct FloatNet {
     std::vector<float> ftW, ftB, outW, outB, dW, dB, dA;
     int nb = 1, nd = 0;  // 사용 중인 출력 버킷 수, 수지상 가지 수
+    int hidden = eval::HIDDEN;
 
     FloatNet()
         : ftW(size_t(eval::INPUTS) * eval::HIDDEN), ftB(eval::HIDDEN), outW(size_t(OB_MAX) * 2 * eval::HIDDEN), outB(OB_MAX),
@@ -78,6 +82,17 @@ struct FloatNet {
         // 확장 부분은 별도 난수로 (버킷·가지를 쓰지 않는 학습은 3.0 과 같은 초기값)
         util::Rng r2(DENDRITE_SEED);  // 호출자 난수 상태를 건드리지 않는다
         init_extension(r2);
+        zero_unused();
+    }
+    // hidden < HIDDEN 이면 쓰지 않는 칸을 0 으로 (양자화 망에도 0 이 들어간다)
+    void zero_unused() {
+        constexpr int HS = eval::HIDDEN;
+        if (hidden >= HS) return;
+        auto z = [&](std::vector<float>& v) {
+            for (size_t base = 0; base < v.size(); base += HS)
+                std::fill(v.begin() + base + hidden, v.begin() + base + HS, 0.0f);
+        };
+        z(ftW); z(ftB); z(outW); z(dW);
     }
     // 버킷 0 을 나머지 버킷에 복사하고, 가지는 a = 0 (출력에 영향 없음), d·e 는 작은 무작위로 둔다
     void init_extension(util::Rng& rng) {
@@ -125,32 +140,34 @@ struct FloatNet {
 
     // 정방향: 차례 기준 출력 (cp/100). f 에 역전파용 중간값을 남긴다
     float forward(const int* us, int nu, const int* them, int nt, int bucket, Fwd& f) const {
-        constexpr int H = eval::HIDDEN;
+        constexpr int HS = eval::HIDDEN;  // 행 간격
+        const int H = hidden;
         float* accUs = f.accUs;
         float* accThem = f.accThem;
         f.bucket = bucket;
         for (int i = 0; i < H; ++i) accUs[i] = accThem[i] = ftB[i];
         for (int k = 0; k < nu; ++k) {
-            const float* r = &ftW[size_t(us[k]) * H];
+            const float* r = &ftW[size_t(us[k]) * HS];
             for (int i = 0; i < H; ++i) accUs[i] += r[i];
         }
         for (int k = 0; k < nt; ++k) {
-            const float* r = &ftW[size_t(them[k]) * H];
+            const float* r = &ftW[size_t(them[k]) * HS];
             for (int i = 0; i < H; ++i) accThem[i] += r[i];
         }
-        const float* w = &outW[size_t(bucket) * 2 * H];
+        const float* w = &outW[size_t(bucket) * 2 * HS];
         float y = outB[bucket];
         for (int k = 0; k < nd; ++k) f.z[k] = dB[bucket * DN_MAX + k];
         for (int i = 0; i < H; ++i) {
             const float a = std::min(1.0f, std::max(0.0f, accUs[i]));
             const float b = std::min(1.0f, std::max(0.0f, accThem[i]));
             const float ha = a * a, hb = b * b;
-            y += ha * w[i] + hb * w[H + i];
+            y += ha * w[i] + hb * w[HS + i];
             for (int k = 0; k < nd; ++k) {
-                const float* d = &dW[size_t(bucket * DN_MAX + k) * 2 * H];
-                f.z[k] += ha * d[i] + hb * d[H + i];
+                const float* d = &dW[size_t(bucket * DN_MAX + k) * 2 * HS];
+                f.z[k] += ha * d[i] + hb * d[HS + i];
             }
         }
+        f.yBase = y;
         for (int k = 0; k < nd; ++k) {
             const float c = std::min(1.0f, std::max(0.0f, f.z[k]));
             y += dA[bucket * DN_MAX + k] * c * c;
@@ -181,6 +198,7 @@ struct FloatNet {
         auto q32 = [](double v) { return int32_t(std::lround(std::max(-2.0e9, std::min(2.0e9, v)))); };
         for (size_t i = 0; i < ftW.size(); ++i) net->ftW[i] = q16(double(ftW[i]) * QA);
         for (int i = 0; i < HIDDEN; ++i) net->ftB[i] = q16(double(ftB[i]) * QA);
+        net->hidden = hidden;
         net->nBuckets = nb;
         net->nDendrites = nd;
         for (int b = 0; b < nb; ++b) {
@@ -209,6 +227,7 @@ struct FloatNet {
         w.f32_array(dB.data(), dB.size());
         w.f32_array(dA.data(), dA.size());
     }
+    // hidden 은 체크포인트 v4 부터 (checkpoint.h 가 따로 읽고 쓴다)
     void read(util::BinReader& r) {
         nb = int(r.u32());
         nd = int(r.u32());
@@ -269,6 +288,7 @@ struct FloatNet {
             }
         nb = n.nBuckets;
         nd = n.nDendrites;
+        hidden = n.hidden;
     }
 };
 
@@ -332,40 +352,46 @@ struct Grad {
     }
 };
 
-// 역전파: dy = dL/dy. f 는 forward 가 남긴 값
-inline void backward(const FloatNet& net, const int* us, int nu, const int* them, int nt, const Fwd& f, float dy, Grad& g) {
-    constexpr int H = eval::HIDDEN;
+// 역전파 (잔차 학습).
+//  - 본체(FT·출력층): dyBase = ∂L(yBase, 정답)/∂yBase. 본체는 가지가 없는 것처럼 원래 정답을 배운다.
+//  - 수지상 가지: dyFull = ∂L(yBase + 가지, 정답)/∂y. 가지의 정답은 "정답 − 본체 출력"(본체가 틀린 만큼)이고,
+//    가지의 기울기는 은닉층(FT)으로 흘려보내지 않는다(기울기 차단). 가지가 없으면 dyFull 은 쓰지 않는다.
+inline void backward(const FloatNet& net, const int* us, int nu, const int* them, int nt, const Fwd& f, float dyBase,
+                     float dyFull, Grad& g) {
+    constexpr int HS = eval::HIDDEN;
+    const int H = net.hidden;
     const int bk = f.bucket;
+    const float dy = dyBase;
     const float* accUs = f.accUs;
     const float* accThem = f.accThem;
-    const float* w = &net.outW[size_t(bk) * 2 * H];
-    float* gw = &g.outW[size_t(bk) * 2 * H];
+    const float* w = &net.outW[size_t(bk) * 2 * HS];
+    float* gw = &g.outW[size_t(bk) * 2 * HS];
     g.usedBucket[bk] = 1;
-    // 가지: dL/dz_k
+    // 가지: dL/dz_k (본체 쪽으로는 흐르지 않음)
     float gz[DN_MAX] = {};
     for (int k = 0; k < net.nd; ++k) {
         const int idx = bk * DN_MAX + k;
         const float z = f.z[k];
         const float c = std::min(1.0f, std::max(0.0f, z));
-        g.dA[idx] += dy * c * c;
-        gz[k] = (z > 0.0f && z < 1.0f) ? dy * net.dA[idx] * 2.0f * z : 0.0f;
+        g.dA[idx] += dyFull * c * c;
+        gz[k] = (z > 0.0f && z < 1.0f) ? dyFull * net.dA[idx] * 2.0f * z : 0.0f;
         g.dB[idx] += gz[k];
     }
-    float dUs[H], dThem[H];
+    float dUs[HS], dThem[HS];
     for (int i = 0; i < H; ++i) {
         const float a = std::min(1.0f, std::max(0.0f, accUs[i]));
         const float b = std::min(1.0f, std::max(0.0f, accThem[i]));
-        const float ha = a * a, hb = b * b;
-        gw[i] += dy * a * a;  // 3.0 과 같은 연산 순서 (버킷·가지 끔일 때 비트 일치)
-        gw[H + i] += dy * b * b;
-        float dha = dy * w[i], dhb = dy * w[H + i];
-        for (int k = 0; k < net.nd; ++k) {
-            if (gz[k] == 0.0f) continue;
-            const size_t base = size_t(bk * DN_MAX + k) * 2 * H;
-            g.dW[base + i] += gz[k] * ha;
-            g.dW[base + H + i] += gz[k] * hb;
-            dha += gz[k] * net.dW[base + i];
-            dhb += gz[k] * net.dW[base + H + i];
+        gw[i] += dy * a * a;  // 3.0 과 같은 연산 순서 (가지 끔일 때 비트 일치)
+        gw[HS + i] += dy * b * b;
+        const float dha = dy * w[i], dhb = dy * w[HS + i];
+        if (net.nd) {
+            const float ha = a * a, hb = b * b;
+            for (int k = 0; k < net.nd; ++k) {
+                if (gz[k] == 0.0f) continue;
+                const size_t base = size_t(bk * DN_MAX + k) * 2 * HS;
+                g.dW[base + i] += gz[k] * ha;
+                g.dW[base + HS + i] += gz[k] * hb;
+            }
         }
         dUs[i] = (accUs[i] > 0.0f && accUs[i] < 1.0f) ? dha * 2.0f * accUs[i] : 0.0f;
         dThem[i] = (accThem[i] > 0.0f && accThem[i] < 1.0f) ? dhb * 2.0f * accThem[i] : 0.0f;
@@ -382,14 +408,14 @@ inline void backward(const FloatNet& net, const int* us, int nu, const int* them
     }
 }
 
-// 3.0 호환 역전파 (버킷 0). accUs/accThem 은 forward(…, accUs, accThem) 가 남긴 값
+// 3.0 호환 역전파 (버킷 0, 가지 없음). accUs/accThem 은 forward(…, accUs, accThem) 가 남긴 값
 inline void backward(const FloatNet& net, const int* us, int nu, const int* them, int nt, const float* accUs,
                      const float* accThem, float dy, Grad& g) {
     Fwd f;
     net.forward(us, nu, them, nt, 0, f);
     (void)accUs;
     (void)accThem;
-    backward(net, us, nu, them, nt, f, dy, g);
+    backward(net, us, nu, them, nt, f, dy, dy, g);
 }
 
 }  // namespace dolus::train

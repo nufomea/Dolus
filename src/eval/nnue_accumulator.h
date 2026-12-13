@@ -27,7 +27,7 @@
 namespace dolus::eval {
 
 
-// 양자화된 망 가중치. FT 가중치는 특징별 행(HIDDEN 개)으로 연속 배치한다.
+// 양자화된 망 가중치. FT 가중치는 특징별 행(HIDDEN 칸 간격, 앞의 hidden 칸 사용)으로 연속 배치한다.
 // 로드/저장/순전파는 eval/nnue.h. 엔진 전체가 읽기 전용으로 공유한다.
 struct alignas(64) Network {
     alignas(64) int16_t ftW[INPUTS * HIDDEN];
@@ -40,6 +40,7 @@ struct alignas(64) Network {
     int32_t dB[OUT_BUCKETS_MAX * DENDRITES_MAX] = {};
     int16_t dA[OUT_BUCKETS_MAX * DENDRITES_MAX] = {};
     int nBuckets = 1, nDendrites = 0;
+    int hidden = HIDDEN;     // 실제 은닉 크기 (행 간격은 항상 HIDDEN, 앞의 hidden 칸만 쓴다)
     uint32_t scale = SCALE;  // 파일 헤더의 SCALE
     bool dotFits32 = true;   // 모든 출력·가지 가중치 행에서 Σ QA²·|w| 가 int32 에 들어가면 SIMD int32 경로 (로드 시 계산)
 
@@ -50,7 +51,7 @@ struct alignas(64) Network {
         const int64_t lim = 2147483647LL;
         auto fits = [&](const int16_t* w) {
             int64_t a = 0, c = 0;
-            for (int i = 0; i < HIDDEN; ++i) {
+            for (int i = 0; i < hidden; ++i) {
                 a += std::abs(int(w[i]));
                 c += std::abs(int(w[HIDDEN + i]));
             }
@@ -76,8 +77,8 @@ inline void refresh(const Network& net, const Position& pos, Color persp, Accumu
     int idx[MAX_ACTIVE];
     const int n = active_features(pos, persp, idx);
     int16_t* out = acc.v[persp];
-    util::vec_copy_i16(out, net.ftB, HIDDEN);
-    for (int i = 0; i < n; ++i) util::vec_add_i16(out, net.row(idx[i]), HIDDEN);
+    util::vec_copy_i16(out, net.ftB, net.hidden);
+    for (int i = 0; i < n; ++i) util::vec_add_i16(out, net.row(idx[i]), net.hidden);
     acc.computed[persp] = true;
 }
 
@@ -109,12 +110,12 @@ inline bool feature_delta(const StateInfo* sp, const StateInfo* sc, Color persp,
 
 inline void apply_delta(const Network& net, const int16_t* src, int16_t* dst, const FeatureDelta& d) {
     if (d.na == 1 && d.ns == 1) {
-        util::vec_add_sub_i16(dst, src, net.row(d.add[0]), net.row(d.sub[0]), HIDDEN);
+        util::vec_add_sub_i16(dst, src, net.row(d.add[0]), net.row(d.sub[0]), net.hidden);
         return;
     }
-    util::vec_copy_i16(dst, src, HIDDEN);
-    for (int i = 0; i < d.na; ++i) util::vec_add_i16(dst, net.row(d.add[i]), HIDDEN);
-    for (int i = 0; i < d.ns; ++i) util::vec_sub_i16(dst, net.row(d.sub[i]), HIDDEN);
+    util::vec_copy_i16(dst, src, net.hidden);
+    for (int i = 0; i < d.na; ++i) util::vec_add_i16(dst, net.row(d.add[i]), net.hidden);
+    for (int i = 0; i < d.ns; ++i) util::vec_sub_i16(dst, net.row(d.sub[i]), net.hidden);
 }
 
 // 루트 캐시: 마지막으로 계산한 전체 포지션의 accumulator 와 기물 배치를 보관한다.
@@ -144,19 +145,19 @@ public:
             for (int pc = 0; pc < PIECE_NB; ++pc) {
                 if (type_of(Piece(pc)) < PAWN || type_of(Piece(pc)) > KING) continue;
                 Bitboard rem = bb_[pc] & ~bb[pc], add = bb[pc] & ~bb_[pc];
-                while (rem) util::vec_sub_i16(v, net.row(psq_index(persp, Piece(pc), pop_lsb(rem))), HIDDEN);
-                while (add) util::vec_add_i16(v, net.row(psq_index(persp, Piece(pc), pop_lsb(add))), HIDDEN);
+                while (rem) util::vec_sub_i16(v, net.row(psq_index(persp, Piece(pc), pop_lsb(rem))), net.hidden);
+                while (add) util::vec_add_i16(v, net.row(psq_index(persp, Piece(pc), pop_lsb(add))), net.hidden);
             }
             const int cp = castling_bits(persp, castling_), cc = castling_bits(persp, pos.castling_rights());
             for (int k = 0; k < CASTLING_FEATURES; ++k) {
                 const int bit = 1 << k;
-                if ((cp & bit) && !(cc & bit)) util::vec_sub_i16(v, net.row(castling_index(persp, k)), HIDDEN);
-                if (!(cp & bit) && (cc & bit)) util::vec_add_i16(v, net.row(castling_index(persp, k)), HIDDEN);
+                if ((cp & bit) && !(cc & bit)) util::vec_sub_i16(v, net.row(castling_index(persp, k)), net.hidden);
+                if (!(cp & bit) && (cc & bit)) util::vec_add_i16(v, net.row(castling_index(persp, k)), net.hidden);
             }
             if (ep_ != pos.ep_square()) {
-                if (ep_ != SQ_NONE) util::vec_sub_i16(v, net.row(ep_index(persp, file_of(ep_))), HIDDEN);
+                if (ep_ != SQ_NONE) util::vec_sub_i16(v, net.row(ep_index(persp, file_of(ep_))), net.hidden);
                 if (pos.ep_square() != SQ_NONE)
-                    util::vec_add_i16(v, net.row(ep_index(persp, file_of(pos.ep_square()))), HIDDEN);
+                    util::vec_add_i16(v, net.row(ep_index(persp, file_of(pos.ep_square()))), net.hidden);
             }
         }
         for (int pc = 0; pc < PIECE_NB; ++pc) bb_[pc] = bb[pc];

@@ -183,7 +183,7 @@ inline bool load_net_file(const std::string& path, std::ostream& out) {
         return false;
     }
     const auto net = eval::current_network();
-    out << "NNUE 망: " << path << " (H=" << eval::HIDDEN << ", SCALE=" << net->scale << ", 출력 연산 "
+    out << "NNUE 망: " << path << " (H=" << net->hidden << ", SCALE=" << net->scale << ", 출력 연산 "
         << (net->dotFits32 ? util::SIMD_NAME : "int64") << ")\n";
     return true;
 }

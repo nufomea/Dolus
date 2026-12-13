@@ -35,7 +35,7 @@ inline const char* phase_name(Phase p) {
 }
 
 constexpr char CKPT_MAGIC[8] = {'D', 'L', 'S', '3', 'C', 'K', 'P', 'T'};
-constexpr uint32_t CKPT_VERSION = 3;  // v3 (3.1): 출력 버킷·수지상 가지. v2 (M9): 게이트 진행(gate_pairs). v1·v2 도 읽는다
+constexpr uint32_t CKPT_VERSION = 4;  // v4 (3.1): 은닉 크기 hidden. v3 (3.1): 출력 버킷·수지상 가지. v2 (M9): 게이트 진행(gate_pairs). v1·v2 도 읽는다
 
 // 이어하기에 필요한 진행 상태 (가중치·Adam 상태는 Trainer 쪽)
 struct TrainState {
@@ -151,6 +151,7 @@ inline std::vector<uint8_t> serialize_checkpoint(const TrainState& st, const Tra
     w.u32(CKPT_VERSION);
     w.u32(eval::arch_hash());
     st.write(w);
+    w.u32(uint32_t(tr.net.hidden));
     tr.net.write(w);
     tr.opt.write(w);
     w.u32(util::crc32(w.data()));
@@ -175,10 +176,13 @@ inline bool deserialize_checkpoint(const std::vector<uint8_t>& b, TrainState& st
     TrainState s;
     s.read(r, version);
     if (version >= 3) {
+        tr.net.hidden = version >= 4 ? int(r.u32()) : eval::HIDDEN;
+        if (tr.net.hidden < eval::HIDDEN_MIN || tr.net.hidden > eval::HIDDEN || tr.net.hidden % 16) return fail("체크포인트 은닉 크기 오류");
         tr.net.read(r);
         if (tr.net.nb < 1 || tr.net.nb > OB_MAX || tr.net.nd < 0 || tr.net.nd > DN_MAX) return fail("체크포인트 망 형식 오류");
         tr.opt.read(r);
     } else {
+        tr.net.hidden = eval::HIDDEN;
         tr.net.read_legacy(r);  // 3.0 이전: 출력 1개 → 버킷 0
         tr.opt.read_legacy(r);
     }

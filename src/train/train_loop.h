@@ -139,16 +139,26 @@ public:
             if (ctl.verbose)
                 out << "재개: 세대 " << st_.gen << ", " << phase_name(st_.phase) << " 단계"
                     << (usedPrev ? " (checkpoint.bin 손상 → checkpoint.prev.bin 사용)" : "") << "\n";
+            if (tr_.net.hidden != cfg_.hidden) {
+                out << "은닉 크기는 학습 중에 바꿀 수 없습니다 (체크포인트 " << tr_.net.hidden << ", 설정 " << cfg_.hidden
+                    << "). 체크포인트 값으로 계속합니다.\n";
+                cfg_.hidden = tr_.net.hidden;
+            }
             if (st_.cfg_hash != cfg_.hash())
                 out << "주의: 결과에 영향을 주는 설정이 체크포인트 이후 바뀌었습니다. 새 설정으로 계속합니다"
                        " (중단 없이 돌린 결과와 비트 일치는 보장되지 않음).\n";
         } else {
+            tr_.net.hidden = cfg_.hidden;
             tr_.init(cfg_.seed);
             if (!cfg_.from.empty()) {
                 std::string err;
                 auto n = eval::load_network(cfg_.from, &err);
                 if (!n) {
                     out << "시작 망 불러오기 실패: " << err << "\n";
+                    return 1;
+                }
+                if (n->hidden != cfg_.hidden) {
+                    out << "시작 망의 은닉 크기(" << n->hidden << ")가 설정 hidden(" << cfg_.hidden << ")과 다릅니다\n";
                     return 1;
                 }
                 tr_.net.from_network(*n);

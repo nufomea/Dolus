@@ -47,22 +47,25 @@ public:
         // FT: 건드린 행만 (행 번호 오름차순으로 처리해 순서 무관하게 결정적)
         std::vector<int> rows = g.rows;
         std::sort(rows.begin(), rows.end());
+        const int Hn = net.hidden;  // 실제 은닉 크기 (행 간격은 H)
         for (int r : rows)
-            for (int i = 0; i < H; ++i) {
+            for (int i = 0; i < Hn; ++i) {
                 const size_t k = size_t(r) * H + i;
                 upd(net.ftW[k], g.ftW[k], k, lr, bc1, bc2);
             }
-        for (int i = 0; i < H; ++i) upd(net.ftB[i], g.ftB[i], ftN + i, lr, bc1, bc2);
+        for (int i = 0; i < Hn; ++i) upd(net.ftB[i], g.ftB[i], ftN + i, lr, bc1, bc2);
         // 출력층: 이번 배치에서 쓴 버킷만 (FT 와 같은 지연 방식), 가지는 사용 중인 것만
         for (int b = 0; b < net.nb; ++b) {
             if (!g.usedBucket[b]) continue;
-            for (size_t i = size_t(b) * 2 * H; i < size_t(b + 1) * 2 * H; ++i)
-                upd(net.outW[i], g.outW[i], FloatNet::OFF_OUTW + i, lr, bc1, bc2);
+            for (int half = 0; half < 2; ++half)
+                for (size_t i = size_t(b) * 2 * H + size_t(half) * H, e = i + Hn; i < e; ++i)
+                    upd(net.outW[i], g.outW[i], FloatNet::OFF_OUTW + i, lr, bc1, bc2);
             upd(net.outB[b], g.outB[b], FloatNet::OFF_OUTB + b, lr, bc1, bc2, false);
             for (int k = 0; k < net.nd; ++k) {
                 const int idx = b * DN_MAX + k;
-                for (size_t i = size_t(idx) * 2 * H; i < size_t(idx + 1) * 2 * H; ++i)
-                    upd(net.dW[i], g.dW[i], FloatNet::OFF_DW + i, lr, bc1, bc2);
+                for (int half = 0; half < 2; ++half)
+                    for (size_t i = size_t(idx) * 2 * H + size_t(half) * H, e = i + Hn; i < e; ++i)
+                        upd(net.dW[i], g.dW[i], FloatNet::OFF_DW + i, lr, bc1, bc2);
                 upd(net.dB[idx], g.dB[idx], FloatNet::OFF_DB + idx, lr, bc1, bc2, false);
                 upd(net.dA[idx], g.dA[idx], FloatNet::OFF_DA + idx, lr, bc1, bc2);
             }

@@ -17,6 +17,8 @@
 #pragma once
 
 #include <cstring>
+#include <algorithm>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -36,8 +38,8 @@ namespace dolus::eval {
 // 최종 cp = out · scale / (QA·QB)
 inline int64_t screlu_pair_dot(const Network& net, const int16_t* us, const int16_t* them, const int16_t* w) {
     if (net.dotFits32)
-        return int64_t(util::screlu_dot_i32(us, w, HIDDEN, QA)) + int64_t(util::screlu_dot_i32(them, w + HIDDEN, HIDDEN, QA));
-    return util::screlu_dot_i64(us, w, HIDDEN, QA) + util::screlu_dot_i64(them, w + HIDDEN, HIDDEN, QA);
+        return int64_t(util::screlu_dot_i32(us, w, net.hidden, QA)) + int64_t(util::screlu_dot_i32(them, w + HIDDEN, net.hidden, QA));
+    return util::screlu_dot_i64(us, w, net.hidden, QA) + util::screlu_dot_i64(them, w + HIDDEN, net.hidden, QA);
 }
 
 inline Value output(const Network& net, const Accumulator& acc, Color stm, int bucket = 0) {
@@ -75,26 +77,28 @@ inline Value evaluate_full(const Network& net, const Position& pos) {
 }
 
 // ---- 파일 입출력 -------------------------------------------------------------
-// magic "DLS3NNUE" | version u32 | arch_hash u32 | H u32 | QA u32 | QB u32 | SCALE u32
+// magic "DLS3NNUE" | version u32 | arch_hash u32 | H u32 | QA u32 | QB u32 | SCALE u32   (H: 16의 배수 16~256, v1 은 256)
 // [v2] nBuckets u32 | nDendrites u32
 // ft_weights int16[780·H] | ft_bias int16[H] | out_weights int16[nb·2H] | out_bias int32[nb]
 // [v2] dend_weights int16[nb·nd·2H] | dend_bias int32[nb·nd] | dend_amp int16[nb·nd]
 // checksum u32 (앞의 모든 바이트의 CRC-32). 모든 값은 리틀엔디언.
-// 버킷 1·가지 0 인 망은 v1 형식으로 저장한다 (이전 엔진과 호환, 파일 크기 400,936바이트).
-inline size_t nnue_file_size(int nb, int nd) {
-    const bool v1 = nb == 1 && nd == 0;
-    return 8 + 6 * 4 + (v1 ? 0 : 8) + size_t(INPUTS) * HIDDEN * 2 + HIDDEN * 2 + size_t(nb) * (2 * HIDDEN * 2 + 4)
-         + size_t(nb) * nd * (2 * HIDDEN * 2 + 4 + 2) + 4;
+// 아래 배열의 2H 행은 [차례 관점 H][상대 관점 H] 순서. 버킷 1·가지 0·H 256 인 망은 v1 형식으로 저장한다 (이전 엔진과 호환, 파일 크기 400,936바이트).
+inline bool is_v1_shape(int nb, int nd, int h) { return nb == 1 && nd == 0 && h == HIDDEN; }
+inline size_t nnue_file_size(int nb, int nd, int h = HIDDEN) {
+    const bool v1 = is_v1_shape(nb, nd, h);
+    return 8 + 6 * 4 + (v1 ? 0 : 8) + size_t(INPUTS) * h * 2 + h * 2 + size_t(nb) * (2 * h * 2 + 4)
+         + size_t(nb) * nd * (2 * h * 2 + 4 + 2) + 4;
 }
 constexpr size_t NNUE_FILE_SIZE = 8 + 6 * 4 + size_t(INPUTS) * HIDDEN * 2 + HIDDEN * 2 + 2 * HIDDEN * 2 + 4 + 4;  // v1
 
 inline std::vector<uint8_t> serialize(const Network& net) {
-    const bool v1 = net.nBuckets == 1 && net.nDendrites == 0;
+    const bool v1 = is_v1_shape(net.nBuckets, net.nDendrites, net.hidden);
+    const int H = net.hidden;
     util::BinWriter w;
     w.bytes(NNUE_MAGIC, 8);
     w.u32(v1 ? NNUE_VERSION_V1 : NNUE_VERSION);
     w.u32(arch_hash());
-    w.u32(HIDDEN);
+    w.u32(uint32_t(H));
     w.u32(QA);
     w.u32(QB);
     w.u32(net.scale);
@@ -102,12 +106,18 @@ inline std::vector<uint8_t> serialize(const Network& net) {
         w.u32(uint32_t(net.nBuckets));
         w.u32(uint32_t(net.nDendrites));
     }
-    w.i16_array(net.ftW, size_t(INPUTS) * HIDDEN);
-    w.i16_array(net.ftB, HIDDEN);
-    for (int b = 0; b < net.nBuckets; ++b) w.i16_array(net.out_row(b), 2 * HIDDEN);
+    for (int f = 0; f < INPUTS; ++f) w.i16_array(net.row(f), H);
+    w.i16_array(net.ftB, H);
+    for (int b = 0; b < net.nBuckets; ++b) {
+        w.i16_array(net.out_row(b), H);
+        w.i16_array(net.out_row(b) + HIDDEN, H);
+    }
     for (int b = 0; b < net.nBuckets; ++b) w.i32(net.outB[b]);
     for (int b = 0; b < net.nBuckets; ++b)
-        for (int k = 0; k < net.nDendrites; ++k) w.i16_array(net.dend_row(b, k), 2 * HIDDEN);
+        for (int k = 0; k < net.nDendrites; ++k) {
+            w.i16_array(net.dend_row(b, k), H);
+            w.i16_array(net.dend_row(b, k) + HIDDEN, H);
+        }
     for (int b = 0; b < net.nBuckets; ++b)
         for (int k = 0; k < net.nDendrites; ++k) w.i32(net.dB[b * DENDRITES_MAX + k]);
     for (int b = 0; b < net.nBuckets; ++b)
@@ -129,8 +139,10 @@ inline bool deserialize(const std::vector<uint8_t>& bytes, Network& net, std::st
     const uint32_t ver = r.u32(), hash = r.u32(), h = r.u32(), qa = r.u32(), qb = r.u32(), scale = r.u32();
     if (ver != NNUE_VERSION && ver != NNUE_VERSION_V1)
         return fail("지원하지 않는 버전 " + std::to_string(ver) + " (엔진: " + std::to_string(NNUE_VERSION) + ")");
-    if (hash != arch_hash() || h != uint32_t(HIDDEN))
-        return fail("망 구조가 엔진과 다릅니다 (H=" + std::to_string(h) + ", 엔진 H=" + std::to_string(HIDDEN) + ")");
+    if (hash != arch_hash() || h < uint32_t(HIDDEN_MIN) || h > uint32_t(HIDDEN) || h % 16 != 0)
+        return fail("망 구조가 엔진과 다릅니다 (H=" + std::to_string(h) + ", 엔진은 16의 배수 " + std::to_string(HIDDEN_MIN)
+                    + "~" + std::to_string(HIDDEN) + ")");
+    if (ver == NNUE_VERSION_V1 && h != uint32_t(HIDDEN)) return fail("v1 망은 H=" + std::to_string(HIDDEN) + " 이어야 합니다");
     if (qa != uint32_t(QA) || qb != uint32_t(QB))
         return fail("양자화 상수가 다릅니다 (QA=" + std::to_string(qa) + ", QB=" + std::to_string(qb) + ")");
     if (scale == 0 || scale > 100000) return fail("SCALE 값이 잘못됐습니다: " + std::to_string(scale));
@@ -141,7 +153,8 @@ inline bool deserialize(const std::vector<uint8_t>& bytes, Network& net, std::st
         if (nb < 1 || nb > uint32_t(OUT_BUCKETS_MAX) || nd > uint32_t(DENDRITES_MAX))
             return fail("출력 버킷·수지상 가지 수가 잘못됐습니다 (" + std::to_string(nb) + ", " + std::to_string(nd) + ")");
     }
-    const size_t expect = ver == NNUE_VERSION_V1 ? NNUE_FILE_SIZE : nnue_file_size(int(nb), int(nd)) + (nb == 1 && nd == 0 ? 8 : 0);
+    const size_t expect = ver == NNUE_VERSION_V1 ? NNUE_FILE_SIZE
+                                                 : nnue_file_size(int(nb), int(nd), int(h)) + (is_v1_shape(int(nb), int(nd), int(h)) ? 8 : 0);
     if (bytes.size() != expect)
         return fail("파일 크기 불일치 (" + std::to_string(bytes.size()) + " / 기대 " + std::to_string(expect) + " 바이트)");
     const uint32_t stored = uint32_t(bytes[bytes.size() - 4]) | uint32_t(bytes[bytes.size() - 3]) << 8
@@ -150,12 +163,26 @@ inline bool deserialize(const std::vector<uint8_t>& bytes, Network& net, std::st
     net.scale = scale;
     net.nBuckets = int(nb);
     net.nDendrites = int(nd);
-    r.i16_array(net.ftW, size_t(INPUTS) * HIDDEN);
-    r.i16_array(net.ftB, HIDDEN);
-    for (int b = 0; b < net.nBuckets; ++b) r.i16_array(net.outW + size_t(b) * 2 * HIDDEN, 2 * HIDDEN);
+    const int H = int(h);
+    net.hidden = H;
+    // 쓰지 않는 칸(H < HIDDEN)은 0 으로 둔다
+    std::fill(std::begin(net.ftW), std::end(net.ftW), int16_t(0));
+    std::fill(std::begin(net.ftB), std::end(net.ftB), int16_t(0));
+    std::fill(std::begin(net.outW), std::end(net.outW), int16_t(0));
+    std::fill(std::begin(net.dW), std::end(net.dW), int16_t(0));
+    for (int f = 0; f < INPUTS; ++f) r.i16_array(net.ftW + size_t(f) * HIDDEN, H);
+    r.i16_array(net.ftB, H);
+    for (int b = 0; b < net.nBuckets; ++b) {
+        r.i16_array(net.outW + size_t(b) * 2 * HIDDEN, H);
+        r.i16_array(net.outW + size_t(b) * 2 * HIDDEN + HIDDEN, H);
+    }
     for (int b = 0; b < net.nBuckets; ++b) net.outB[b] = r.i32();
     for (int b = 0; b < net.nBuckets; ++b)
-        for (int k = 0; k < net.nDendrites; ++k) r.i16_array(net.dW + size_t(b * DENDRITES_MAX + k) * 2 * HIDDEN, 2 * HIDDEN);
+        for (int k = 0; k < net.nDendrites; ++k) {
+            int16_t* d = net.dW + size_t(b * DENDRITES_MAX + k) * 2 * HIDDEN;
+            r.i16_array(d, H);
+            r.i16_array(d + HIDDEN, H);
+        }
     for (int b = 0; b < net.nBuckets; ++b)
         for (int k = 0; k < net.nDendrites; ++k) net.dB[b * DENDRITES_MAX + k] = r.i32();
     for (int b = 0; b < net.nBuckets; ++b)

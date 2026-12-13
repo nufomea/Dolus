@@ -58,7 +58,8 @@ struct TrainConfig {
     double lr_min = 5e-5;       // cosine: 바닥 학습률
     int lr_cosine_gens = 200;   // cosine: 이 세대에 lr_min 에 닿고 이후 유지
     int out_buckets = 1;        // 출력 버킷 수 (1 | 8, 기물 수 기준)
-    int dendrites = 0;          // 출력층 수지상 가지 수 (0 ~ 8)
+    int dendrites = 0;          // 출력층 수지상 가지 수 (0 ~ 8). 본체가 틀린 만큼(정답 − 본체 출력)을 배운다
+    int hidden = 256;           // 은닉 크기 (16의 배수, 16 ~ 256). 학습 시작 때 정하고 이후 바꿀 수 없다
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
     bool mirror_aug = false;    // 좌우 반전 (캐슬링 없는 샘플만, 확률 0.5)
@@ -119,6 +120,7 @@ struct TrainConfig {
         kv.set("lr_cosine_gens", lr_cosine_gens);
         kv.set("out_buckets", out_buckets);
         kv.set("dendrites", dendrites);
+        kv.set("hidden", hidden);
         kv.set("max_plies", max_plies);
         kv.set("loss", loss_name(loss));
         kv.set("mirror_aug", mirror_aug);
@@ -230,6 +232,11 @@ struct TrainConfig {
                 if (n != 1 && n != eval::OUT_BUCKETS_MAX) throw std::invalid_argument("out_buckets");
                 out_buckets = n;
             }
+            else if (k == "hidden") {
+                const int n = std::stoi(v);
+                if (n < eval::HIDDEN_MIN || n > eval::HIDDEN || n % 16) throw std::invalid_argument("hidden");
+                hidden = n;
+            }
             else if (k == "dendrites") {
                 const int n = std::stoi(v);
                 if (n < 0 || n > eval::DENDRITES_MAX) throw std::invalid_argument("dendrites");
@@ -291,7 +298,7 @@ struct TrainConfig {
         static const char* ignore[] = {"workers", "train_threads", "ckpt_every_games", "ckpt_every_batches", "max_gens"};
         // 3.1 에서 생긴 키: 3.0 과 같은 동작인 값이면 해시에서 뺀다 (3.0 체크포인트 재개 시 헛된 '설정 바뀜' 알림 방지)
         static const char* added31[] = {"w_trap", "fast_quiet_only", "quiet_margin", "lr_schedule", "lr_min",
-                                        "lr_cosine_gens", "out_buckets", "dendrites"};
+                                        "lr_cosine_gens", "out_buckets", "dendrites", "hidden"};
         util::KvConfig def;
         TrainConfig legacy;
         legacy.fast_quiet_only = false;  // 3.0 동작

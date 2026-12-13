@@ -5,7 +5,7 @@
 //
 // 포함할 내용:
 //   - constexpr int PSQ_FEATURES = 768, EXTRA_FEATURES = 12 (castling 4 + ep 8), INPUTS = 780
-//   - constexpr int HIDDEN = 256, QA = 255, QB = 64, SCALE = 400
+//   - constexpr int HIDDEN = 256 (최대, 망별 hidden), QA = 255, QB = 64, SCALE = 400
 //   - constexpr char NNUE_MAGIC[8] = "DLS3NNUE"; NNUE_VERSION; arch_hash()
 //   - 출력층 확장 (파일 v2): 출력 버킷 OUT_BUCKETS_MAX(남은 기물 수 기준), 수지상 가지 DENDRITES_MAX
 //   - 학습 단위: 망 출력 1.0 = 100cp
@@ -28,7 +28,8 @@ constexpr int CASTLING_FEATURES = 4;  // 우리 K, 우리 Q, 상대 K, 상대 Q
 constexpr int EP_FEATURES = 8;        // 앙파상 파일
 constexpr int EXTRA_FEATURES = CASTLING_FEATURES + EP_FEATURES;
 constexpr int INPUTS = PSQ_FEATURES + EXTRA_FEATURES;  // 780
-constexpr int HIDDEN = 256;
+constexpr int HIDDEN = 256;      // 은닉 크기의 최대값 = 배열 행 간격. 망마다 실제 크기 hidden(16의 배수, ≤ HIDDEN)을 쓴다
+constexpr int HIDDEN_MIN = 16;
 constexpr int QA = 255;    // Feature Transformer 양자화 배율
 constexpr int QB = 64;     // 출력 가중치 양자화 배율
 constexpr int SCALE = 400;  // 기본 출력 배율 (파일 헤더 값이 실제로 쓰인다)

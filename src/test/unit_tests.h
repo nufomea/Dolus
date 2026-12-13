@@ -1544,10 +1544,13 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
-    t.push_back({"train", "출력 버킷·수지상 가지: 역전파 == 수치 미분, 양자화 ≈ float, 파일 v2 왕복", [](std::string& msg) {
+    t.push_back({"train", "H128·출력 버킷·수지상 가지(잔차 학습): 역전파 == 수치 미분, 양자화 ≈ float, 파일 v2 왕복", [](std::string& msg) {
+        constexpr int HS = eval::HIDDEN, H = 128;
         auto net = std::make_unique<train::FloatNet>();
+        net->hidden = H;
         util::Rng rng(9);
         net->init(rng);
+        DOLUS_CHECK(net->ftW[HS + H] == 0.0f && net->outW[H] == 0.0f);  // 쓰지 않는 칸은 0
         StateInfo si;
         Position pos;
         DOLUS_CHECK(pos.set(base_fens()[1], si));
@@ -1568,55 +1571,73 @@ inline std::vector<TestCase> all_tests() {
         auto g = std::make_unique<train::Grad>();
         g->clear();
         const float y0 = net->forward(us, nu, th, nt, bk, f);
-        train::backward(*net, us, nu, th, nt, f, 1.0f, *g);
-        auto numeric = [&](float& w) {
+        DOLUS_CHECK(std::abs(y0 - f.yBase) > 1e-4);  // 가지가 출력에 기여
+        train::backward(*net, us, nu, th, nt, f, 1.0f, 1.0f, *g);  // dyBase = dyFull = 1
+        // 가지 매개변수 → ∂y/∂θ, 본체 매개변수 → ∂yBase/∂θ (가지 기울기는 본체로 흐르지 않음)
+        auto numeric = [&](float& w, bool full) {
             const float keep = w, h = 1e-3f;
             train::Fwd ff;
             w = keep + h;
-            const double yp = net->forward(us, nu, th, nt, bk, ff);
+            double yp = net->forward(us, nu, th, nt, bk, ff);
+            if (!full) yp = ff.yBase;
             w = keep - h;
-            const double ym = net->forward(us, nu, th, nt, bk, ff);
+            double ym = net->forward(us, nu, th, nt, bk, ff);
+            if (!full) ym = ff.yBase;
             w = keep;
             return (yp - ym) / (2 * h);
         };
-        const size_t H2 = 2 * eval::HIDDEN;
+        const size_t H2 = 2 * HS;
         int zin = 0;
         for (int k = 0; k < 4; ++k) {
             const int idx = bk * train::DN_MAX + k;
             zin += f.z[k] > 0 && f.z[k] < 1;
-            DOLUS_CHECK(std::abs(numeric(net->dA[idx]) - g->dA[idx]) < 1e-3);
-            DOLUS_CHECK(std::abs(numeric(net->dB[idx]) - g->dB[idx]) < 2e-3);
-            for (size_t i = 3; i < H2; i += 37)
-                DOLUS_CHECK(std::abs(numeric(net->dW[idx * H2 + i]) - g->dW[idx * H2 + i]) < 2e-3);
+            DOLUS_CHECK(std::abs(numeric(net->dA[idx], true) - g->dA[idx]) < 1e-3);
+            DOLUS_CHECK(std::abs(numeric(net->dB[idx], true) - g->dB[idx]) < 2e-3);
+            for (size_t i = 3; i < size_t(H); i += 37) {
+                DOLUS_CHECK(std::abs(numeric(net->dW[idx * H2 + i], true) - g->dW[idx * H2 + i]) < 2e-3);
+                DOLUS_CHECK(std::abs(numeric(net->dW[idx * H2 + HS + i], true) - g->dW[idx * H2 + HS + i]) < 2e-3);
+            }
         }
         DOLUS_CHECK(zin >= 2);
-        for (int i = 0; i < eval::HIDDEN; i += 23) {
-            DOLUS_CHECK(std::abs(numeric(net->outW[bk * H2 + i]) - g->outW[bk * H2 + i]) < 1e-3);
-            DOLUS_CHECK(std::abs(numeric(net->ftB[i]) - g->ftB[i]) < 2e-3);
-            const size_t k = size_t(us[1]) * eval::HIDDEN + i;
-            DOLUS_CHECK(std::abs(numeric(net->ftW[k]) - g->ftW[k]) < 2e-3);
+        int differ = 0;
+        for (int i = 0; i < H; i += 11) {
+            DOLUS_CHECK(std::abs(numeric(net->outW[bk * H2 + i], false) - g->outW[bk * H2 + i]) < 1e-3);
+            DOLUS_CHECK(std::abs(numeric(net->outW[bk * H2 + HS + i], false) - g->outW[bk * H2 + HS + i]) < 1e-3);
+            DOLUS_CHECK(std::abs(numeric(net->ftB[i], false) - g->ftB[i]) < 2e-3);
+            differ += std::abs(numeric(net->ftB[i], true) - g->ftB[i]) > 1e-3;
+            const size_t k = size_t(us[1]) * HS + i;
+            DOLUS_CHECK(std::abs(numeric(net->ftW[k], false) - g->ftW[k]) < 2e-3);
         }
-        DOLUS_CHECK(std::abs(numeric(net->outB[bk]) - g->outB[bk]) < 1e-3);
+        DOLUS_CHECK(differ > 0);  // 최종 출력 기준 기울기와는 다르다 = 차단이 실제로 일어남
+        DOLUS_CHECK(g->ftB[H] == 0.0f && g->outW[bk * H2 + H] == 0.0f);
+        DOLUS_CHECK(std::abs(numeric(net->outB[bk], false) - g->outB[bk]) < 1e-3);
         DOLUS_CHECK(g->usedBucket[bk] && !g->usedBucket[bk == 1 ? 2 : 1]);
         auto q = net->quantize();
-        DOLUS_CHECK(q->nBuckets == 8 && q->nDendrites == 4 && q->dotFits32);
+        DOLUS_CHECK(q->hidden == H && q->nBuckets == 8 && q->nDendrites == 4 && q->dotFits32);
         const Value cp = eval::evaluate_full(*q, pos);
         DOLUS_CHECK_MSG(std::abs(cp - 100.0 * y0) < 3.0, std::to_string(cp) + " vs " + std::to_string(100.0 * y0));
         // 파일 v2 왕복 + float 로 되돌리기
         const std::vector<uint8_t> bytes = eval::serialize(*q);
-        DOLUS_CHECK(bytes.size() == eval::nnue_file_size(8, 4));
+        DOLUS_CHECK(bytes.size() == eval::nnue_file_size(8, 4, H));
         auto q2 = std::make_unique<eval::Network>();
         DOLUS_CHECK(eval::deserialize(bytes, *q2));
-        DOLUS_CHECK(eval::evaluate_full(*q2, pos) == cp);
+        DOLUS_CHECK(q2->hidden == H && eval::evaluate_full(*q2, pos) == cp);
         auto back = std::make_unique<train::FloatNet>();
         back->from_network(*q2);
-        DOLUS_CHECK(back->nb == 8 && back->nd == 4);
+        DOLUS_CHECK(back->nb == 8 && back->nd == 4 && back->hidden == H);
         train::Fwd fb;
         DOLUS_CHECK(std::abs(back->forward(us, nu, th, nt, bk, fb) - y0) < 0.03);
-        // 버킷·가지 없는 망은 v1 파일 그대로
+        // H 256·버킷·가지 없는 망은 v1 파일 그대로, H 128 망은 v2
         auto plain = std::make_unique<train::FloatNet>();
         plain->init(rng);
         DOLUS_CHECK(eval::serialize(*plain->quantize()).size() == eval::NNUE_FILE_SIZE);
+        plain->hidden = H;
+        plain->zero_unused();
+        auto pq = plain->quantize();
+        const std::vector<uint8_t> pb = eval::serialize(*pq);
+        DOLUS_CHECK(pb.size() == eval::nnue_file_size(1, 0, H) && pb.size() < eval::NNUE_FILE_SIZE);
+        auto pq2 = std::make_unique<eval::Network>();
+        DOLUS_CHECK(eval::deserialize(pb, *pq2) && eval::evaluate_full(*pq2, pos) == eval::evaluate_full(*pq, pos));
         return true;
     }});
 
