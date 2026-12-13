@@ -107,6 +107,7 @@ inline SelfplayGame play_fast_game(search::Engine& e, const TrainConfig& cfg, ui
         smp.search_score = clamp_i16(score);
         smp.hce = clamp_i16(eval::evaluate_hce(g.pos(), pawns));
         smp.flags |= SF_HAS_HCE;
+        if (is_noisy(g.pos(), cfg.quiet_margin)) smp.flags |= SF_NOISY;  // 기록은 모두, 거르기는 학습 때 (fast_quiet_only)
         const size_t i = out.samples.size();
         smp.hce_prev_own = i >= 2 ? out.samples[i - 2].hce : smp.hce;
         out.samples.push_back(smp);

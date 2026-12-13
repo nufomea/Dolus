@@ -7,6 +7,7 @@
 //   - constexpr int PSQ_FEATURES = 768, EXTRA_FEATURES = 12 (castling 4 + ep 8), INPUTS = 780
 //   - constexpr int HIDDEN = 256, QA = 255, QB = 64, SCALE = 400
 //   - constexpr char NNUE_MAGIC[8] = "DLS3NNUE"; NNUE_VERSION; arch_hash()
+//   - 출력층 확장 (파일 v2): 출력 버킷 OUT_BUCKETS_MAX(남은 기물 수 기준), 수지상 가지 DENDRITES_MAX
 //   - 학습 단위: 망 출력 1.0 = 100cp
 //
 // 사용처: eval/nnue_features.h, train/float_net.h
@@ -36,7 +37,19 @@ constexpr int SCALE = 400;  // 기본 출력 배율 (파일 헤더 값이 실제
 constexpr int MAX_ACTIVE = 32 + CASTLING_FEATURES + 1;
 
 constexpr char NNUE_MAGIC[8] = {'D', 'L', 'S', '3', 'N', 'N', 'U', 'E'};
-constexpr uint32_t NNUE_VERSION = 1;
+constexpr uint32_t NNUE_VERSION = 2;     // v2: 출력 버킷·수지상 가지 개수를 헤더에 둔다. v1(버킷 1, 가지 0)도 읽고 쓴다
+constexpr uint32_t NNUE_VERSION_V1 = 1;
+
+// 출력층 확장 (DESIGN §5.2.1)
+//  - 출력 버킷: 남은 기물 수(킹 포함 2~32)로 나눠 버킷마다 출력 가중치를 따로 둔다. 1 = 버킷 없음
+//  - 수지상 가지: 출력 뉴런에 비선형 가지 B개를 붙인다. 가지 k: z = d_k·h + e_k, 기여 = a_k·clamp(z,0,1)². 0 = 없음
+constexpr int OUT_BUCKETS_MAX = 8;
+constexpr int DENDRITES_MAX = 8;
+
+// 버킷 번호: pieces = 보드의 전체 기물 수 (킹 포함)
+constexpr int out_bucket(int pieces, int nb) {
+    return nb <= 1 ? 0 : (pieces <= 2 ? 0 : ((pieces - 2) * nb / 32 < nb ? (pieces - 2) * nb / 32 : nb - 1));
+}
 
 // 구조 식별값: 입력/은닉 크기, 활성화, 출력 결합 방식을 FNV-1a 로 섞는다.
 // 구조가 바뀌면 값이 달라져 맞지 않는 망 파일을 거부한다.

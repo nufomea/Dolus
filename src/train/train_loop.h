@@ -172,6 +172,15 @@ public:
             if (ctl.verbose) out << "새 학습 시작: " << dir_ << " (" << train_mode_name(cfg_.mode) << ")\n";
         }
         st_.cfg_hash = cfg_.hash();
+        // 출력 버킷·수지상 가지 설정 적용 (켜면 버킷 0 복사·가지 a = 0 이라 망 출력은 그대로)
+        if (tr_.net.nb != cfg_.out_buckets || tr_.net.nd != cfg_.dendrites) {
+            const int oldNb = tr_.net.nb, oldNd = tr_.net.nd;
+            if (tr_.net.set_shape(cfg_.out_buckets, cfg_.dendrites))
+                for (int b = 1; b < OB_MAX; ++b) tr_.opt.copy_bucket0(b, cfg_.dendrites);
+            if (ctl.verbose)
+                out << "출력층 구조: 버킷 " << oldNb << "→" << cfg_.out_buckets << ", 수지상 가지 " << oldNd << "→"
+                    << cfg_.dendrites << "\n";
+        }
         while (!ctl.stop.load() && (cfg_.max_gens == 0 || st_.gen < cfg_.max_gens)) {
             if (st_.phase == Phase::SELFPLAY) {
                 if (!selfplay_phase(ctl)) return 1;
@@ -309,6 +318,7 @@ private:
             read_samples(data_path(g), v, g == st_.gen ? st_.committed_samples : -1);
             const std::vector<int32_t> gi = game_index(v);
             for (size_t i = 0; i < v.size(); ++i) {
+                if (cfg_.fast_quiet_only && v[i].noisy()) continue;  // 게임 번호는 거르기 전에 매겨 홀드아웃이 그대로
                 const bool held = gi[i] % cfg_.val_every == cfg_.val_every - 1;
                 if (!held) train.push_back(v[i]);
                 else if (g == st_.gen) val.push_back(v[i]);

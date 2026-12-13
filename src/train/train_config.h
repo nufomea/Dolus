@@ -18,8 +18,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <string>
 
+#include "../eval/nnue_arch.h"
 #include "../game/random_pos.h"
 #include "../util/kvconfig.h"
 
@@ -28,6 +30,7 @@ namespace dolus::train {
 
 enum class TrainMode { FAST, DEEP };
 enum class LossKind { MSE, HUBER, SIGMOID };
+enum class LrSchedule { STEP, COSINE };
 
 inline const char* train_mode_name(TrainMode m) { return m == TrainMode::FAST ? "fast" : "deep"; }
 inline const char* loss_name(LossKind l) { return l == LossKind::MSE ? "mse" : l == LossKind::HUBER ? "huber" : "sigmoid"; }
@@ -49,12 +52,17 @@ struct TrainConfig {
     double lr = 1e-3;
     double wd = 1e-5;
     double beta1 = 0.9, beta2 = 0.999;
-    double lr_decay = 0.5;      // 세대 단위 스텝 감쇠: lr · lr_decay^floor(gen / lr_decay_gens)
+    double lr_decay = 0.5;      // step: 세대 단위 스텝 감쇠 lr · lr_decay^floor(gen / lr_decay_gens)
     int lr_decay_gens = 20;
+    LrSchedule lr_schedule = LrSchedule::STEP;
+    double lr_min = 5e-5;       // cosine: 바닥 학습률
+    int lr_cosine_gens = 200;   // cosine: 이 세대에 lr_min 에 닿고 이후 유지
+    int out_buckets = 1;        // 출력 버킷 수 (1 | 8, 기물 수 기준)
+    int dendrites = 0;          // 출력층 수지상 가지 수 (0 ~ 8)
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
     bool mirror_aug = false;    // 좌우 반전 (캐슬링 없는 샘플만, 확률 0.5)
-    int val_every = 50;         // N번째 게임마다 1판을 검증 세트로 (게임 단위, 학습 제외)
+    int val_every = 20;         // N번째 게임마다 1판을 검증 세트로 (게임 단위, 학습 제외)
     int ckpt_every_games = 50;
     int ckpt_every_batches = 2000;
     int max_gens = 0;           // 0 = 무한 (stop 까지)
@@ -72,6 +80,8 @@ struct TrainConfig {
     double fast_gamma = 0.99;
     double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
     double w_trap = 0.0;  // 함정 수 추세 항 (targets.h trap_trend). 0 = 끔 (기력 검증 전까지 기본 끔)
+    bool fast_quiet_only = false;  // 학습·검증에 조용한 샘플만 (SF_NOISY 없는 것). 데이터는 모두 기록된다
+    int quiet_margin = 60;         // 기록 시: |정적 재료 − 재료 QS| > margin 이면 시끄러운 샘플
 
     // ---- 모드 B (DEEP, §6.4)
     int deep_depth = 6;
@@ -103,6 +113,11 @@ struct TrainConfig {
         kv.set("beta2", beta2);
         kv.set("lr_decay", lr_decay);
         kv.set("lr_decay_gens", lr_decay_gens);
+        kv.set("lr_schedule", lr_schedule == LrSchedule::COSINE ? "cosine" : "step");
+        kv.set("lr_min", lr_min);
+        kv.set("lr_cosine_gens", lr_cosine_gens);
+        kv.set("out_buckets", out_buckets);
+        kv.set("dendrites", dendrites);
         kv.set("max_plies", max_plies);
         kv.set("loss", loss_name(loss));
         kv.set("mirror_aug", mirror_aug);
@@ -127,6 +142,8 @@ struct TrainConfig {
         kv.set("w_hce", w_hce);
         kv.set("w_imp", w_imp);
         kv.set("w_trap", w_trap);
+        kv.set("fast_quiet_only", fast_quiet_only);
+        kv.set("quiet_margin", quiet_margin);
         kv.set("deep_depth", deep_depth);
         kv.set("deep_nodes", deep_nodes);
         kv.set("deep_random_margin", deep_random_margin);
@@ -198,6 +215,25 @@ struct TrainConfig {
             else if (k == "w_hce") w_hce = std::stod(v);
             else if (k == "w_imp") w_imp = std::stod(v);
             else if (k == "w_trap") w_trap = std::stod(v);
+            else if (k == "fast_quiet_only") fast_quiet_only = b();
+            else if (k == "quiet_margin") quiet_margin = std::max(0, std::stoi(v));
+            else if (k == "lr_schedule") {
+                if (v == "step") lr_schedule = LrSchedule::STEP;
+                else if (v == "cosine") lr_schedule = LrSchedule::COSINE;
+                else throw std::invalid_argument("lr_schedule");
+            }
+            else if (k == "lr_min") lr_min = std::max(0.0, std::stod(v));
+            else if (k == "lr_cosine_gens") lr_cosine_gens = std::max(1, std::stoi(v));
+            else if (k == "out_buckets") {
+                const int n = std::stoi(v);
+                if (n != 1 && n != eval::OUT_BUCKETS_MAX) throw std::invalid_argument("out_buckets");
+                out_buckets = n;
+            }
+            else if (k == "dendrites") {
+                const int n = std::stoi(v);
+                if (n < 0 || n > eval::DENDRITES_MAX) throw std::invalid_argument("dendrites");
+                dendrites = n;
+            }
             else if (k == "deep_depth") deep_depth = std::max(1, std::stoi(v));
             else if (k == "deep_nodes") deep_nodes = std::max(1, std::stoi(v));
             else if (k == "deep_random_margin") deep_random_margin = std::max(0, std::stoi(v));
@@ -243,7 +279,7 @@ struct TrainConfig {
     bool save(const std::string& path) const {
         util::KvConfig kv;
         to_kv(kv);
-        return kv.save(path, "Dolus 3.0 학습 설정 (train config <name> <키> <값> 으로 수정)");
+        return kv.save(path, "Dolus 3.1 학습 설정 (train config <name> <키> <값> 으로 수정)");
     }
 
     // 결과에 영향을 주는 설정의 해시 (체크포인트에 기록, 재개 시 바뀌었는지 알림)
@@ -251,17 +287,30 @@ struct TrainConfig {
         util::KvConfig kv;
         to_kv(kv);
         static const char* ignore[] = {"workers", "train_threads", "ckpt_every_games", "ckpt_every_batches", "max_gens"};
+        // 3.1 에서 생긴 키: 기본값이면 해시에서 뺀다 (3.0 체크포인트 재개 시 헛된 '설정 바뀜' 알림 방지)
+        static const char* added31[] = {"w_trap", "fast_quiet_only", "quiet_margin", "lr_schedule", "lr_min",
+                                        "lr_cosine_gens", "out_buckets", "dendrites"};
+        util::KvConfig def;
+        TrainConfig{}.to_kv(def);
         uint32_t h = 2166136261u;
         for (const auto& [k, v] : kv.items()) {
             bool skip = false;
             for (const char* ig : ignore) skip |= k == ig;
+            for (const char* a : added31) skip |= k == a && def.get(k) == v;
             if (skip) continue;
             for (char c : k + "=" + v + ";") h = (h ^ uint32_t(uint8_t(c))) * 16777619u;
         }
         return h;
     }
 
-    double lr_at_gen(int gen) const { return lr * std::pow(lr_decay, double(gen / lr_decay_gens)); }
+    double lr_at_gen(int gen) const {
+        if (lr_schedule == LrSchedule::COSINE) {
+            const double x = double(std::min(gen, lr_cosine_gens)) / lr_cosine_gens;
+            const double lo = std::min(lr_min, lr);
+            return lo + (lr - lo) * 0.5 * (1.0 + std::cos(3.14159265358979323846 * x));
+        }
+        return lr * std::pow(lr_decay, double(gen / lr_decay_gens));
+    }
 };
 
 }  // namespace dolus::train

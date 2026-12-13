@@ -29,19 +29,29 @@ namespace dolus::eval {
 
 
 // ---- 순전파 ----------------------------------------------------------------
-// out = Σ clamp(us)²·W_us + Σ clamp(them)²·W_them   (단위 QA²·QB)
-// 최종 cp = (out / QA + outB) · scale / (QA·QB)    (outB 단위 QA·QB)
-inline Value output(const Network& net, const Accumulator& acc, Color stm) {
+// 버킷 b 의 출력층:  sum = Σ clamp(us)²·W_us + Σ clamp(them)²·W_them   (단위 QA²·QB)
+//                    out = sum / QA + outB[b]                          (단위 QA·QB)
+// 수지상 가지 k:     z = (Σ clamp²·dW_k) / QA + dB_k  → [0, QA·QB] 로 자름
+//                    out += (z² / (QA·QB)) · dA_k / QB                (모두 정수, 플랫폼 무관)
+// 최종 cp = out · scale / (QA·QB)
+inline int64_t screlu_pair_dot(const Network& net, const int16_t* us, const int16_t* them, const int16_t* w) {
+    if (net.dotFits32)
+        return int64_t(util::screlu_dot_i32(us, w, HIDDEN, QA)) + int64_t(util::screlu_dot_i32(them, w + HIDDEN, HIDDEN, QA));
+    return util::screlu_dot_i64(us, w, HIDDEN, QA) + util::screlu_dot_i64(them, w + HIDDEN, HIDDEN, QA);
+}
+
+inline Value output(const Network& net, const Accumulator& acc, Color stm, int bucket = 0) {
     const int16_t* us = acc.v[stm];
     const int16_t* them = acc.v[~stm];
-    int64_t sum;
-    if (net.dotFits32)
-        sum = int64_t(util::screlu_dot_i32(us, net.outW, HIDDEN, QA))
-            + int64_t(util::screlu_dot_i32(them, net.outW + HIDDEN, HIDDEN, QA));
-    else
-        sum = util::screlu_dot_i64(us, net.outW, HIDDEN, QA) + util::screlu_dot_i64(them, net.outW + HIDDEN, HIDDEN, QA);
-    const int64_t out = sum / QA + net.outB;
-    int64_t cp = out * int64_t(net.scale) / (int64_t(QA) * QB);
+    int64_t out = screlu_pair_dot(net, us, them, net.out_row(bucket)) / QA + net.outB[bucket];
+    constexpr int64_t ONE = int64_t(QA) * QB;
+    for (int k = 0; k < net.nDendrites; ++k) {
+        const int idx = bucket * DENDRITES_MAX + k;
+        int64_t z = screlu_pair_dot(net, us, them, net.dend_row(bucket, k)) / QA + net.dB[idx];
+        z = z < 0 ? 0 : z > ONE ? ONE : z;
+        out += (z * z / ONE) * net.dA[idx] / QB;
+    }
+    int64_t cp = out * int64_t(net.scale) / ONE;
     // 메이트 범위와 겹치지 않게 자른다
     const int64_t lim = MATE_IN_MAX_PLY - 1;
     if (cp > lim) cp = lim;
@@ -49,9 +59,11 @@ inline Value output(const Network& net, const Accumulator& acc, Color stm) {
     return Value(cp);
 }
 
+inline int bucket_of(const Network& net, const Position& pos) { return out_bucket(popcount(pos.pieces()), net.nBuckets); }
+
 // 증분 경로: 스택 최상단(= pos)을 지연 갱신 후 평가
 inline Value evaluate(const Network& net, const Position& pos, AccumulatorStack& stack) {
-    return output(net, stack.top(net, pos), pos.side_to_move());
+    return output(net, stack.top(net, pos), pos.side_to_move(), bucket_of(net, pos));
 }
 
 // 전체 재계산 경로 (CLI·테스트용, 증분 결과 검증의 기준)
@@ -59,28 +71,47 @@ inline Value evaluate_full(const Network& net, const Position& pos) {
     auto acc = std::make_unique<Accumulator>();
     refresh(net, pos, WHITE, *acc);
     refresh(net, pos, BLACK, *acc);
-    return output(net, *acc, pos.side_to_move());
+    return output(net, *acc, pos.side_to_move(), bucket_of(net, pos));
 }
 
 // ---- 파일 입출력 -------------------------------------------------------------
 // magic "DLS3NNUE" | version u32 | arch_hash u32 | H u32 | QA u32 | QB u32 | SCALE u32
-// ft_weights int16[780·H] | ft_bias int16[H] | out_weights int16[2H] | out_bias int32 | checksum u32
-// checksum = 앞의 모든 바이트의 CRC-32. 모든 값은 리틀엔디언.
-constexpr size_t NNUE_FILE_SIZE = 8 + 6 * 4 + size_t(INPUTS) * HIDDEN * 2 + HIDDEN * 2 + 2 * HIDDEN * 2 + 4 + 4;
+// [v2] nBuckets u32 | nDendrites u32
+// ft_weights int16[780·H] | ft_bias int16[H] | out_weights int16[nb·2H] | out_bias int32[nb]
+// [v2] dend_weights int16[nb·nd·2H] | dend_bias int32[nb·nd] | dend_amp int16[nb·nd]
+// checksum u32 (앞의 모든 바이트의 CRC-32). 모든 값은 리틀엔디언.
+// 버킷 1·가지 0 인 망은 v1 형식으로 저장한다 (이전 엔진과 호환, 파일 크기 400,936바이트).
+inline size_t nnue_file_size(int nb, int nd) {
+    const bool v1 = nb == 1 && nd == 0;
+    return 8 + 6 * 4 + (v1 ? 0 : 8) + size_t(INPUTS) * HIDDEN * 2 + HIDDEN * 2 + size_t(nb) * (2 * HIDDEN * 2 + 4)
+         + size_t(nb) * nd * (2 * HIDDEN * 2 + 4 + 2) + 4;
+}
+constexpr size_t NNUE_FILE_SIZE = 8 + 6 * 4 + size_t(INPUTS) * HIDDEN * 2 + HIDDEN * 2 + 2 * HIDDEN * 2 + 4 + 4;  // v1
 
 inline std::vector<uint8_t> serialize(const Network& net) {
+    const bool v1 = net.nBuckets == 1 && net.nDendrites == 0;
     util::BinWriter w;
     w.bytes(NNUE_MAGIC, 8);
-    w.u32(NNUE_VERSION);
+    w.u32(v1 ? NNUE_VERSION_V1 : NNUE_VERSION);
     w.u32(arch_hash());
     w.u32(HIDDEN);
     w.u32(QA);
     w.u32(QB);
     w.u32(net.scale);
+    if (!v1) {
+        w.u32(uint32_t(net.nBuckets));
+        w.u32(uint32_t(net.nDendrites));
+    }
     w.i16_array(net.ftW, size_t(INPUTS) * HIDDEN);
     w.i16_array(net.ftB, HIDDEN);
-    w.i16_array(net.outW, 2 * HIDDEN);
-    w.i32(net.outB);
+    for (int b = 0; b < net.nBuckets; ++b) w.i16_array(net.out_row(b), 2 * HIDDEN);
+    for (int b = 0; b < net.nBuckets; ++b) w.i32(net.outB[b]);
+    for (int b = 0; b < net.nBuckets; ++b)
+        for (int k = 0; k < net.nDendrites; ++k) w.i16_array(net.dend_row(b, k), 2 * HIDDEN);
+    for (int b = 0; b < net.nBuckets; ++b)
+        for (int k = 0; k < net.nDendrites; ++k) w.i32(net.dB[b * DENDRITES_MAX + k]);
+    for (int b = 0; b < net.nBuckets; ++b)
+        for (int k = 0; k < net.nDendrites; ++k) w.i16(net.dA[b * DENDRITES_MAX + k]);
     w.u32(util::crc32(w.data()));
     return std::move(w.data());
 }
@@ -96,22 +127,39 @@ inline bool deserialize(const std::vector<uint8_t>& bytes, Network& net, std::st
     char magic[8];
     r.bytes(magic, 8);
     const uint32_t ver = r.u32(), hash = r.u32(), h = r.u32(), qa = r.u32(), qb = r.u32(), scale = r.u32();
-    if (ver != NNUE_VERSION) return fail("지원하지 않는 버전 " + std::to_string(ver) + " (엔진: " + std::to_string(NNUE_VERSION) + ")");
+    if (ver != NNUE_VERSION && ver != NNUE_VERSION_V1)
+        return fail("지원하지 않는 버전 " + std::to_string(ver) + " (엔진: " + std::to_string(NNUE_VERSION) + ")");
     if (hash != arch_hash() || h != uint32_t(HIDDEN))
         return fail("망 구조가 엔진과 다릅니다 (H=" + std::to_string(h) + ", 엔진 H=" + std::to_string(HIDDEN) + ")");
     if (qa != uint32_t(QA) || qb != uint32_t(QB))
         return fail("양자화 상수가 다릅니다 (QA=" + std::to_string(qa) + ", QB=" + std::to_string(qb) + ")");
     if (scale == 0 || scale > 100000) return fail("SCALE 값이 잘못됐습니다: " + std::to_string(scale));
-    if (bytes.size() != NNUE_FILE_SIZE)
-        return fail("파일 크기 불일치 (" + std::to_string(bytes.size()) + " / 기대 " + std::to_string(NNUE_FILE_SIZE) + " 바이트)");
+    uint32_t nb = 1, nd = 0;
+    if (ver == NNUE_VERSION) {
+        nb = r.u32();
+        nd = r.u32();
+        if (nb < 1 || nb > uint32_t(OUT_BUCKETS_MAX) || nd > uint32_t(DENDRITES_MAX))
+            return fail("출력 버킷·수지상 가지 수가 잘못됐습니다 (" + std::to_string(nb) + ", " + std::to_string(nd) + ")");
+    }
+    const size_t expect = ver == NNUE_VERSION_V1 ? NNUE_FILE_SIZE : nnue_file_size(int(nb), int(nd)) + (nb == 1 && nd == 0 ? 8 : 0);
+    if (bytes.size() != expect)
+        return fail("파일 크기 불일치 (" + std::to_string(bytes.size()) + " / 기대 " + std::to_string(expect) + " 바이트)");
     const uint32_t stored = uint32_t(bytes[bytes.size() - 4]) | uint32_t(bytes[bytes.size() - 3]) << 8
                           | uint32_t(bytes[bytes.size() - 2]) << 16 | uint32_t(bytes[bytes.size() - 1]) << 24;
     if (util::crc32(bytes.data(), bytes.size() - 4) != stored) return fail("체크섬 불일치 (파일 손상)");
     net.scale = scale;
+    net.nBuckets = int(nb);
+    net.nDendrites = int(nd);
     r.i16_array(net.ftW, size_t(INPUTS) * HIDDEN);
     r.i16_array(net.ftB, HIDDEN);
-    r.i16_array(net.outW, 2 * HIDDEN);
-    net.outB = r.i32();
+    for (int b = 0; b < net.nBuckets; ++b) r.i16_array(net.outW + size_t(b) * 2 * HIDDEN, 2 * HIDDEN);
+    for (int b = 0; b < net.nBuckets; ++b) net.outB[b] = r.i32();
+    for (int b = 0; b < net.nBuckets; ++b)
+        for (int k = 0; k < net.nDendrites; ++k) r.i16_array(net.dW + size_t(b * DENDRITES_MAX + k) * 2 * HIDDEN, 2 * HIDDEN);
+    for (int b = 0; b < net.nBuckets; ++b)
+        for (int k = 0; k < net.nDendrites; ++k) net.dB[b * DENDRITES_MAX + k] = r.i32();
+    for (int b = 0; b < net.nBuckets; ++b)
+        for (int k = 0; k < net.nDendrites; ++k) net.dA[b * DENDRITES_MAX + k] = r.i16();
     if (!r.ok()) return fail("읽기 오류");
     net.update_bounds();
     return true;
@@ -196,7 +244,7 @@ inline std::unique_ptr<Network> make_random_network(uint64_t seed) {
         net->outW[i] = int16_t(sgn * uni(8, 24));
         net->outW[HIDDEN + i] = int16_t(-sgn * uni(8, 24));
     }
-    net->outB = 0;
+    net->outB[0] = 0;
     net->scale = SCALE;
     net->update_bounds();
     return net;

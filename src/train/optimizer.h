@@ -5,7 +5,8 @@
 //
 // 포함할 내용:
 //   - class AdamW { m, v, t; step(FloatNet&, Grad&, lr) (FT 는 건드린 행만: LazyAdam, 가중치 클리핑 포함); 직렬화 }
-//   - 학습률 스케줄은 세대 단위 스텝 감쇠 (TrainConfig::lr_at_gen)
+//   - 학습률 스케줄은 TrainConfig::lr_at_gen (step 감쇠 또는 cosine)
+//   - 3.0 체크포인트의 상태(출력 1개)를 버킷 0 자리로 읽는 read_legacy
 //
 // 사용처: train/trainer.h, train/checkpoint.h
 // 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::train, 상대 경로 include.
@@ -52,8 +53,20 @@ public:
                 upd(net.ftW[k], g.ftW[k], k, lr, bc1, bc2);
             }
         for (int i = 0; i < H; ++i) upd(net.ftB[i], g.ftB[i], ftN + i, lr, bc1, bc2);
-        for (int i = 0; i < 2 * H; ++i) upd(net.outW[i], g.outW[i], ftN + H + i, lr, bc1, bc2);
-        upd(net.outB, g.outB, ftN + 3 * H, lr, bc1, bc2, false);
+        // 출력층: 이번 배치에서 쓴 버킷만 (FT 와 같은 지연 방식), 가지는 사용 중인 것만
+        for (int b = 0; b < net.nb; ++b) {
+            if (!g.usedBucket[b]) continue;
+            for (size_t i = size_t(b) * 2 * H; i < size_t(b + 1) * 2 * H; ++i)
+                upd(net.outW[i], g.outW[i], FloatNet::OFF_OUTW + i, lr, bc1, bc2);
+            upd(net.outB[b], g.outB[b], FloatNet::OFF_OUTB + b, lr, bc1, bc2, false);
+            for (int k = 0; k < net.nd; ++k) {
+                const int idx = b * DN_MAX + k;
+                for (size_t i = size_t(idx) * 2 * H; i < size_t(idx + 1) * 2 * H; ++i)
+                    upd(net.dW[i], g.dW[i], FloatNet::OFF_DW + i, lr, bc1, bc2);
+                upd(net.dB[idx], g.dB[idx], FloatNet::OFF_DB + idx, lr, bc1, bc2, false);
+                upd(net.dA[idx], g.dA[idx], FloatNet::OFF_DA + idx, lr, bc1, bc2);
+            }
+        }
     }
 
     void write(util::BinWriter& w) const {
@@ -65,6 +78,32 @@ public:
         t = r.u64();
         r.f32_array(m_.data(), m_.size());
         r.f32_array(v_.data(), v_.size());
+    }
+    // 3.0 체크포인트 (출력 1개 배치: [ftW][ftB][outW 2H][outB]) → 버킷 0 자리로 옮긴다. 나머지는 0
+    void read_legacy(util::BinReader& r) {
+        constexpr int H = eval::HIDDEN;
+        t = r.u64();
+        std::vector<float> tmp(FloatNet::legacy_param_count());
+        for (std::vector<float>* dst : {&m_, &v_}) {
+            r.f32_array(tmp.data(), tmp.size());
+            std::fill(dst->begin(), dst->end(), 0.0f);
+            std::copy(tmp.begin(), tmp.begin() + FloatNet::OFF_OUTW + 2 * H, dst->begin());
+            (*dst)[FloatNet::OFF_OUTB] = tmp[FloatNet::OFF_OUTW + 2 * H];
+        }
+    }
+    // 버킷 0 의 m·v 를 버킷 b 로 복사 (버킷을 늘릴 때)
+    void copy_bucket0(int b, int nd) {
+        constexpr int H2 = 2 * eval::HIDDEN;
+        for (std::vector<float>* d : {&m_, &v_}) {
+            std::copy(d->begin() + FloatNet::OFF_OUTW, d->begin() + FloatNet::OFF_OUTW + H2, d->begin() + FloatNet::OFF_OUTW + size_t(b) * H2);
+            (*d)[FloatNet::OFF_OUTB + b] = (*d)[FloatNet::OFF_OUTB];
+            for (int k = 0; k < nd; ++k) {
+                const size_t s0 = size_t(k), sb = size_t(b * DN_MAX + k);
+                std::copy(d->begin() + FloatNet::OFF_DW + s0 * H2, d->begin() + FloatNet::OFF_DW + (s0 + 1) * H2, d->begin() + FloatNet::OFF_DW + sb * H2);
+                (*d)[FloatNet::OFF_DB + sb] = (*d)[FloatNet::OFF_DB + s0];
+                (*d)[FloatNet::OFF_DA + sb] = (*d)[FloatNet::OFF_DA + s0];
+            }
+        }
     }
 
 private:

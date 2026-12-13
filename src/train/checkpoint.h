@@ -35,7 +35,7 @@ inline const char* phase_name(Phase p) {
 }
 
 constexpr char CKPT_MAGIC[8] = {'D', 'L', 'S', '3', 'C', 'K', 'P', 'T'};
-constexpr uint32_t CKPT_VERSION = 2;  // v2 (M9): 게이트 진행(gate_pairs). v1 도 읽는다
+constexpr uint32_t CKPT_VERSION = 3;  // v3 (3.1): 출력 버킷·수지상 가지. v2 (M9): 게이트 진행(gate_pairs). v1·v2 도 읽는다
 
 // 이어하기에 필요한 진행 상태 (가중치·Adam 상태는 Trainer 쪽)
 struct TrainState {
@@ -174,8 +174,14 @@ inline bool deserialize_checkpoint(const std::vector<uint8_t>& b, TrainState& st
     if (r.u32() != eval::arch_hash()) return fail("망 구조 불일치");
     TrainState s;
     s.read(r, version);
-    tr.net.read(r);
-    tr.opt.read(r);
+    if (version >= 3) {
+        tr.net.read(r);
+        if (tr.net.nb < 1 || tr.net.nb > OB_MAX || tr.net.nd < 0 || tr.net.nd > DN_MAX) return fail("체크포인트 망 형식 오류");
+        tr.opt.read(r);
+    } else {
+        tr.net.read_legacy(r);  // 3.0 이전: 출력 1개 → 버킷 0
+        tr.opt.read_legacy(r);
+    }
     if (!r.ok() || r.remaining() != 0) return fail("체크포인트 크기 불일치");
     st = s;
     return true;

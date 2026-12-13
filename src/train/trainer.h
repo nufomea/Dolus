@@ -41,6 +41,9 @@ inline uint64_t mix_seed(uint64_t a, uint64_t b, uint64_t c = 0, uint64_t d = 0)
 }
 
 // 손실과 dL/dy (단위 cp/100)
+// 출력 버킷 (엔진 eval::bucket_of 와 같은 규칙: 기물 수 기준)
+inline int sample_bucket(const PackedSample& s, int nb) { return eval::out_bucket(core::popcount(s.occupancy), nb); }
+
 inline double loss_and_grad(LossKind k, float y, float t, float& dy) {
     const double e = double(y) - t;
     switch (k) {
@@ -124,17 +127,17 @@ public:
             double lsum = 0;
             const size_t a = begin + len * size_t(k) / SHARDS, b = begin + len * size_t(k + 1) / SHARDS;
             int us[eval::MAX_ACTIVE], them[eval::MAX_ACTIVE];
-            float accU[eval::HIDDEN], accT[eval::HIDDEN];
+            Fwd f;
             for (size_t i = a; i < b; ++i) {
                 const PackedSample& s = data[perm[i]];
                 const bool mirror = cfg.mirror_aug && s.castling() == 0
                                  && (mix_seed(cfg.seed, uint64_t(gen), uint64_t(epoch), i) & 1);
                 int nu, nt;
                 sample_features(s, mirror, us, nu, them, nt);
-                const float y = net.forward(us, nu, them, nt, accU, accT);
+                const float y = net.forward(us, nu, them, nt, sample_bucket(s, net.nb), f);
                 float dy;
                 lsum += loss_and_grad(cfg.loss, y, compute_target(s, cfg, gen), dy);
-                backward(net, us, nu, them, nt, accU, accT, dy * inv, g);
+                backward(net, us, nu, them, nt, f, dy * inv, g);
             }
             shardLoss_[k] = lsum;
         });
@@ -160,12 +163,12 @@ public:
         parallel_for(SHARDS, threads, [&](int k) {
             const size_t a = data.size() * size_t(k) / SHARDS, b = data.size() * size_t(k + 1) / SHARDS;
             int us[eval::MAX_ACTIVE], them[eval::MAX_ACTIVE];
-            float accU[eval::HIDDEN], accT[eval::HIDDEN];
+            Fwd f;
             for (size_t i = a; i < b; ++i) {
                 const PackedSample& s = data[i];
                 int nu, nt;
                 sample_features(s, false, us, nu, them, nt);
-                const float y = net.forward(us, nu, them, nt, accU, accT);
+                const float y = net.forward(us, nu, them, nt, sample_bucket(s, net.nb), f);
                 float dy;
                 l[k] += loss_and_grad(cfg.loss, y, compute_target(s, cfg, gen), dy);
                 if (s.has_hce()) {

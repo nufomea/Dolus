@@ -40,6 +40,7 @@ enum SampleFlags : uint8_t {
     SF_CASTLING_SHIFT = 1,  // bits 1..4: castling (WHITE_OO=1 ...) << 1
     SF_HAS_EP = 1 << 5,
     SF_HAS_HCE = 1 << 6,
+    SF_NOISY = 1 << 7,  // 3.1: 체크 중이거나 재료 QS 이득 > quiet_margin (없으면 조용함 → 3.0 데이터는 모두 조용한 것으로 본다)
 };
 
 struct PackedSample {
@@ -62,6 +63,7 @@ struct PackedSample {
     int castling() const { return (flags >> SF_CASTLING_SHIFT) & 15; }
     bool has_ep() const { return flags & SF_HAS_EP; }
     bool has_hce() const { return flags & SF_HAS_HCE; }
+    bool noisy() const { return flags & SF_NOISY; }
 
     void write(uint8_t* out) const {
         util::BinWriter w;

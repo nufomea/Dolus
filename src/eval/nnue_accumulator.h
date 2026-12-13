@@ -32,20 +32,35 @@ namespace dolus::eval {
 struct alignas(64) Network {
     alignas(64) int16_t ftW[INPUTS * HIDDEN];
     alignas(64) int16_t ftB[HIDDEN];
-    alignas(64) int16_t outW[2 * HIDDEN];  // [0,H): 차례 쪽 관점, [H,2H): 상대 관점
-    int32_t outB = 0;
+    // 출력층 (버킷 b): outW[b·2H + i], [0,H) 차례 쪽 관점, [H,2H) 상대 관점. 단위 QB
+    alignas(64) int16_t outW[OUT_BUCKETS_MAX * 2 * HIDDEN];
+    int32_t outB[OUT_BUCKETS_MAX] = {};  // 단위 QA·QB
+    // 수지상 가지 (버킷 b, 가지 k): dW[(b·DMAX + k)·2H + i] 단위 QB, dB 단위 QA·QB, dA 단위 QB
+    alignas(64) int16_t dW[OUT_BUCKETS_MAX * DENDRITES_MAX * 2 * HIDDEN];
+    int32_t dB[OUT_BUCKETS_MAX * DENDRITES_MAX] = {};
+    int16_t dA[OUT_BUCKETS_MAX * DENDRITES_MAX] = {};
+    int nBuckets = 1, nDendrites = 0;
     uint32_t scale = SCALE;  // 파일 헤더의 SCALE
-    bool dotFits32 = true;   // Σ QA²·|outW| 가 int32 에 들어가면 SIMD int32 경로 사용 (로드 시 계산)
+    bool dotFits32 = true;   // 모든 출력·가지 가중치 행에서 Σ QA²·|w| 가 int32 에 들어가면 SIMD int32 경로 (로드 시 계산)
 
     const int16_t* row(int feature) const { return ftW + size_t(feature) * HIDDEN; }
+    const int16_t* out_row(int b) const { return outW + size_t(b) * 2 * HIDDEN; }
+    const int16_t* dend_row(int b, int k) const { return dW + size_t(b * DENDRITES_MAX + k) * 2 * HIDDEN; }
     void update_bounds() {
-        int64_t a = 0, b = 0;
-        for (int i = 0; i < HIDDEN; ++i) {
-            a += std::abs(int(outW[i]));
-            b += std::abs(int(outW[HIDDEN + i]));
-        }
         const int64_t lim = 2147483647LL;
-        dotFits32 = a * QA * QA <= lim && b * QA * QA <= lim;
+        auto fits = [&](const int16_t* w) {
+            int64_t a = 0, c = 0;
+            for (int i = 0; i < HIDDEN; ++i) {
+                a += std::abs(int(w[i]));
+                c += std::abs(int(w[HIDDEN + i]));
+            }
+            return a * QA * QA <= lim && c * QA * QA <= lim;
+        };
+        dotFits32 = true;
+        for (int b = 0; b < nBuckets; ++b) {
+            dotFits32 = dotFits32 && fits(out_row(b));
+            for (int k = 0; k < nDendrites; ++k) dotFits32 = dotFits32 && fits(dend_row(b, k));
+        }
     }
 };
 
