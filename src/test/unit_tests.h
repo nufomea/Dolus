@@ -1940,6 +1940,94 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"train", "FAST→DEEP 자동 전환: 게이트 연속 불합격 → 같은 실행에서 DEEP (중단·재개 비트 일치)", [](std::string& msg) {
+        auto files = [](const std::string& d) {
+            std::vector<std::string> v = {d + "/config.cfg", d + "/checkpoint.bin", d + "/checkpoint.prev.bin", d + "/log.csv",
+                                          d + "/nets/best.nnue"};
+            for (int g = 0; g < 4; ++g) {
+                v.push_back(d + "/data/" + train::gen_name("gen_", g, ".bin"));
+                v.push_back(d + "/nets/" + train::gen_name("gen_", g, ".nnue"));
+            }
+            return v;
+        };
+        auto cleanup = [&](const std::string& d) {
+            for (const std::string& f : files(d)) std::remove(f.c_str());
+            ::rmdir((d + "/data").c_str());
+            ::rmdir((d + "/nets").c_str());
+            ::rmdir(d.c_str());
+        };
+        auto setup = [&](const std::string& name) {
+            cleanup(train::run_dir(name));
+            std::string err;
+            if (!train::TrainRun::create(name, train::TrainMode::FAST, "", &err)) return false;
+            train::TrainConfig cfg;
+            cfg.load(train::run_dir(name) + "/config.cfg");
+            cfg.games_per_gen = 10;
+            cfg.batch = 64;
+            cfg.max_gens = 3;
+            cfg.ckpt_every_games = 3;
+            cfg.ckpt_every_batches = 2;
+            cfg.seed = 55;
+            cfg.gate_every = 1;
+            cfg.gate_max_games = 40;
+            cfg.gate_elo0 = 200;  // 비슷한 망끼리는 H0 → 항상 불합격
+            cfg.gate_elo1 = 400;
+            cfg.fast_patience = 2;
+            cfg.deep_depth = 2;
+            cfg.deep_nodes = 600;
+            return cfg.save(train::run_dir(name) + "/config.cfg");
+        };
+        auto run = [](const std::string& name, int threads, const std::function<bool(const train::RunProgress&)>& stopIf) {
+            train::TrainRun r;
+            std::string err;
+            if (!r.open(name, &err)) return -1;
+            r.config().workers = threads;
+            r.config().train_threads = threads;
+            std::ostringstream sink;
+            train::RunControl ctl;
+            ctl.out = &sink;
+            ctl.verbose = false;
+            ctl.on_poll = [&](const train::RunProgress& p) {
+                if (stopIf && stopIf(p)) ctl.stop = true;
+            };
+            return r.run(ctl);
+        };
+        DOLUS_CHECK(setup(".unit_swA") && setup(".unit_swB"));
+        DOLUS_CHECK(run(".unit_swA", 2, nullptr) == 0);
+        // B: 전환 직전(세대 1 게이트 중)과 전환 직후(세대 2 자기대국 중)에 멈췄다가 재개
+        DOLUS_CHECK(run(".unit_swB", 3, [](const train::RunProgress& p) { return p.gen == 1 && p.phase == train::Phase::GATE && p.gate_pairs >= 1; }) == 0);
+        DOLUS_CHECK(run(".unit_swB", 1, [](const train::RunProgress& p) { return p.gen == 2 && p.games >= 3; }) == 0);
+        DOLUS_CHECK(run(".unit_swB", 4, nullptr) == 0);
+        const std::string A = train::run_dir(".unit_swA"), B = train::run_dir(".unit_swB");
+        train::TrainConfig ca;
+        DOLUS_CHECK(ca.load(A + "/config.cfg"));
+        // FAST 기본 epochs 1 → DEEP 기본 2. 사용자가 정한 gate_max_games(40)는 그대로
+        DOLUS_CHECK_MSG(ca.mode == train::TrainMode::DEEP && ca.epochs == train::TrainConfig().epochs && ca.gate_max_games == 40,
+                        "config.cfg 가 DEEP 으로 바뀌어야 함");
+        auto ta = std::make_unique<train::Trainer>(), tb = std::make_unique<train::Trainer>();
+        train::TrainState sa, sb;
+        DOLUS_CHECK(train::load_checkpoint(A, sa, *ta) && train::load_checkpoint(B, sb, *tb));
+        DOLUS_CHECK_MSG(sa.gen == 3 && sa.stage_gen == 2 && sa.mode == uint32_t(train::TrainMode::DEEP) && sa.gates_passed == 0,
+                        "gen " + std::to_string(sa.gen) + " stage " + std::to_string(sa.stage_gen));
+        DOLUS_CHECK(sb.gen == 3 && sb.stage_gen == 2 && sa.fail_streak == sb.fail_streak);
+        for (const char* f : {"/data/gen_00002.bin", "/nets/gen_00002.nnue", "/nets/best.nnue"}) {
+            std::vector<uint8_t> x, y;
+            DOLUS_CHECK_MSG(util::read_file(A + f, x) && util::read_file(B + f, y) && !x.empty() && x == y, std::string("다름: ") + f);
+        }
+        {   // log.csv: 마지막 열이 모드 (세대 0·1 fast, 세대 2 deep). DEEP 세대의 학습 샘플은 그 세대 데이터만
+            std::ifstream la(A + "/log.csv");
+            std::string x;
+            std::vector<std::string> modes;
+            std::getline(la, x);
+            while (std::getline(la, x)) modes.push_back(x.substr(x.rfind(',') + 1));
+            DOLUS_CHECK_MSG(modes == std::vector<std::string>({"fast", "fast", "deep"}), x);
+        }
+        msg = "세대 2부터 DEEP";
+        cleanup(A);
+        cleanup(B);
+        return true;
+    }});
+
     // ================================================================ perft (짧은 깊이)
     t.push_back({"perft", "스위트 깊이 3까지", [](std::string& msg) {
         std::ostringstream out;

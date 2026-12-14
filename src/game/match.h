@@ -68,6 +68,20 @@ struct SprtState {
         const double s = std::clamp((w + 0.5 * d) / n, 1e-3, 1 - 1e-3);
         return -400.0 * std::log10(1.0 / s - 1.0);
     }
+    // Elo 95% 신뢰 구간 반폭 (삼항 분산, 정규 근사). 게임이 없거나 분산이 0 이면 0
+    double elo_error95() const {
+        const double n = games();
+        if (n < 2) return 0.0;
+        const double s = (w + 0.5 * d) / n;
+        const double var = (w * (1 - s) * (1 - s) + d * (0.5 - s) * (0.5 - s) + l * s * s) / n;
+        if (var <= 0) return 0.0;
+        auto e = [](double x) {
+            x = std::clamp(x, 1e-3, 1 - 1e-3);
+            return -400.0 * std::log10(1.0 / x - 1.0);
+        };
+        const double h = 1.959964 * std::sqrt(var / n);
+        return 0.5 * (e(s + h) - e(s - h));
+    }
 };
 
 // ---------------------------------------------------------------- 조기 판정 (DESIGN §6.4)

@@ -35,7 +35,7 @@ inline const char* phase_name(Phase p) {
 }
 
 constexpr char CKPT_MAGIC[8] = {'D', 'L', 'S', '3', 'C', 'K', 'P', 'T'};
-constexpr uint32_t CKPT_VERSION = 5;  // v5 (3.1): 망 타입 H128·H256. 이전 버전은 읽지 않는다 (새로 학습)
+constexpr uint32_t CKPT_VERSION = 6;  // v6 (3.1): v5 + FAST→DEEP 자동 전환 상태. v5 도 읽는다. 그 이전은 읽지 않는다 (새로 학습)
 
 // 이어하기에 필요한 진행 상태 (가중치·Adam 상태는 Trainer 쪽)
 struct TrainState {
@@ -60,6 +60,8 @@ struct TrainState {
     double val_loss = 0, val_mae = 0;            // 이번 세대 학습 결과 (게이트 뒤 로그용, v2)
     int64_t train_samples = 0;                   // (v2)
     util::Rng::State rng{};                      // 마스터 RNG (현재는 시드 파생만 쓰지만 보존)
+    int32_t fail_streak = 0;                     // 게이트 연속 불합격 수 (v6)
+    int32_t stage_gen = 0;                       // 현재 모드가 시작된 세대 (FAST→DEEP 전환 세대, v6)
 
     void write(util::BinWriter& b) const {
         b.u32(mode);
@@ -98,8 +100,10 @@ struct TrainState {
         b.u64(uint64_t(train_samples));
         std::memcpy(&u, &gate_ms, 8);
         b.u64(u);
+        b.i32(fail_streak);
+        b.i32(stage_gen);
     }
-    void read(util::BinReader& b) {
+    void read(util::BinReader& b, uint32_t version) {
         mode = b.u32();
         cfg_hash = b.u32();
         gen = b.i32();
@@ -137,6 +141,10 @@ struct TrainState {
         train_samples = int64_t(b.u64());
         u = b.u64();
         std::memcpy(&gate_ms, &u, 8);
+        if (version >= 6) {
+            fail_streak = b.i32();
+            stage_gen = b.i32();
+        }
     }
 };
 
@@ -167,10 +175,11 @@ inline bool deserialize_checkpoint(const std::vector<uint8_t>& b, TrainState& st
     util::BinReader r(b.data(), b.size() - 4);
     char magic[8];
     r.bytes(magic, 8);
-    if (r.u32() != CKPT_VERSION) return fail("체크포인트 버전 불일치 (이전 버전 실행은 이어 갈 수 없습니다)");
+    const uint32_t version = r.u32();
+    if (version != CKPT_VERSION && version != 5) return fail("체크포인트 버전 불일치 (이전 버전 실행은 이어 갈 수 없습니다)");
     if (r.u32() != eval::arch_hash()) return fail("망 구조 불일치");
     TrainState s;
-    s.read(r);
+    s.read(r, version);
     if (!tr.net.read(r)) return fail("체크포인트 은닉 크기 오류");
     if (!tr.opt.read(r, tr.net.param_count())) return fail("체크포인트 최적화 상태 크기 불일치");
     if (!r.ok() || r.remaining() != 0) return fail("체크포인트 크기 불일치");

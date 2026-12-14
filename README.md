@@ -51,7 +51,9 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 - 시작: Actions → `train` → Run workflow. 입력은 실행 이름, 모드(fast/deep), 목표 세대, 망 타입(128/256), 이어받을 실행(`from_run`, 그 실행의 best로 시작), 추가 설정(`키=값 …`).
 - 이후 6시간마다 예약 작업이 마지막으로 시작한 실행을 목표 세대까지 이어서 학습합니다(작업 하나당 약 5시간 학습 후 `stop`으로 저장).
 - 결과: Releases의 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`(가장 최근 best)가 올라갑니다. 이어하기 상태는 `train-state` 릴리스에 둡니다.
-- 스크립트: `tools/ci_train.sh`, 워크플로: `.github/workflows/train.yml`.
+- FAST는 게이트가 10번 연속 불합격하면(약 20세대 동안 best 정체) 같은 실행에서 DEEP으로 자동 전환합니다(`fast_patience`, 0 = 끔).
+- **망 타입 비교**: Actions → `compare` → Run workflow. H128과 H256을 동시에 각 12시간(`hours`) 학습한 뒤 두 best를 수당 100 ms로 2000판 대결합니다. 결과는 실행 요약과 `latest-net`의 `<이름>-match.txt`(Elo ± 95% 구간, A = H128). 망은 `<이름>-h128-best.nnue`, `<이름>-h256-best.nnue`.
+- 스크립트: `tools/ci_train.sh`, 워크플로: `.github/workflows/train.yml`, `.github/workflows/compare.yml`.
 
 ## 빌드
 - Cxxdroid: `src/main.cpp`를 열고 플래그 `-O3 -std=c++17 -pthread`로 실행합니다.

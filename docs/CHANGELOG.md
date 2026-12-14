@@ -120,6 +120,8 @@
 
 ### 원격 학습 (3.1 마무리)
 - GitHub Actions 워크플로(`train.yml`)와 스크립트(`tools/ci_train.sh`) 추가. 수동으로 실행을 시작하면 6시간마다 예약 작업이 목표 세대까지 이어서 학습하고, 이어하기 상태와 best 망을 릴리스(`train-state`, `latest-net`)에 올립니다.
+- FAST → DEEP 자동 전환: 게이트 연속 불합격 `fast_patience`(10)번이면 같은 실행에서 DEEP으로 (best에서 시작, Adam·학습률 스케줄·데이터 창 새로). 체크포인트 v6, `log.csv`에 `mode` 열.
+- 망 타입 비교 워크플로(`compare.yml`): H128·H256을 동시에 같은 시간 학습 → 수당 시간 고정 대결. `test match` 결과에 Elo 95% 신뢰 구간과 SPRT(0, 10) 참고 판정 추가.
 
 ---
 

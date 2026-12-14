@@ -261,6 +261,13 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         });
         out << "결과: " << report(st);
         if (cfg.sprt) out << "  → " << (st.decide() > 0 ? "H1 채택 (A가 더 강함)" : st.decide() < 0 ? "H0 채택" : "판정 없음");
+        char ci[160];
+        std::snprintf(ci, sizeof(ci), "\nElo (A − B): %+.1f ± %.1f (95%% 신뢰 구간 %+.1f \xE2\x80\xA6 %+.1f)", st.elo(), st.elo_error95(),
+                      st.elo() - st.elo_error95(), st.elo() + st.elo_error95());
+        out << ci;
+        if (!cfg.sprt)  // 고정 판수: 참고로 SPRT(0, 10) 판정도 (A 가 10 Elo 이상 강한가 / 0 이하인가)
+            out << "\nSPRT(" << st.elo0 << ", " << st.elo1 << ") 참고 판정: "
+                << (st.decide() > 0 ? "H1 (A가 더 강함)" : st.decide() < 0 ? "H0 (A가 강하다고 볼 수 없음)" : "판정 없음");
         out << "\n";
         return 0;
     }

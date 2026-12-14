@@ -79,6 +79,7 @@ struct TrainConfig {
     double fast_gamma = 0.99;
     double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
     double w_trap = 0.0;  // 함정 수 추세 항 (targets.h trap_trend). 0 = 끔 (기력 검증 전까지 기본 끔)
+    int fast_patience = 10;        // 게이트 연속 불합격이 이만큼이면 FAST 를 끝내고 같은 실행에서 DEEP 으로 (0 = 끔)
     bool fast_quiet_only = true;   // 학습·검증에 조용한 샘플만 (SF_NOISY 없는 것). 데이터는 모두 기록된다.
                                    // SPRT H1 (2 시드) 로 기본 켬
     int quiet_margin = 60;         // 기록 시: |정적 재료 − 재료 QS| > margin 이면 시끄러운 샘플
@@ -96,6 +97,10 @@ struct TrainConfig {
     bool filter_check = true, filter_capture = true, adjudicate = true;
     int gate_every = 2, gate_max_games = 400;  // 두 모드 공통 (새 FAST 실행은 최대 2000판). 게이트 탐색 제한은 자기대국과 같다
     double gate_elo0 = 0, gate_elo1 = 10;
+
+    // 실행 중 값 (config.cfg 에 저장하지 않음): 현재 모드가 시작된 세대. FAST→DEEP 전환 뒤
+    // 학습률 스케줄과 HCE 비중 감쇠(anneal)는 이 세대부터 다시 센다 (TrainRun 이 체크포인트에서 채움)
+    int stage_start = 0;
 
     void to_kv(util::KvConfig& kv) const {
         kv.set("mode", train_mode_name(mode));
@@ -141,6 +146,7 @@ struct TrainConfig {
         kv.set("w_hce", w_hce);
         kv.set("w_imp", w_imp);
         kv.set("w_trap", w_trap);
+        kv.set("fast_patience", fast_patience);
         kv.set("fast_quiet_only", fast_quiet_only);
         kv.set("quiet_margin", quiet_margin);
         kv.set("deep_depth", deep_depth);
@@ -213,6 +219,7 @@ struct TrainConfig {
             else if (k == "w_hce") w_hce = std::stod(v);
             else if (k == "w_imp") w_imp = std::stod(v);
             else if (k == "w_trap") w_trap = std::stod(v);
+            else if (k == "fast_patience") fast_patience = std::max(0, std::stoi(v));
             else if (k == "fast_quiet_only") fast_quiet_only = b();
             else if (k == "quiet_margin") quiet_margin = std::max(0, std::stoi(v));
             else if (k == "lr_schedule") {
@@ -290,6 +297,7 @@ struct TrainConfig {
     }
 
     double lr_at_gen(int gen) const {
+        gen = std::max(0, gen - stage_start);
         if (lr_schedule == LrSchedule::COSINE) {
             const double x = double(std::min(gen, lr_cosine_gens)) / lr_cosine_gens;
             const double lo = std::min(lr_min, lr);

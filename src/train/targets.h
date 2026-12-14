@@ -90,7 +90,7 @@ inline float target_fast(const PackedSample& s, const TrainConfig& c) {
 inline double deep_h(const TrainConfig& c, int gen) {
     if (c.h0 <= 0) return 0.0;
     if (c.anneal_gens <= 0) return c.h0;
-    const double t = std::min(1.0, double(gen) / c.anneal_gens);
+    const double t = std::min(1.0, double(std::max(0, gen - c.stage_start)) / c.anneal_gens);
     return c.h0 + (c.h_min - c.h0) * t;
 }
 inline float target_deep(const PackedSample& s, const TrainConfig& c, int gen) {

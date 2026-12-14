@@ -1,0 +1,109 @@
+# Dolus 망 타입 비교 (GitHub Actions)
+#  - Actions → compare → Run workflow 한 번으로 끝까지 진행:
+#    H128 과 H256 을 동시에(각자 러너 1대) 같은 시간 동안 FAST 로 학습 (FAST 가 끝나면 같은 실행에서 DEEP 으로 자동 전환)
+#    → 두 best 를 수당 시간 고정으로 대결 → Elo ± 95% 구간과 SPRT(0, 10) 참고 판정
+#  - 작업 하나는 6시간을 넘길 수 없어 학습을 3단계로 나눈다 (단계당 hours/3 시간, 단계 사이에 상태를 릴리스에 저장)
+#  - 결과: 릴리스 'latest-net' 의 <name>-h128-best.nnue, <name>-h256-best.nnue, 각 log.csv, <name>-match.txt
+name: compare
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "실험 이름 (실행 이름은 <이름>-h128, <이름>-h256. 이미 있으면 이어서 학습)"
+        required: true
+        default: "cmp1"
+      hours:
+        description: "타입별 학습 시간 (시간, 3 ~ 15)"
+        required: true
+        default: "12"
+      games:
+        description: "대결 판 수"
+        required: true
+        default: "2000"
+      time_ms:
+        description: "대결 수당 시간 (ms)"
+        required: true
+        default: "100"
+      extra:
+        description: "두 실행 공통 추가 설정 (새 실행만, 'k=v k=v')"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dolus-compare-${{ inputs.name }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  IN_NAME: ${{ inputs.name }}
+  IN_HOURS: ${{ inputs.hours }}
+  IN_EXTRA: ${{ inputs.extra }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      stage_sec: ${{ steps.c.outputs.stage_sec }}
+    steps:
+      - id: c
+        run: |
+          [[ "$IN_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실험 이름은 영문·숫자·_·- 만"; exit 1; }
+          [[ "$IN_HOURS" =~ ^[0-9]+$ ]] && [ "$IN_HOURS" -ge 3 ] && [ "$IN_HOURS" -le 15 ] || { echo "hours 는 3 ~ 15"; exit 1; }
+          echo "stage_sec=$(( IN_HOURS * 3600 / 3 ))" >> "$GITHUB_OUTPUT"
+
+  stage1:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        hidden: ["128", "256"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - run: ./dolus3 test unit nnue
+      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.check.outputs.stage_sec }}"
+
+  stage2:
+    needs: [check, stage1]
+    strategy:
+      fail-fast: false
+      matrix:
+        hidden: ["128", "256"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.check.outputs.stage_sec }}"
+
+  stage3:
+    needs: [check, stage2]
+    strategy:
+      fail-fast: false
+      matrix:
+        hidden: ["128", "256"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.check.outputs.stage_sec }}"
+
+  match:
+    needs: stage3
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      IN_GAMES: ${{ inputs.games }}
+      IN_TIME: ${{ inputs.time_ms }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - run: tools/ci_train.sh match "$IN_NAME-h128" "$IN_NAME-h256" "$IN_GAMES" "$IN_TIME" "$IN_NAME-match"

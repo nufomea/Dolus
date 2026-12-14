@@ -147,6 +147,15 @@ public:
                     << "). 체크포인트 값으로 계속합니다.\n";
                 cfg_.hidden = tr_.net.hidden;
             }
+            if (st_.mode == uint32_t(TrainMode::DEEP) && cfg_.mode == TrainMode::FAST) {
+                // FAST→DEEP 전환을 체크포인트에 쓴 뒤 config.cfg 를 쓰기 전에 멈춘 경우
+                apply_deep_config();
+                if (!cfg_.save(dir_ + "/config.cfg")) {
+                    out << "설정 저장 실패\n";
+                    return 1;
+                }
+            }
+            cfg_.stage_start = st_.stage_gen;
             if (st_.cfg_hash != cfg_.hash())
                 out << "주의: 결과에 영향을 주는 설정이 체크포인트 이후 바뀌었습니다. 새 설정으로 계속합니다"
                        " (중단 없이 돌린 결과와 비트 일치는 보장되지 않음).\n";
@@ -184,6 +193,9 @@ public:
         }
         st_.cfg_hash = cfg_.hash();
         while (!ctl.stop.load() && (cfg_.max_gens == 0 || st_.gen < cfg_.max_gens)) {
+            if (st_.phase == Phase::SELFPLAY && st_.games_done == 0 && fast_finished()) {
+                if (!switch_to_deep(ctl)) return 1;
+            }
             if (st_.phase == Phase::SELFPLAY) {
                 if (!selfplay_phase(ctl)) return 1;
             } else if (st_.phase == Phase::TRAIN) {
@@ -231,7 +243,43 @@ public:
         return s;
     }
 
+    // FAST 가 끝났는가: 게이트 연속 불합격이 fast_patience 이상
+    bool fast_finished() const {
+        return cfg_.mode == TrainMode::FAST && cfg_.fast_patience > 0 && st_.fail_streak >= cfg_.fast_patience;
+    }
+
 private:
+    // DEEP 으로 바꿀 때 FAST 전용 기본값(새 FAST 실행의 epochs 1·gate_max_games 2000)이면 DEEP 기본값(2·400)으로 되돌린다
+    void apply_deep_config() {
+        const TrainConfig def;
+        cfg_.mode = TrainMode::DEEP;
+        if (cfg_.epochs == 1) cfg_.epochs = def.epochs;                          // 사용자가 바꾼 값은 그대로 둔다
+        if (cfg_.gate_max_games == 2000) cfg_.gate_max_games = def.gate_max_games;
+    }
+
+    // FAST→DEEP 전환 (같은 실행 안에서, 세대 경계에서). 학습 가중치는 FAST best 로, Adam 상태는 0 으로,
+    // 학습률 스케줄·HCE 감쇠·데이터 창은 이 세대부터 새로 센다. best 는 그대로 (DEEP 게이트의 첫 상대)
+    bool switch_to_deep(RunControl& ctl) {
+        std::ostream& out = *ctl.out;
+        auto best = best_network(out);
+        if (!best) return false;
+        tr_.net.from_network(*best);
+        tr_.opt.reset();
+        apply_deep_config();
+        st_.mode = uint32_t(TrainMode::DEEP);
+        st_.stage_gen = st_.gen;
+        st_.fail_streak = 0;
+        cfg_.stage_start = st_.gen;
+        if (!save() || !cfg_.save(dir_ + "/config.cfg")) {
+            out << "FAST→DEEP 전환 저장 실패\n";
+            return false;
+        }
+        if (ctl.verbose)
+            out << "FAST 종료: 게이트 " << cfg_.fast_patience << "회 연속 불합격 → 세대 " << st_.gen
+                << "부터 DEEP (best 에서 이어서, 깊이 " << cfg_.deep_depth << ")\n";
+        return true;
+    }
+
     bool save() {
         st_.cfg_hash = cfg_.hash();
         return save_checkpoint(dir_, st_, tr_);
@@ -310,7 +358,7 @@ private:
     void load_window(std::vector<PackedSample>& train, std::vector<PackedSample>& val) const {
         train.clear();
         val.clear();
-        const int g0 = std::max(0, st_.gen - cfg_.window_gens + 1);
+        const int g0 = std::max(st_.stage_gen, st_.gen - cfg_.window_gens + 1);  // 모드 전환 전 데이터는 쓰지 않는다
         for (int g = g0; g <= st_.gen; ++g) {
             std::vector<PackedSample> v;
             read_samples(data_path(g), v, g == st_.gen ? st_.committed_samples : -1);
@@ -549,6 +597,7 @@ private:
         const game::SprtState sp = gate_sprt();
         const bool pass = sp.decide() > 0;
         ++st_.gates_total;
+        st_.fail_streak = pass ? 0 : st_.fail_streak + 1;
         if (pass) {
             if (!eval::save_network(*cand, best_path())) {
                 out << "망 저장 실패: " << best_path() << "\n";
@@ -577,12 +626,12 @@ private:
         if (!f) return;
         if (fresh)
             std::fprintf(f, "gen,games,samples,train_samples,train_loss,val_loss,val_mae_hce_cp,white_w,draw,white_l,avg_plies,lr,"
-                            "gate,selfplay_s,train_s,gate_s\n");
-        std::fprintf(f, "%d,%lld,%lld,%lld,%.6f,%.6f,%.2f,%d,%d,%d,%.1f,%.3g,%s,%.1f,%.1f,%.1f\n", st_.gen,
+                            "gate,selfplay_s,train_s,gate_s,mode\n");
+        std::fprintf(f, "%d,%lld,%lld,%lld,%.6f,%.6f,%.2f,%d,%d,%d,%.1f,%.3g,%s,%.1f,%.1f,%.1f,%s\n", st_.gen,
                      (long long)st_.games_done, (long long)st_.committed_samples, (long long)st_.train_samples, trainLoss,
                      st_.val_loss, st_.val_mae, st_.w, st_.d, st_.l,
                      st_.games_done ? double(st_.plies) / st_.games_done : 0.0, lr, gateCol.c_str(), st_.selfplay_ms / 1000,
-                     st_.train_ms / 1000, st_.gate_ms / 1000);
+                     st_.train_ms / 1000, st_.gate_ms / 1000, train_mode_name(cfg_.mode));
         std::fclose(f);
     }
 
@@ -639,7 +688,10 @@ inline bool print_status(const std::string& name, std::ostream& out) {
         << run.config().games_per_gen << ", 샘플 " << st.committed_samples;
     if (st.phase == Phase::TRAIN) out << ", 에폭 " << st.epoch + 1 << " 배치 " << st.batch;
     if (st.phase == Phase::GATE) out << ", 게이트 " << 2 * st.gate_pairs << "판 (+" << st.gate_w << " =" << st.gate_d << " -" << st.gate_l << ")";
-    if (run.config().mode == TrainMode::DEEP) out << "\n  게이트 통과 " << st.gates_passed << "/" << st.gates_total;
+    out << "\n  게이트 통과 " << st.gates_passed << "/" << st.gates_total << ", 연속 불합격 " << st.fail_streak;
+    if (run.config().mode == TrainMode::FAST && run.config().fast_patience > 0)
+        out << " (" << run.config().fast_patience << "회면 DEEP 으로 전환)";
+    if (run.config().mode == TrainMode::DEEP && st.stage_gen > 0) out << ", 세대 " << st.stage_gen << "부터 DEEP (FAST 에서 전환)";
     out << "\n  최근 망: " << (st.best_net.empty() ? "없음" : st.best_net) << "\n";
     std::ifstream log(run.dir() + "/log.csv");
     std::string line, last, header;

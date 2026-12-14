@@ -6,6 +6,8 @@
 #
 # 사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra "k=v k=v"> <limit_sec>
 #       ci_train.sh continue <limit_sec>          (예약 실행: active-run.txt 의 실행을 이어서)
+#       ci_train.sh stage <run> <hidden> <extra> <limit_sec>   (비교 실험: 없으면 FAST 로 만들고, 있으면 이어서. 활성 실행·dolus.nnue 는 건드리지 않음)
+#       ci_train.sh match <runA> <runB> <games> <time_ms> <out_name>   (두 실행의 best 대결, 기록을 latest-net 에 올림)
 set -euo pipefail
 
 STATE_TAG=train-state
@@ -14,7 +16,9 @@ THREADS=$(nproc)
 WORK=$(mktemp -d)
 
 ensure_release() {  # $1 태그, $2 설명
-    gh release view "$1" >/dev/null 2>&1 || gh release create "$1" --title "$1" --notes "$2" --latest=false
+    # 병렬 작업이 동시에 만들 수 있어 실패하면 한 번 더 확인
+    gh release view "$1" >/dev/null 2>&1 || gh release create "$1" --title "$1" --notes "$2" --latest=false \
+        || gh release view "$1" >/dev/null
 }
 
 fetch_state() {  # $1 실행 이름 → runs/<run>/ 복원. 없으면 1
@@ -31,7 +35,7 @@ current_gen() {  # 체크포인트의 현재 세대 (train status 출력)
 target_gens() { sed -n 's/^max_gens *= *\([0-9]*\).*/\1/p' "runs/$1/config.cfg" | head -1; }
 window_gens() { sed -n 's/^window_gens *= *\([0-9]*\).*/\1/p' "runs/$1/config.cfg" | head -1; }
 
-save_state() {  # $1 실행 이름: 재개에 필요한 것만 묶어 올리고, 결과 망을 공개한다
+save_state() {  # $1 실행 이름: 재개에 필요한 것만 묶어 올리고, 결과 망을 공개한다 (NO_LATEST=1 이면 dolus.nnue 는 그대로)
     local run=$1 dir=runs/$1 gen win keep f g
     gen=$(current_gen "$run"); gen=${gen:-0}
     win=$(window_gens "$run"); win=${win:-4}
@@ -53,7 +57,11 @@ save_state() {  # $1 실행 이름: 재개에 필요한 것만 묶어 올리고,
     cp "$dir/nets/best.nnue" "$WORK/$run-best.nnue"
     cp "$dir/nets/best.nnue" "$WORK/dolus.nnue"
     cp "$dir/log.csv" "$WORK/$run-log.csv" 2>/dev/null || true
-    gh release upload "$NET_TAG" "$WORK/$run-best.nnue" "$WORK/dolus.nnue" --clobber
+    if [ "${NO_LATEST:-0}" = 1 ]; then
+        gh release upload "$NET_TAG" "$WORK/$run-best.nnue" --clobber
+    else
+        gh release upload "$NET_TAG" "$WORK/$run-best.nnue" "$WORK/dolus.nnue" --clobber
+    fi
     [ -e "$WORK/$run-log.csv" ] && gh release upload "$NET_TAG" "$WORK/$run-log.csv" --clobber
     echo "상태 저장: 세대 $gen, $(du -h "$WORK/state-$run.tar.gz" | cut -f1)"
 }
@@ -121,6 +129,48 @@ continue)
     train "$run" "$limit" || true
     save_state "$run"
     summary "$run"
+    ;;
+stage)
+    run=$2 hidden=$3 extra=${4:-} limit=$5
+    [[ "$run" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실행 이름은 영문·숫자·_·- 만: $run"; exit 1; }
+    if fetch_state "$run"; then
+        echo "실행 '$run' 을 이어서 학습합니다 (세대 $(current_gen "$run"))."
+    else
+        ./dolus3 train new "$run" fast
+        ./dolus3 train config "$run" hidden "$hidden"
+        ./dolus3 train config "$run" max_gens 0
+        for kv in $extra; do ./dolus3 train config "$run" "${kv%%=*}" "${kv#*=}"; done
+    fi
+    train "$run" "$limit" || true
+    NO_LATEST=1 save_state "$run"
+    summary "$run"
+    ;;
+match)
+    a=$2 b=$3 games=$4 ms=$5 outName=$6
+    [[ "$games" =~ ^[0-9]+$ && "$ms" =~ ^[0-9]+$ ]] || { echo "판 수·시간은 숫자"; exit 1; }
+    for r in "$a" "$b"; do
+        gh release download "$NET_TAG" -p "$r-best.nnue" -O "$WORK/$r-best.nnue"
+        gh release download "$NET_TAG" -p "$r-log.csv" -O "$WORK/$r-log.csv" 2>/dev/null || true
+    done
+    log="$WORK/$outName.txt"
+    {
+        echo "# $a 대 $b: ${games}판, 수당 ${ms} ms, 동시 $THREADS"
+        for r in "$a" "$b"; do
+            [ -e "$WORK/$r-log.csv" ] && echo "# $r 마지막 세대: $(tail -1 "$WORK/$r-log.csv")"
+        done
+    } > "$log"
+    ./dolus3 test match "nnue:$WORK/$a-best.nnue" "nnue:$WORK/$b-best.nnue" games "$games" time "$ms" conc "$THREADS" | tee -a "$log"
+    ensure_release "$NET_TAG" "원격 학습 결과 망. dolus.nnue = 마지막으로 학습한 실행의 best"
+    gh release upload "$NET_TAG" "$log" --clobber
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+            echo "### $a 대 $b (A = $a)"
+            echo '```'
+            grep -E '^#|^결과|^Elo|^SPRT' "$log"
+            echo '```'
+            echo "전체 기록: 릴리스 \`$NET_TAG\` 의 \`$outName.txt\`"
+        } >> "$GITHUB_STEP_SUMMARY"
+    fi
     ;;
 *)
     echo "사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra> <limit_sec> | continue <limit_sec>"
