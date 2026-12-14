@@ -6,8 +6,8 @@
 // 포함할 내용:
 //   - class TrainRun { create(name, mode, from); open(name); run(RunControl&) (체크포인트 있으면 재개)
 //   -   loop: selfplay → train → quantize/export → (gate_every 세대마다 gate) → checkpoint → log.csv
-//   -   두 모드 모두: 자기대국은 nets/best.nnue 로. gate_every 세대마다 새 망 vs best 게이트(Chess960 배치 + 8수 쌍, SPRT,
-//       탐색 제한은 그 모드의 자기대국과 같음), H1 채택일 때만 best 교체. 불합격이어도 학습 가중치는 그대로 이어서 학습한다.
+//   -   두 모드 모두: 자기대국은 최신 학습 가중치로. gate_every 세대마다 새 망 vs best 게이트(Chess960 배치 + 8수 쌍, SPRT,
+//       탐색 제한은 그 모드의 자기대국과 같음), H1 채택일 때만 best 교체. 게이트는 best(검증된 망) 갱신에만 쓴다.
 //       게이트 쌍은 번호 순서대로 확정하고 판정도 그 순서로 내리므로 결과가 쓰레드 수와 무관하며 중단·재개된다.
 //   -   stop 요청 시 진행 중 게임/배치 완료 후 저장. RunControl::on_poll 로 status 출력 }
 //   - list_runs(), export_net(name, file), print_status(name)
@@ -103,7 +103,6 @@ public:
         cfg.from = from;
         if (mode == TrainMode::FAST) {
             cfg.epochs = 1;             // 3.1: 같은 데이터 반복을 줄인다 (SPRT H1)
-            cfg.gate_max_games = 2000;  // 깊이 1 게이트는 빨라서 작은 향상도 판정될 때까지 둔다 (DEEP 은 400)
         }
         cfg.workers = std::max(1, int(std::thread::hardware_concurrency()) / 2);
         cfg.train_threads = cfg.workers;
@@ -249,12 +248,11 @@ public:
     }
 
 private:
-    // DEEP 으로 바꿀 때 FAST 전용 기본값(새 FAST 실행의 epochs 1·gate_max_games 2000)이면 DEEP 기본값(2·400)으로 되돌린다
+    // DEEP 으로 바꿀 때 FAST 전용 기본값(새 FAST 실행의 epochs 1)이면 DEEP 기본값(2)으로 되돌린다
     void apply_deep_config() {
         const TrainConfig def;
         cfg_.mode = TrainMode::DEEP;
         if (cfg_.epochs == 1) cfg_.epochs = def.epochs;                          // 사용자가 바꾼 값은 그대로 둔다
-        if (cfg_.gate_max_games == 2000) cfg_.gate_max_games = def.gate_max_games;
     }
 
     // FAST→DEEP 전환 (같은 실행 안에서, 세대 경계에서). 학습 가중치는 FAST best 로, Adam 상태는 0 으로,
@@ -297,9 +295,9 @@ private:
             out << "데이터 파일을 열 수 없음: " << path << "\n";
             return false;
         }
-        // 자기대국은 best 로 (게이트를 통과한 망만 데이터를 만든다)
-        const std::shared_ptr<const eval::Network> net = best_network(out);
-        if (!net) return false;
+        // 자기대국은 최신 학습 가중치로 (3.1: best 로 두면 게이트 불합격이 이어질 때 데이터가 정체된다).
+        // 자기대국 중에는 가중치가 바뀌지 않으므로 중단·재개해도 같은 망이다
+        const std::shared_ptr<const eval::Network> net(tr_.net.quantize());
         util::Stopwatch sw;
         double baseMs = st_.selfplay_ms;
         bool ioError = false;

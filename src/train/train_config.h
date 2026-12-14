@@ -95,8 +95,8 @@ struct TrainConfig {
     int anneal_gens = 0;
     bool record_hce = false;
     bool filter_check = true, filter_capture = true, adjudicate = true;
-    int gate_every = 2, gate_max_games = 400;  // 두 모드 공통 (새 FAST 실행은 최대 2000판). 게이트 탐색 제한은 자기대국과 같다
-    double gate_elo0 = 0, gate_elo1 = 10;
+    int gate_every = 2, gate_max_games = 800;  // 두 모드 공통. 게이트 탐색 제한은 자기대국과 같다
+    double gate_elo0 = 0, gate_elo1 = 15;      // 3.1: (0, 10)·최대 400판은 +50 Elo 미만 향상을 거의 판정하지 못했다
 
     // 실행 중 값 (config.cfg 에 저장하지 않음): 현재 모드가 시작된 세대. FAST→DEEP 전환 뒤
     // 학습률 스케줄과 HCE 비중 감쇠(anneal)는 이 세대부터 다시 센다 (TrainRun 이 체크포인트에서 채움)
