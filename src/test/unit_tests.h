@@ -1509,6 +1509,7 @@ inline std::vector<TestCase> all_tests() {
         c.lr_schedule = train::LrSchedule::WARM_COSINE;
         c.lr_warmup_gens = 5;
         c.lr_cycle_gens = 200;
+        c.lr_cycle_decay = 0.5;
         DOLUS_CHECK(std::abs(c.lr_at_gen(4) - 1e-3) < 1e-12 && c.lr_at_gen(0) < c.lr_at_gen(1) && c.lr_at_gen(0) > 5e-5);
         DOLUS_CHECK(c.lr_at_gen(5) == c.lr_at_gen(4) && c.lr_at_gen(100) < 6e-4 && c.lr_at_gen(199) < 6e-5 && c.lr_at_gen(199) >= 5e-5);
         // 주기마다 최고값 × lr_cycle_decay(0.5), 하한 lr_min
@@ -1521,6 +1522,15 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK(c.lr_at_gen(30) == c.lr_at_gen(0) && c.lr_at_gen(10) == c.lr_at_gen(0));
         c.stage_start = 0;
         DOLUS_CHECK(train::TrainConfig().lr_schedule == train::LrSchedule::WARM_COSINE && train::TrainConfig().gate_every == 10);
+        {   // 기본값(주기 600, warmup 120, 감소 0.7): 반코사인 warmup 은 천천히 출발해 120세대째 최고값, 단조 증가
+            const train::TrainConfig d;
+            DOLUS_CHECK(d.lr_cycle_gens == 600 && d.lr_warmup_gens == 120 && d.lr_cycle_decay == 0.7);
+            DOLUS_CHECK(d.lr_at_gen(0) < 5.1e-5 && std::abs(d.lr_at_gen(119) - 1e-3) < 1e-12 && d.lr_at_gen(60) > 5e-4 && d.lr_at_gen(60) < 5.4e-4);
+            bool up = true;
+            for (int g = 1; g < 120; ++g) up = up && d.lr_at_gen(g) > d.lr_at_gen(g - 1);
+            DOLUS_CHECK(up && d.lr_at_gen(1) - d.lr_at_gen(0) < d.lr_at_gen(60) - d.lr_at_gen(59));
+            DOLUS_CHECK(d.lr_at_gen(599) < 5.1e-5 && d.lr_at_gen(600) < 5.1e-5 && std::abs(d.lr_at_gen(719) - 7e-4) < 1e-12);
+        }
         // 망 타입은 128 | 256 만, 바꾸면 해시가 바뀐다
         train::TrainConfig d0, d1;
         DOLUS_CHECK(d0.hidden == 128 && d1.set("hidden", "128") && d0.hash() == d1.hash() && d0.fast_quiet_only);

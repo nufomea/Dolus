@@ -57,10 +57,10 @@ struct TrainConfig {
     LrSchedule lr_schedule = LrSchedule::WARM_COSINE;  // 3.1 기본: warmup + cosine 주기 반복 (step 은 GitHub 처럼 세대가 빠르면 1시간 만에 lr≈0)
     double lr_min = 5e-5;       // cosine·warmcos: 바닥 학습률
     int lr_cosine_gens = 200;   // cosine: 이 세대에 lr_min 에 닿고 이후 유지
-    int lr_warmup_gens = 5;     // warmcos: 주기마다 lr_min → lr 로 올리는 세대 수
-    int lr_cycle_gens = 200;    // warmcos: 주기 길이 (warmup 포함). 주기가 끝나면 다시 warmup 부터
-    double lr_cycle_decay = 0.5;  // warmcos: 주기마다 최고 학습률에 곱한다 (lr, lr·0.5, lr·0.25 … 하한 lr_min).
-                                  // 같은 최고값으로 재시작하면 다듬어진 망이 크게 흔들렸다 (3.1 측정: 재시작 직후 게이트 약 −100 Elo)
+    int lr_warmup_gens = 120;   // warmcos: 주기마다 lr_min → 최고값으로 반코사인으로 천천히 올리는 세대 수
+    int lr_cycle_gens = 600;    // warmcos: 주기 길이 (warmup 포함). 주기가 끝나면 다시 lr_min 근처에서 warmup 부터
+    double lr_cycle_decay = 0.7;  // warmcos: 주기마다 최고 학습률에 곱한다 (lr, lr·0.7, lr·0.49 … 하한 lr_min).
+                                  // 3.1 측정: warmup 5세대·주기 200 은 재시작이 급격해 게이트가 −25 ~ −100 Elo 로 졌다
     int hidden = 128;           // 망 타입: 은닉 크기 128 | 256 (기본 128: 3.1 SPRT H1). 학습 시작 때 정하고 이후 바꿀 수 없다
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
@@ -319,7 +319,8 @@ struct TrainConfig {
             const int w = std::min(lr_warmup_gens, cyc - 1);
             const int x = gen % cyc;
             const double hi = std::max(lo, lr * std::pow(lr_cycle_decay, double(gen / cyc)));  // 이번 주기의 최고값
-            if (x < w) return lo + (hi - lo) * double(x + 1) / double(w);  // warmup: 마지막 warmup 세대에 hi
+            if (x < w)  // warmup: 반코사인 (lr_min 근처에서 천천히 출발 → 마지막 warmup 세대에 hi, 내려가는 cosine 과 꺾임 없이 이어짐)
+                return lo + (hi - lo) * 0.5 * (1.0 - std::cos(3.14159265358979323846 * double(x + 1) / double(w)));
             const double t = double(x - w) / double(cyc - w);              // 0 → 1 (주기 끝 직전에 lr_min 근처)
             return lo + (hi - lo) * 0.5 * (1.0 + std::cos(3.14159265358979323846 * t));
         }
