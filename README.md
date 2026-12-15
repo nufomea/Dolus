@@ -52,7 +52,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 - 이후 6시간마다 예약 작업이 마지막으로 시작한 실행을 목표 세대까지 이어서 학습합니다(작업 하나당 약 5시간 학습 후 `stop`으로 저장).
 - 결과: Releases의 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`(가장 최근 best)가 올라갑니다. 이어하기 상태는 `train-state` 릴리스에 둡니다.
 - FAST는 최소 200세대 학습 뒤 게이트가 10번 연속 불합격하면(약 100세대 동안 best 정체) 같은 실행에서 DEEP으로 자동 전환합니다(`fast_min_gens`, `fast_patience`, 0 = 끔).
-- 학습률은 600세대 주기로 반복합니다: 120세대 동안 5e-5에서 최고값까지 반코사인으로 천천히 올리고, 남은 480세대 동안 cosine으로 5e-5까지 내립니다. 최고값은 주기마다 × 0.7(1e-3, 7e-4, …)입니다(`lr_schedule=warmcos`, `lr_cycle_gens`, `lr_warmup_gens`, `lr_cycle_decay`). 목표 세대 기본은 3000입니다.
+- 학습률은 600세대 주기로 반복합니다: 120세대 동안 5e-5에서 최고값까지 반코사인으로 천천히 올리고, 남은 480세대 동안 cosine으로 5e-5까지 내립니다. 최고값은 4e-4에서 시작해 주기마다 × 0.7(4e-4, 2.8e-4, …)입니다(`lr_schedule=warmcos`, `lr_cycle_gens`, `lr_warmup_gens`, `lr_cycle_decay`). 목표 세대 기본은 3000입니다.
 - **망 타입 비교**: Actions → `compare` → Run workflow. H128과 H256을 동시에 각 12시간(`hours`) 학습한 뒤 두 best를 수당 100 ms로 2000판 대결합니다. 결과는 실행 요약과 `latest-net`의 `<이름>-match.txt`(Elo ± 95% 구간, A = H128). 망은 `<이름>-h128-best.nnue`, `<이름>-h256-best.nnue`.
 - 스크립트: `tools/ci_train.sh`, 워크플로: `.github/workflows/train.yml`, `.github/workflows/compare.yml`.
 

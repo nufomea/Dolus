@@ -49,7 +49,7 @@ struct TrainConfig {
     int epochs = 2;             // 새 FAST 실행은 1 (TrainRun::create, 3.1 SPRT H1), DEEP 은 2
     int window_gens = 4;
     int batch = 512;
-    double lr = 1e-3;
+    double lr = 4e-4;           // 최고 학습률 (3.1: 1e-3 → 4e-4. 로컬 FAST 에서 5e-4 를 넘는 구간의 망은 best 보다 −50 ~ −250 Elo)
     double wd = 1e-5;
     double beta1 = 0.9, beta2 = 0.999;
     double lr_decay = 0.5;      // step: 세대 단위 스텝 감쇠 lr · lr_decay^floor(gen / lr_decay_gens)
