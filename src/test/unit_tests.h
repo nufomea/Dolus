@@ -1505,6 +1505,17 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK(std::abs(c.lr_at_gen(0) - 1e-3) < 1e-12 && std::abs(c.lr_at_gen(100) - 5e-5) < 1e-12);
         DOLUS_CHECK(std::abs(c.lr_at_gen(50) - (5e-5 + 0.5 * 9.5e-4)) < 1e-12 && c.lr_at_gen(400) == c.lr_at_gen(100));
         DOLUS_CHECK(c.lr_at_gen(30) > c.lr_at_gen(31));
+        // warmcos: warmup 5 (1e-3 의 1/5 … 5/5), 이후 cosine, 200 세대마다 반복. 전환 세대(stage_start)부터 센다
+        c.lr_schedule = train::LrSchedule::WARM_COSINE;
+        c.lr_warmup_gens = 5;
+        c.lr_cycle_gens = 200;
+        DOLUS_CHECK(std::abs(c.lr_at_gen(4) - 1e-3) < 1e-12 && c.lr_at_gen(0) < c.lr_at_gen(1) && c.lr_at_gen(0) > 5e-5);
+        DOLUS_CHECK(c.lr_at_gen(5) == c.lr_at_gen(4) && c.lr_at_gen(100) < 6e-4 && c.lr_at_gen(199) < 6e-5 && c.lr_at_gen(199) >= 5e-5);
+        DOLUS_CHECK(c.lr_at_gen(200) == c.lr_at_gen(0) && c.lr_at_gen(437) == c.lr_at_gen(37));
+        c.stage_start = 30;
+        DOLUS_CHECK(c.lr_at_gen(30) == c.lr_at_gen(0) && c.lr_at_gen(10) == c.lr_at_gen(0));
+        c.stage_start = 0;
+        DOLUS_CHECK(train::TrainConfig().lr_schedule == train::LrSchedule::WARM_COSINE && train::TrainConfig().gate_every == 10);
         // 망 타입은 128 | 256 만, 바꾸면 해시가 바뀐다
         train::TrainConfig d0, d1;
         DOLUS_CHECK(d0.hidden == 128 && d1.set("hidden", "128") && d0.hash() == d1.hash() && d0.fast_quiet_only);
@@ -1973,6 +1984,7 @@ inline std::vector<TestCase> all_tests() {
             cfg.gate_elo0 = 200;  // 비슷한 망끼리는 H0 → 항상 불합격
             cfg.gate_elo1 = 400;
             cfg.fast_patience = 2;
+            cfg.fast_min_gens = 1;  // 기본 200 이면 이 짧은 시험에서 전환하지 않는다
             cfg.deep_depth = 2;
             cfg.deep_nodes = 600;
             return cfg.save(train::run_dir(name) + "/config.cfg");

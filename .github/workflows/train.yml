@@ -1,7 +1,9 @@
 # Dolus 원격 학습 (GitHub Actions)
 #  - 수동 실행(Actions → train → Run workflow): 새 학습 실행을 시작하거나, 같은 이름이면 이어서 학습
-#  - 예약 실행(6시간마다): 마지막으로 시작한 실행(active-run.txt)을 목표 세대까지 이어서 학습
-#  - 한 번에 최대 약 5시간 학습 후 stop → 체크포인트 저장 → 릴리스 'train-state' 에 상태 보관
+#  - 예약 실행(6시간마다): 마지막으로 수동 시작한 실행(active-run.txt)을 목표 세대까지 이어서 학습
+#  - 학습 규칙(3.1): 자기대국은 최신 학습 망, 게이트(10세대마다, SPRT(0, 15)·최대 800판)는 best 갱신에만.
+#    FAST 는 최소 200세대 뒤 게이트 10회 연속 불합격이면 같은 실행에서 DEEP 으로. 학습률은 warmup 5 + cosine, 200세대 주기 반복
+#  - 작업 하나: 빌드 → 빠른 단위 테스트 → 릴리스 준비(빈 중복 정리) → 약 5시간 학습 → stop·저장 → 릴리스 'train-state' 에 상태
 #  - 결과 망: 릴리스 'latest-net' (<run>-best.nnue, <run>-log.csv, dolus.nnue)
 name: train
 
@@ -11,27 +13,27 @@ on:
       run_name:
         description: "실행 이름 (영문·숫자·_·-). 이미 있으면 이어서 학습"
         required: true
-        default: "fast1"
+        default: "run1"
       mode:
-        description: "모드"
+        description: "시작 모드 (fast 는 정체되면 자동으로 deep)"
         type: choice
         options: [fast, deep]
         default: fast
       max_gens:
         description: "목표 세대 (0 = 무한)"
         required: true
-        default: "200"
+        default: "3000"
       hidden:
         description: "망 타입 (새 실행만)"
         type: choice
         options: ["128", "256"]
         default: "128"
       from_run:
-        description: "DEEP 시작 망: 이 실행의 best (비우면 무작위 초기화)"
+        description: "시작 망: 이 실행의 best (비우면 무작위 초기화, 새 실행만)"
         required: false
         default: ""
       extra:
-        description: "추가 설정 (새 실행만, 'k=v k=v' 예: games_per_gen=500 lr=0.001)"
+        description: "추가 설정 (새 실행만, 'k=v k=v' 예: games_per_gen=500 gate_every=5)"
         required: false
         default: ""
   schedule:
@@ -58,6 +60,8 @@ jobs:
         run: make -j"$(nproc)"
       - name: 단위 테스트 (학습 제외 빠른 묶음)
         run: ./dolus3 test unit nnue
+      - name: 릴리스 준비
+        run: tools/ci_train.sh prepare
       - name: 학습 시작
         if: github.event_name == 'workflow_dispatch'
         env:

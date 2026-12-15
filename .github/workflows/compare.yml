@@ -1,8 +1,10 @@
 # Dolus 망 타입 비교 (GitHub Actions)
 #  - Actions → compare → Run workflow 한 번으로 끝까지 진행:
-#    H128 과 H256 을 동시에(각자 러너 1대) 같은 시간 동안 FAST 로 학습 (FAST 가 끝나면 같은 실행에서 DEEP 으로 자동 전환)
-#    → 두 best 를 수당 시간 고정으로 대결 → Elo ± 95% 구간과 SPRT(0, 10) 참고 판정
+#    준비(릴리스를 한 번만 만들고 빈 중복 정리) → H128·H256 을 동시에(러너 1대씩) 같은 시간 학습 → 두 best 대결
+#  - 학습 규칙(3.1): FAST 로 시작, 자기대국은 최신 학습 망, 게이트(10세대마다, SPRT(0, 15)·최대 800판)는 best 갱신에만.
+#    FAST 는 최소 200세대 뒤 게이트 10회 연속 불합격이면 같은 실행에서 DEEP 으로. 학습률은 warmup 5 + cosine, 200세대 주기 반복
 #  - 작업 하나는 6시간을 넘길 수 없어 학습을 3단계로 나눈다 (단계당 hours/3 시간, 단계 사이에 상태를 릴리스에 저장)
+#  - 대결: 수당 시간 고정, Elo ± 95% 구간과 SPRT(0, 10) 참고 판정 (A = H128)
 #  - 결과: 릴리스 'latest-net' 의 <name>-h128-best.nnue, <name>-h256-best.nnue, 각 log.csv, <name>-match.txt
 name: compare
 
@@ -12,7 +14,7 @@ on:
       name:
         description: "실험 이름 (실행 이름은 <이름>-h128, <이름>-h256. 이미 있으면 이어서 학습)"
         required: true
-        default: "cmp1"
+        default: "cmp3"
       hours:
         description: "타입별 학습 시간 (시간, 3 ~ 15)"
         required: true
@@ -45,19 +47,24 @@ env:
   IN_EXTRA: ${{ inputs.extra }}
 
 jobs:
-  check:
+  # 입력 검사와 릴리스 준비: 병렬 학습 작업이 릴리스를 동시에 만들어 중복이 생기지 않도록 여기서 한 번만 만든다
+  prepare:
     runs-on: ubuntu-latest
     outputs:
       stage_sec: ${{ steps.c.outputs.stage_sec }}
     steps:
+      - uses: actions/checkout@v4
       - id: c
+        name: 입력 검사
         run: |
           [[ "$IN_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실험 이름은 영문·숫자·_·- 만"; exit 1; }
           [[ "$IN_HOURS" =~ ^[0-9]+$ ]] && [ "$IN_HOURS" -ge 3 ] && [ "$IN_HOURS" -le 15 ] || { echo "hours 는 3 ~ 15"; exit 1; }
           echo "stage_sec=$(( IN_HOURS * 3600 / 3 ))" >> "$GITHUB_OUTPUT"
+      - name: 릴리스 준비
+        run: tools/ci_train.sh prepare
 
   stage1:
-    needs: check
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -68,10 +75,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: make -j"$(nproc)"
       - run: ./dolus3 test unit nnue
-      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.check.outputs.stage_sec }}"
+      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.prepare.outputs.stage_sec }}"
 
   stage2:
-    needs: [check, stage1]
+    needs: [prepare, stage1]
     strategy:
       fail-fast: false
       matrix:
@@ -81,10 +88,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -j"$(nproc)"
-      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.check.outputs.stage_sec }}"
+      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.prepare.outputs.stage_sec }}"
 
   stage3:
-    needs: [check, stage2]
+    needs: [prepare, stage2]
     strategy:
       fail-fast: false
       matrix:
@@ -94,7 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -j"$(nproc)"
-      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.check.outputs.stage_sec }}"
+      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.prepare.outputs.stage_sec }}"
 
   match:
     needs: stage3

@@ -30,7 +30,7 @@ namespace dolus::train {
 
 enum class TrainMode { FAST, DEEP };
 enum class LossKind { MSE, HUBER, SIGMOID };
-enum class LrSchedule { STEP, COSINE };
+enum class LrSchedule { STEP, COSINE, WARM_COSINE };
 
 inline const char* train_mode_name(TrainMode m) { return m == TrainMode::FAST ? "fast" : "deep"; }
 inline const char* loss_name(LossKind l) { return l == LossKind::MSE ? "mse" : l == LossKind::HUBER ? "huber" : "sigmoid"; }
@@ -54,9 +54,11 @@ struct TrainConfig {
     double beta1 = 0.9, beta2 = 0.999;
     double lr_decay = 0.5;      // step: 세대 단위 스텝 감쇠 lr · lr_decay^floor(gen / lr_decay_gens)
     int lr_decay_gens = 20;
-    LrSchedule lr_schedule = LrSchedule::STEP;
-    double lr_min = 5e-5;       // cosine: 바닥 학습률
+    LrSchedule lr_schedule = LrSchedule::WARM_COSINE;  // 3.1 기본: warmup + cosine 주기 반복 (step 은 GitHub 처럼 세대가 빠르면 1시간 만에 lr≈0)
+    double lr_min = 5e-5;       // cosine·warmcos: 바닥 학습률
     int lr_cosine_gens = 200;   // cosine: 이 세대에 lr_min 에 닿고 이후 유지
+    int lr_warmup_gens = 5;     // warmcos: 주기마다 lr_min → lr 로 올리는 세대 수
+    int lr_cycle_gens = 200;    // warmcos: 주기 길이 (warmup 포함). 주기가 끝나면 다시 warmup 부터
     int hidden = 128;           // 망 타입: 은닉 크기 128 | 256 (기본 128: 3.1 SPRT H1). 학습 시작 때 정하고 이후 바꿀 수 없다
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
@@ -80,6 +82,7 @@ struct TrainConfig {
     double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
     double w_trap = 0.0;  // 함정 수 추세 항 (targets.h trap_trend). 0 = 끔 (기력 검증 전까지 기본 끔)
     int fast_patience = 10;        // 게이트 연속 불합격이 이만큼이면 FAST 를 끝내고 같은 실행에서 DEEP 으로 (0 = 끔)
+    int fast_min_gens = 200;       // FAST 최소 학습 세대: 이 전에는 연속 불합격이어도 전환하지 않는다
     bool fast_quiet_only = true;   // 학습·검증에 조용한 샘플만 (SF_NOISY 없는 것). 데이터는 모두 기록된다.
                                    // SPRT H1 (2 시드) 로 기본 켬
     int quiet_margin = 60;         // 기록 시: |정적 재료 − 재료 QS| > margin 이면 시끄러운 샘플
@@ -95,7 +98,8 @@ struct TrainConfig {
     int anneal_gens = 0;
     bool record_hce = false;
     bool filter_check = true, filter_capture = true, adjudicate = true;
-    int gate_every = 2, gate_max_games = 800;  // 두 모드 공통. 게이트 탐색 제한은 자기대국과 같다
+    int gate_every = 10, gate_max_games = 800;  // 두 모드 공통. 게이트 탐색 제한은 자기대국과 같다
+                                                // (3.1: 2세대마다면 DEEP 시간의 약 70% 가 게이트였다)
     double gate_elo0 = 0, gate_elo1 = 15;      // 3.1: (0, 10)·최대 400판은 +50 Elo 미만 향상을 거의 판정하지 못했다
 
     // 실행 중 값 (config.cfg 에 저장하지 않음): 현재 모드가 시작된 세대. FAST→DEEP 전환 뒤
@@ -118,9 +122,11 @@ struct TrainConfig {
         kv.set("beta2", beta2);
         kv.set("lr_decay", lr_decay);
         kv.set("lr_decay_gens", lr_decay_gens);
-        kv.set("lr_schedule", lr_schedule == LrSchedule::COSINE ? "cosine" : "step");
+        kv.set("lr_schedule", lr_schedule == LrSchedule::COSINE ? "cosine" : lr_schedule == LrSchedule::WARM_COSINE ? "warmcos" : "step");
         kv.set("lr_min", lr_min);
         kv.set("lr_cosine_gens", lr_cosine_gens);
+        kv.set("lr_warmup_gens", lr_warmup_gens);
+        kv.set("lr_cycle_gens", lr_cycle_gens);
         kv.set("hidden", hidden);
         kv.set("max_plies", max_plies);
         kv.set("loss", loss_name(loss));
@@ -147,6 +153,7 @@ struct TrainConfig {
         kv.set("w_imp", w_imp);
         kv.set("w_trap", w_trap);
         kv.set("fast_patience", fast_patience);
+        kv.set("fast_min_gens", fast_min_gens);
         kv.set("fast_quiet_only", fast_quiet_only);
         kv.set("quiet_margin", quiet_margin);
         kv.set("deep_depth", deep_depth);
@@ -220,15 +227,19 @@ struct TrainConfig {
             else if (k == "w_imp") w_imp = std::stod(v);
             else if (k == "w_trap") w_trap = std::stod(v);
             else if (k == "fast_patience") fast_patience = std::max(0, std::stoi(v));
+            else if (k == "fast_min_gens") fast_min_gens = std::max(0, std::stoi(v));
             else if (k == "fast_quiet_only") fast_quiet_only = b();
             else if (k == "quiet_margin") quiet_margin = std::max(0, std::stoi(v));
             else if (k == "lr_schedule") {
                 if (v == "step") lr_schedule = LrSchedule::STEP;
                 else if (v == "cosine") lr_schedule = LrSchedule::COSINE;
+                else if (v == "warmcos") lr_schedule = LrSchedule::WARM_COSINE;
                 else throw std::invalid_argument("lr_schedule");
             }
             else if (k == "lr_min") lr_min = std::max(0.0, std::stod(v));
             else if (k == "lr_cosine_gens") lr_cosine_gens = std::max(1, std::stoi(v));
+            else if (k == "lr_warmup_gens") lr_warmup_gens = std::max(0, std::stoi(v));
+            else if (k == "lr_cycle_gens") lr_cycle_gens = std::max(2, std::stoi(v));
             else if (k == "hidden") {
                 const int n = std::stoi(v);
                 if (!eval::valid_hidden(n)) throw std::invalid_argument("hidden");
@@ -298,6 +309,15 @@ struct TrainConfig {
 
     double lr_at_gen(int gen) const {
         gen = std::max(0, gen - stage_start);
+        if (lr_schedule == LrSchedule::WARM_COSINE) {
+            const double lo = std::min(lr_min, lr);
+            const int cyc = std::max(2, lr_cycle_gens);
+            const int w = std::min(lr_warmup_gens, cyc - 1);
+            const int x = gen % cyc;
+            if (x < w) return lo + (lr - lo) * double(x + 1) / double(w);  // warmup: 마지막 warmup 세대에 lr
+            const double t = double(x - w) / double(cyc - w);              // 0 → 1 (주기 끝 직전에 lr_min 근처)
+            return lo + (lr - lo) * 0.5 * (1.0 + std::cos(3.14159265358979323846 * t));
+        }
         if (lr_schedule == LrSchedule::COSINE) {
             const double x = double(std::min(gen, lr_cosine_gens)) / lr_cosine_gens;
             const double lo = std::min(lr_min, lr);

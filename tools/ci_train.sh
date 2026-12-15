@@ -8,6 +8,7 @@
 #       ci_train.sh continue <limit_sec>          (예약 실행: active-run.txt 의 실행을 이어서)
 #       ci_train.sh stage <run> <hidden> <extra> <limit_sec>   (비교 실험: 없으면 FAST 로 만들고, 있으면 이어서. 활성 실행·dolus.nnue 는 건드리지 않음)
 #       ci_train.sh match <runA> <runB> <games> <time_ms> <out_name>   (두 실행의 best 대결, 기록을 latest-net 에 올림)
+#       ci_train.sh prepare        (릴리스 두 개를 한 번만 만들고, 같은 태그의 빈 중복 릴리스를 지운다. 병렬 작업 전에 한 번)
 set -euo pipefail
 
 STATE_TAG=train-state
@@ -51,9 +52,9 @@ save_state() {  # $1 실행 이름: 재개에 필요한 것만 묶어 올리고,
         [ "$g" -lt $(( gen - 3 )) ] && rm -f "$f"
     done
     tar -czf "$WORK/state-$run.tar.gz" -C runs "$run"
-    ensure_release "$STATE_TAG" "원격 학습 상태 (자동 관리, 직접 지우지 마세요)"
+    ensure_release "$STATE_TAG" "$STATE_DESC"
     gh release upload "$STATE_TAG" "$WORK/state-$run.tar.gz" --clobber
-    ensure_release "$NET_TAG" "원격 학습 결과 망. dolus.nnue = 마지막으로 학습한 실행의 best"
+    ensure_release "$NET_TAG" "$NET_DESC"
     cp "$dir/nets/best.nnue" "$WORK/$run-best.nnue"
     cp "$dir/nets/best.nnue" "$WORK/dolus.nnue"
     cp "$dir/log.csv" "$WORK/$run-log.csv" 2>/dev/null || true
@@ -66,9 +67,27 @@ save_state() {  # $1 실행 이름: 재개에 필요한 것만 묶어 올리고,
     echo "상태 저장: 세대 $gen, $(du -h "$WORK/state-$run.tar.gz" | cut -f1)"
 }
 
+STATE_DESC="원격 학습 상태 (자동 관리, 직접 지우지 마세요)"
+NET_DESC="원격 학습 결과 망. dolus.nnue = 마지막으로 학습한 실행의 best"
+
+dedupe_release() {  # $1 태그: 같은 태그의 릴리스가 여럿이면 파일이 가장 많은 것만 남기고 빈 것을 지운다
+    local tag=$1 rows keep id n
+    rows=$(gh api "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | \"\(.id) \(.assets | length)\"" | sort -k2,2nr -k1,1n)
+    [ "$(printf '%s\n' "$rows" | grep -c .)" -gt 1 ] || return 0
+    keep=$(printf '%s\n' "$rows" | head -1 | cut -d' ' -f1)
+    while read -r id n; do
+        [ -n "$id" ] && [ "$id" != "$keep" ] || continue
+        if [ "$n" = 0 ]; then
+            gh api -X DELETE "repos/$GH_REPO/releases/$id" && echo "빈 중복 릴리스 삭제: $tag ($id)"
+        else
+            echo "주의: 태그 $tag 에 파일이 있는 릴리스가 여럿입니다 ($id, 파일 $n개). 직접 확인하세요."
+        fi
+    done <<< "$rows"
+}
+
 set_active() {
     echo "$1" > "$WORK/active-run.txt"
-    ensure_release "$STATE_TAG" "원격 학습 상태 (자동 관리, 직접 지우지 마세요)"
+    ensure_release "$STATE_TAG" "$STATE_DESC"
     gh release upload "$STATE_TAG" "$WORK/active-run.txt" --clobber
 }
 
@@ -90,6 +109,12 @@ summary() {  # GitHub 실행 요약에 진행 상황
 
 cmd=${1:-}
 case "$cmd" in
+prepare)
+    ensure_release "$STATE_TAG" "$STATE_DESC"
+    ensure_release "$NET_TAG" "$NET_DESC"
+    dedupe_release "$STATE_TAG"
+    dedupe_release "$NET_TAG"
+    ;;
 start)
     run=$2 mode=$3 gens=$4 hidden=$5 from=${6:-} extra=${7:-} limit=$8
     [[ "$gens" =~ ^[0-9]+$ ]] || { echo "목표 세대는 숫자: $gens"; exit 1; }
@@ -160,7 +185,7 @@ match)
         done
     } > "$log"
     ./dolus3 test match "nnue:$WORK/$a-best.nnue" "nnue:$WORK/$b-best.nnue" games "$games" time "$ms" conc "$THREADS" | tee -a "$log"
-    ensure_release "$NET_TAG" "원격 학습 결과 망. dolus.nnue = 마지막으로 학습한 실행의 best"
+    ensure_release "$NET_TAG" "$NET_DESC"
     gh release upload "$NET_TAG" "$log" --clobber
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         {

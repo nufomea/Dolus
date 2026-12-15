@@ -242,9 +242,10 @@ public:
         return s;
     }
 
-    // FAST 가 끝났는가: 게이트 연속 불합격이 fast_patience 이상
+    // FAST 가 끝났는가: 최소 fast_min_gens 세대를 학습했고 게이트 연속 불합격이 fast_patience 이상
     bool fast_finished() const {
-        return cfg_.mode == TrainMode::FAST && cfg_.fast_patience > 0 && st_.fail_streak >= cfg_.fast_patience;
+        return cfg_.mode == TrainMode::FAST && cfg_.fast_patience > 0 && st_.gen - st_.stage_gen >= cfg_.fast_min_gens
+            && st_.fail_streak >= cfg_.fast_patience;
     }
 
 private:

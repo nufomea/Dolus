@@ -8,7 +8,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 - 현재 버전: **3.1**
   - 탐색: PVS·Aspiration·NMP(검증)·LMR·히스토리·단계식 수 정렬·체크 연장, 가지치기(RFP·LMP·Futility·IIR·SEE), Lazy SMP, 근사 최선수 랜덤 선택
   - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON, 망 타입 H128·H256 선택), HCE(9개 카테고리, 교환 성향 선택), hybrid
-  - 학습(FAST): 조용한 샘플 위주 학습, 에폭 1 (3.1 SPRT로 기본 켬), 코사인 학습률 선택
+  - 학습(FAST): 조용한 샘플 위주 학습, 에폭 1 (3.1 SPRT로 기본 켬), warmup + cosine 주기 학습률(기본)
   - 학습: 모드 A(FAST, 깊이 1 + HCE 정답), 모드 B(DEEP, 얕은 탐색), 두 모드 모두 게이트 SPRT(자기대국과 같은 탐색 제한)로 best 교체, 중단·재개 비트 일치, Chess960 시작 배치
   - 대국: 대화형 CLI(평가치는 둔 쪽 입장으로 표시), UCI(UCI_Chess960), 종료 시 수순 출력
 - 평가값은 엔진 내부에서 차례 기준이고, 대국 화면에는 둔 쪽 입장(`(백 입장)`/`(흑 입장)`)으로 표시합니다.
@@ -30,7 +30,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
                                   #   loss 읽는 법은 기획서 §6.1 (train_loss 증가는 기력 저하 신호가 아님)
 ./dolus3 train status a1          # 진행 상황, log.csv 마지막 행
 ./dolus3 train new b1 deep from runs/a1/nets/best.nnue   # 모드 B: 모드 A 망에서 시작
-./dolus3 train start b1 threads 4 # 자기대국 → 학습 → (2세대마다) 게이트, 합격한 망만 runs/b1/nets/best.nnue
+./dolus3 train start b1 threads 4 # 자기대국(최신 망) → 학습 → (10세대마다) 게이트, 합격한 망만 runs/b1/nets/best.nnue
 ./dolus3 test match nnue:runs/b1/nets/best.nnue nnue:runs/a1/nets/best.nnue games 400 nodes 5000 conc 4 960 on sprt 0 10
 ./dolus3 test match v2 v1 games 400 time 50 conc 4 sprt 0 10   # 탐색 v2 대 v1 SPRT
 ./dolus3 uci                      # UCI 모드 (GUI 엔진 등록 시 실행 파일만 지정하면 자동으로 UCI 로 동작)
@@ -51,7 +51,8 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 - 시작: Actions → `train` → Run workflow. 입력은 실행 이름, 모드(fast/deep), 목표 세대, 망 타입(128/256), 이어받을 실행(`from_run`, 그 실행의 best로 시작), 추가 설정(`키=값 …`).
 - 이후 6시간마다 예약 작업이 마지막으로 시작한 실행을 목표 세대까지 이어서 학습합니다(작업 하나당 약 5시간 학습 후 `stop`으로 저장).
 - 결과: Releases의 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`(가장 최근 best)가 올라갑니다. 이어하기 상태는 `train-state` 릴리스에 둡니다.
-- FAST는 게이트가 10번 연속 불합격하면(약 20세대 동안 best 정체) 같은 실행에서 DEEP으로 자동 전환합니다(`fast_patience`, 0 = 끔).
+- FAST는 최소 200세대 학습 뒤 게이트가 10번 연속 불합격하면(약 100세대 동안 best 정체) 같은 실행에서 DEEP으로 자동 전환합니다(`fast_min_gens`, `fast_patience`, 0 = 끔).
+- 학습률은 warmup 5세대 + cosine(1e-3 → 5e-5)을 200세대 주기로 반복합니다(`lr_schedule=warmcos`). 목표 세대 기본은 3000입니다.
 - **망 타입 비교**: Actions → `compare` → Run workflow. H128과 H256을 동시에 각 12시간(`hours`) 학습한 뒤 두 best를 수당 100 ms로 2000판 대결합니다. 결과는 실행 요약과 `latest-net`의 `<이름>-match.txt`(Elo ± 95% 구간, A = H128). 망은 `<이름>-h128-best.nnue`, `<이름>-h256-best.nnue`.
 - 스크립트: `tools/ci_train.sh`, 워크플로: `.github/workflows/train.yml`, `.github/workflows/compare.yml`.
 
