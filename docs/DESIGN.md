@@ -594,7 +594,7 @@ log.csv              세대별 기록 (아래)
   - 진척 판단은 `val_loss`와 망끼리의 대국(`test match nnue:A nnue:B`)으로 합니다.
 - **증강**: 색 반전은 하지 않습니다. 입력이 `[차례 관점, 상대 관점]`이라 색 반전한 포지션의 입력이 원래와 완전히 같기 때문입니다. 좌우 미러(`mirror_aug`, 기본 끔)는 캐슬링 권리가 없는 샘플에만 확률 0.5로 적용합니다.
 - **옵티마이저**: AdamW (lr 1e-3, β 0.9/0.999, wd 1e-5).
-  - 학습률 일정 `lr_schedule`: **`warmcos`(기본, 3.1)** = 주기 반복 warmup + cosine. 주기 `lr_cycle_gens`(200) 안의 위치 x(전환 세대부터 셈)가 `lr_warmup_gens`(5) 미만이면 `lr_min`에서 `lr`로 선형 증가, 그 뒤 주기 끝까지 cosine으로 `lr_min`(5e-5)까지 감소, 다음 주기는 다시 warmup부터. 세대가 아무리 많아도 학습률이 0에 머물지 않습니다(이전 기본 `step`은 GitHub 서버처럼 한 세대가 수 초면 1시간 만에 1e-6 아래로 떨어져 나머지 11시간 동안 학습이 멈췄습니다). 그 밖에 `step` = 세대 단위 스텝 감쇠 `lr · lr_decay^⌊gen / lr_decay_gens⌋` (기본 0.5, 20세대), `cosine` = `lr_min + (lr − lr_min)·(1 + cos(π·min(gen, T)/T))/2`, T = `lr_cosine_gens`(200), `lr_min` 5e-5. 코사인은 바닥이 있어 긴 학습 후반에도 학습률이 너무 작아지지 않습니다.
+  - 학습률 일정 `lr_schedule`: **`warmcos`(기본, 3.1)** = 주기 반복 warmup + cosine. 주기 `lr_cycle_gens`(200) 안의 위치 x(전환 세대부터 셈)가 `lr_warmup_gens`(5) 미만이면 `lr_min`에서 그 주기의 최고값으로 선형 증가, 그 뒤 주기 끝까지 cosine으로 `lr_min`(5e-5)까지 감소, 다음 주기는 다시 warmup부터. 최고값은 주기마다 `lr_cycle_decay`(0.5)를 곱합니다(1e-3, 5e-4, 2.5e-4, …, 하한 `lr_min` → 6번째 주기부터 `lr_min` 고정). 같은 최고값으로 재시작하면 첫 주기 끝에 다듬어진 망이 크게 흔들렸습니다(재시작 직후 게이트 약 −100 Elo). 세대가 아무리 많아도 학습률이 0에 머물지 않습니다(이전 기본 `step`은 GitHub 서버처럼 한 세대가 수 초면 1시간 만에 1e-6 아래로 떨어져 나머지 11시간 동안 학습이 멈췄습니다). 그 밖에 `step` = 세대 단위 스텝 감쇠 `lr · lr_decay^⌊gen / lr_decay_gens⌋` (기본 0.5, 20세대), `cosine` = `lr_min + (lr − lr_min)·(1 + cos(π·min(gen, T)/T))/2`, T = `lr_cosine_gens`(200), `lr_min` 5e-5. 코사인은 바닥이 있어 긴 학습 후반에도 학습률이 너무 작아지지 않습니다.
   - FT는 그 배치에서 활성화된 행만 갱신하는 희소 지연 Adam입니다.
   - 가중치는 `|w| ≤ 1.98`로 자릅니다(양자화 후 int16·int32 범위 보장).
 - **결정성과 재현성**:

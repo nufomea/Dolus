@@ -59,6 +59,8 @@ struct TrainConfig {
     int lr_cosine_gens = 200;   // cosine: 이 세대에 lr_min 에 닿고 이후 유지
     int lr_warmup_gens = 5;     // warmcos: 주기마다 lr_min → lr 로 올리는 세대 수
     int lr_cycle_gens = 200;    // warmcos: 주기 길이 (warmup 포함). 주기가 끝나면 다시 warmup 부터
+    double lr_cycle_decay = 0.5;  // warmcos: 주기마다 최고 학습률에 곱한다 (lr, lr·0.5, lr·0.25 … 하한 lr_min).
+                                  // 같은 최고값으로 재시작하면 다듬어진 망이 크게 흔들렸다 (3.1 측정: 재시작 직후 게이트 약 −100 Elo)
     int hidden = 128;           // 망 타입: 은닉 크기 128 | 256 (기본 128: 3.1 SPRT H1). 학습 시작 때 정하고 이후 바꿀 수 없다
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
@@ -127,6 +129,7 @@ struct TrainConfig {
         kv.set("lr_cosine_gens", lr_cosine_gens);
         kv.set("lr_warmup_gens", lr_warmup_gens);
         kv.set("lr_cycle_gens", lr_cycle_gens);
+        kv.set("lr_cycle_decay", lr_cycle_decay);
         kv.set("hidden", hidden);
         kv.set("max_plies", max_plies);
         kv.set("loss", loss_name(loss));
@@ -240,6 +243,7 @@ struct TrainConfig {
             else if (k == "lr_cosine_gens") lr_cosine_gens = std::max(1, std::stoi(v));
             else if (k == "lr_warmup_gens") lr_warmup_gens = std::max(0, std::stoi(v));
             else if (k == "lr_cycle_gens") lr_cycle_gens = std::max(2, std::stoi(v));
+            else if (k == "lr_cycle_decay") lr_cycle_decay = std::clamp(std::stod(v), 0.0, 1.0);
             else if (k == "hidden") {
                 const int n = std::stoi(v);
                 if (!eval::valid_hidden(n)) throw std::invalid_argument("hidden");
@@ -314,9 +318,10 @@ struct TrainConfig {
             const int cyc = std::max(2, lr_cycle_gens);
             const int w = std::min(lr_warmup_gens, cyc - 1);
             const int x = gen % cyc;
-            if (x < w) return lo + (lr - lo) * double(x + 1) / double(w);  // warmup: 마지막 warmup 세대에 lr
+            const double hi = std::max(lo, lr * std::pow(lr_cycle_decay, double(gen / cyc)));  // 이번 주기의 최고값
+            if (x < w) return lo + (hi - lo) * double(x + 1) / double(w);  // warmup: 마지막 warmup 세대에 hi
             const double t = double(x - w) / double(cyc - w);              // 0 → 1 (주기 끝 직전에 lr_min 근처)
-            return lo + (lr - lo) * 0.5 * (1.0 + std::cos(3.14159265358979323846 * t));
+            return lo + (hi - lo) * 0.5 * (1.0 + std::cos(3.14159265358979323846 * t));
         }
         if (lr_schedule == LrSchedule::COSINE) {
             const double x = double(std::min(gen, lr_cosine_gens)) / lr_cosine_gens;

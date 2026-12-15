@@ -1511,7 +1511,12 @@ inline std::vector<TestCase> all_tests() {
         c.lr_cycle_gens = 200;
         DOLUS_CHECK(std::abs(c.lr_at_gen(4) - 1e-3) < 1e-12 && c.lr_at_gen(0) < c.lr_at_gen(1) && c.lr_at_gen(0) > 5e-5);
         DOLUS_CHECK(c.lr_at_gen(5) == c.lr_at_gen(4) && c.lr_at_gen(100) < 6e-4 && c.lr_at_gen(199) < 6e-5 && c.lr_at_gen(199) >= 5e-5);
+        // 주기마다 최고값 × lr_cycle_decay(0.5), 하한 lr_min
+        DOLUS_CHECK(std::abs(c.lr_at_gen(204) - 5e-4) < 1e-12 && std::abs(c.lr_at_gen(404) - 2.5e-4) < 1e-12);
+        DOLUS_CHECK(c.lr_at_gen(200) < c.lr_at_gen(0) && c.lr_at_gen(4000) == 5e-5 && c.lr_at_gen(4100) == 5e-5);
+        c.lr_cycle_decay = 1.0;
         DOLUS_CHECK(c.lr_at_gen(200) == c.lr_at_gen(0) && c.lr_at_gen(437) == c.lr_at_gen(37));
+        c.lr_cycle_decay = 0.5;
         c.stage_start = 30;
         DOLUS_CHECK(c.lr_at_gen(30) == c.lr_at_gen(0) && c.lr_at_gen(10) == c.lr_at_gen(0));
         c.stage_start = 0;
