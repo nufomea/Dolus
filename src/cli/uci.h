@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/cli/uci.h
+// Dolus 3 — src/cli/uci.h
 // ======================================================================
 // 책임: UCI 프로토콜 루프 (DESIGN §7.3).
 //
@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "settings.h"
+#include "../util/version.h"
 #include "../search/engine.h"
 #include "../game/notation.h"
 #include "../util/input.h"
@@ -112,7 +113,7 @@ private:
 
     void send_id() {
         std::ostringstream o;
-        o << "id name Dolus 3.1\n"
+        o << "id name " << util::ENGINE_NAME << "\n"
           << "id author Dolus team\n"
           << "option name Hash type spin default " << opt_.hash_mb << " min 1 max 4096\n"
           << "option name Threads type spin default " << opt_.threads << " min 1 max 256\n"

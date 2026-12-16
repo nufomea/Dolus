@@ -1,8 +1,8 @@
 # Dolus 원격 학습 (GitHub Actions)
 #  - 수동 실행(Actions → train → Run workflow): 새 학습 실행을 시작하거나, 같은 이름이면 이어서 학습
 #  - 예약 실행(6시간마다): 마지막으로 수동 시작한 실행(active-run.txt)을 목표 세대까지 이어서 학습
-#  - 학습 규칙(3.1): 자기대국은 최신 학습 망, 게이트(10세대마다, SPRT(0, 15)·최대 800판)는 best 갱신에만.
-#    FAST 는 최소 200세대 뒤 게이트 10회 연속 불합격이면 같은 실행에서 DEEP 으로. 학습률은 warmup 5 + cosine, 200세대 주기 반복
+#  - 학습 규칙: 자기대국은 최신 학습 망, 게이트(10세대마다, SPRT(0, 15)·최대 800판)는 best 갱신에만.
+#    FAST 는 최소 600세대 뒤 게이트 10회 연속 불합격이면 같은 실행에서 DEEP 으로. 학습률은 warmup 120 + cosine, 600세대 주기 반복 (최고값 4e-4, 주기마다 × 0.7)
 #  - 작업 하나: 빌드 → 빠른 단위 테스트 → 릴리스 준비(빈 중복 정리) → 약 5시간 학습 → stop·저장 → 릴리스 'train-state' 에 상태
 #  - 결과 망: 릴리스 'latest-net' (<run>-best.nnue, <run>-log.csv, dolus.nnue)
 name: train
@@ -27,7 +27,7 @@ on:
         description: "망 타입 (새 실행만)"
         type: choice
         options: ["128", "256"]
-        default: "128"
+        default: "256"
       from_run:
         description: "시작 망: 이 실행의 best (비우면 무작위 초기화, 새 실행만)"
         required: false

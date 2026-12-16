@@ -1,22 +1,31 @@
-# Dolus 망 타입 비교 (GitHub Actions)
+# Dolus 학습 설정 비교 (GitHub Actions) — 학습 기능의 정밀 검사
 #  - Actions → compare → Run workflow 한 번으로 끝까지 진행:
-#    준비(릴리스를 한 번만 만들고 빈 중복 정리) → H128·H256 을 동시에(러너 1대씩) 같은 시간 학습 → 두 best 대결
-#  - 학습 규칙(3.1): FAST 로 시작, 자기대국은 최신 학습 망, 게이트(10세대마다, SPRT(0, 15)·최대 800판)는 best 갱신에만.
-#    FAST 는 최소 200세대 뒤 게이트 10회 연속 불합격이면 같은 실행에서 DEEP 으로. 학습률은 warmup 5 + cosine, 200세대 주기 반복
+#    준비(릴리스를 한 번만 만들고 빈 중복 정리) → 설정 A·B 실행을 동시에(러너 1대씩) 같은 시간 학습 → 두 best 대결
+#  - 설정은 'k=v k=v' (train config 키). 비우면 기본 설정. 예: A = "" (기본), B = "w_trap=0.5"
+#    망 타입 비교는 A = "hidden=128", B = "hidden=256"
+#  - 학습 규칙은 현재 기본값 그대로 (FAST 로 시작 → 최소 600세대 뒤 정체되면 DEEP, 게이트 10세대마다, warmup cosine 학습률)
 #  - 작업 하나는 6시간을 넘길 수 없어 학습을 3단계로 나눈다 (단계당 hours/3 시간, 단계 사이에 상태를 릴리스에 저장)
-#  - 대결: 수당 시간 고정, Elo ± 95% 구간과 SPRT(0, 10) 참고 판정 (A = H128)
-#  - 결과: 릴리스 'latest-net' 의 <name>-h128-best.nnue, <name>-h256-best.nnue, 각 log.csv, <name>-match.txt
+#  - 대결: 수당 시간 고정, Elo ± 95% 구간과 SPRT(0, 10) 참고 판정 (A = 설정 A)
+#  - 결과: 릴리스 'latest-net' 의 <name>-a-best.nnue, <name>-b-best.nnue, 각 log.csv, <name>-match.txt
 name: compare
 
 on:
   workflow_dispatch:
     inputs:
       name:
-        description: "실험 이름 (실행 이름은 <이름>-h128, <이름>-h256. 이미 있으면 이어서 학습)"
+        description: "실험 이름 (실행 이름은 <이름>-a, <이름>-b. 이미 있으면 이어서 학습)"
         required: true
-        default: "cmp3"
+        default: "exp1"
+      a:
+        description: "설정 A ('k=v k=v', 비우면 기본)"
+        required: false
+        default: ""
+      b:
+        description: "설정 B ('k=v k=v', 비우면 기본)"
+        required: false
+        default: ""
       hours:
-        description: "타입별 학습 시간 (시간, 3 ~ 15)"
+        description: "설정별 학습 시간 (시간, 3 ~ 15)"
         required: true
         default: "12"
       games:
@@ -27,10 +36,6 @@ on:
         description: "대결 수당 시간 (ms)"
         required: true
         default: "100"
-      extra:
-        description: "두 실행 공통 추가 설정 (새 실행만, 'k=v k=v')"
-        required: false
-        default: ""
 
 permissions:
   contents: write
@@ -44,7 +49,8 @@ env:
   GH_REPO: ${{ github.repository }}
   IN_NAME: ${{ inputs.name }}
   IN_HOURS: ${{ inputs.hours }}
-  IN_EXTRA: ${{ inputs.extra }}
+  IN_A: ${{ inputs.a }}
+  IN_B: ${{ inputs.b }}
 
 jobs:
   # 입력 검사와 릴리스 준비: 병렬 학습 작업이 릴리스를 동시에 만들어 중복이 생기지 않도록 여기서 한 번만 만든다
@@ -59,7 +65,20 @@ jobs:
         run: |
           [[ "$IN_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실험 이름은 영문·숫자·_·- 만"; exit 1; }
           [[ "$IN_HOURS" =~ ^[0-9]+$ ]] && [ "$IN_HOURS" -ge 3 ] && [ "$IN_HOURS" -le 15 ] || { echo "hours 는 3 ~ 15"; exit 1; }
+          [ "$IN_A" != "$IN_B" ] || { echo "설정 A 와 B 가 같습니다"; exit 1; }
           echo "stage_sec=$(( IN_HOURS * 3600 / 3 ))" >> "$GITHUB_OUTPUT"
+      - name: 설정 키 검사
+        run: |
+          make -j"$(nproc)"
+          for cfg in "$IN_A" "$IN_B"; do
+            rm -rf runs/.cfgcheck
+            ./dolus3 train new .cfgcheck fast > /dev/null
+            for kv in $cfg; do
+              [[ "$kv" == *=* ]] || { echo "설정은 키=값: $kv"; exit 1; }
+              ./dolus3 train config .cfgcheck "${kv%%=*}" "${kv#*=}" || { echo "잘못된 설정: $kv"; exit 1; }
+            done
+          done
+          rm -rf runs/.cfgcheck
       - name: 릴리스 준비
         run: tools/ci_train.sh prepare
 
@@ -68,40 +87,46 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        hidden: ["128", "256"]
+        side: [a, b]
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - run: make -j"$(nproc)"
       - run: ./dolus3 test unit nnue
-      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.prepare.outputs.stage_sec }}"
+      - name: 학습 (새 실행이면 설정 적용)
+        env:
+          SIDE: ${{ matrix.side }}
+        run: |
+          # 빈 문자열은 식에서 거짓이라 && || 로 고르면 A 가 비었을 때 B 가 들어간다 → 셸에서 고른다
+          if [ "$SIDE" = a ]; then cfg=$IN_A; else cfg=$IN_B; fi
+          tools/ci_train.sh stage "$IN_NAME-$SIDE" "$cfg" "${{ needs.prepare.outputs.stage_sec }}"
 
   stage2:
     needs: [prepare, stage1]
     strategy:
       fail-fast: false
       matrix:
-        hidden: ["128", "256"]
+        side: [a, b]
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - run: make -j"$(nproc)"
-      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.prepare.outputs.stage_sec }}"
+      - run: tools/ci_train.sh stage "$IN_NAME-${{ matrix.side }}" "" "${{ needs.prepare.outputs.stage_sec }}"
 
   stage3:
     needs: [prepare, stage2]
     strategy:
       fail-fast: false
       matrix:
-        hidden: ["128", "256"]
+        side: [a, b]
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - run: make -j"$(nproc)"
-      - run: tools/ci_train.sh stage "$IN_NAME-h${{ matrix.hidden }}" "${{ matrix.hidden }}" "$IN_EXTRA" "${{ needs.prepare.outputs.stage_sec }}"
+      - run: tools/ci_train.sh stage "$IN_NAME-${{ matrix.side }}" "" "${{ needs.prepare.outputs.stage_sec }}"
 
   match:
     needs: stage3
@@ -113,4 +138,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -j"$(nproc)"
-      - run: tools/ci_train.sh match "$IN_NAME-h128" "$IN_NAME-h256" "$IN_GAMES" "$IN_TIME" "$IN_NAME-match"
+      - run: tools/ci_train.sh match "$IN_NAME-a" "$IN_NAME-b" "$IN_GAMES" "$IN_TIME" "$IN_NAME-match"

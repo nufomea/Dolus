@@ -1,8 +1,9 @@
-# Dolus 3.1 기획서
+# Dolus 3 기획서
 
 이 문서는 Dolus가 **지금 어떻게 만들어져 있고, 왜 그렇게 만들었고, 앞으로 무엇을 만들지**를 적은 개발 기준서입니다. 코드를 열지 않고도 각 부분의 구조와 데이터가 흐르는 순서를 알 수 있게 쓰는 것이 목표입니다.
 - 설계를 바꾸면 이 문서를 먼저 고칩니다.
 - 버전별 변경 내용, 원안과 달라진 점, 측정 기록은 이 문서에 적지 않고 [`CHANGELOG.md`](CHANGELOG.md)에 모읍니다.
+- **버전**: 메이저.일반.마이너(예: 3.2.0). 메이저 = 아주 큰 업데이트, 일반 = 일반적인 업데이트, 마이너 = 작은 버그 수정·사소한 수정(CHANGELOG에 기록하지 않음). 버전은 `src/util/version.h` 한 곳에서만 정하고, 소스 주석에는 메이저만 적습니다(`Dolus 3`).
 
 ---
 
@@ -101,7 +102,7 @@ dolus/
 ├─ runs/<run-name>/      학습 실행 단위 (config, checkpoint, data, nets, log)
 └─ src/
    ├─ main.cpp
-   ├─ util/   timer.h rng.h simd.h fileio.h input.h kvconfig.h
+   ├─ util/   timer.h rng.h simd.h fileio.h input.h kvconfig.h version.h
    ├─ core/   types.h bitboard.h zobrist.h position.h movegen.h
    ├─ eval/   hce_weights.h pawn_cache.h hce.h
    │          nnue_arch.h nnue_features.h nnue_accumulator.h nnue.h evaluate.h
@@ -142,6 +143,7 @@ L0 util     timer, rng, simd, fileio, input, kvconfig (상호 독립)
 | util/fileio.h | LE 바이너리 R/W, CRC-32, 원자적 저장(tmp→fsync→rename), 디렉터리 생성 | `<cstdio>` `<string>` `<vector>` |
 | util/input.h | 비동기 stdin 줄 읽기 쓰레드(분석·학습 중 `stop`), 터미널 여부 | `<thread>` `<mutex>` `<deque>` `<iostream>` |
 | util/kvconfig.h | `key = value` 텍스트 설정 파싱/저장 | `<map>` `<string>` `<fstream>` |
+| util/version.h | 프로그램 버전 상수(`VERSION`, `ENGINE_NAME`) — 유일한 정의 | 없음 |
 | core/types.h | Color, Piece, Square, Move(16bit), Value(cp), 상수 | `<cstdint>` |
 | core/bitboard.h | 비트 연산, 마스크, 리퍼/매직 공격 테이블 | types, util/rng |
 | core/zobrist.h | Zobrist 키(고정 시드) | types, util/rng |
@@ -516,8 +518,8 @@ Feature Transformer: 780 → H (망 타입 H128 | H256)   ×2 관점 (가중치 
 출력: concat[둘 차례 관점, 상대 관점] (2H) → 1
 ```
 - **망 깊이**: 은닉층 1개(FT)와 출력층으로 된 2층 망입니다(가중치 층 2개: 780→H, 2H→1). 은닉층을 더 두는 구조는 §10에 적었습니다.
-- **망 타입 H128 · H256** (`hidden`, 학습 설정 128 | 256, 기본 128): 파일 헤더에 H가 기록되고 엔진은 망을 불러올 때 타입을 고릅니다. 계산 커널(accumulator 갱신·재계산·루트 캐시·출력층)은 H를 컴파일 타임 상수로 받는 템플릿이고, `with_hidden`이 망마다 한 번 분기해 타입별 커널을 부릅니다. 그래서 루프 길이가 고정되고 FT 행이 빈틈없이(행 간격 = H) 놓입니다. 배열은 H256 크기로 잡고 H128은 앞부분만 씁니다. 학습 중에는 바꿀 수 없습니다.
-  - 기본 H128 근거: 같은 시드·60세대 FAST로 학습한 두 망을 수당 20ms로 대국해 H128이 +82 Elo(414판, SPRT H1)였습니다. 짧은 학습에서 잰 결과라 긴 학습에서는 H256을 다시 비교할 만합니다(§10).
+- **망 타입 H128 · H256** (`hidden`, 학습 설정 128 | 256, 기본 256): 파일 헤더에 H가 기록되고 엔진은 망을 불러올 때 타입을 고릅니다. 계산 커널(accumulator 갱신·재계산·루트 캐시·출력층)은 H를 컴파일 타임 상수로 받는 템플릿이고, `with_hidden`이 망마다 한 번 분기해 타입별 커널을 부릅니다. 그래서 루프 길이가 고정되고 FT 행이 빈틈없이(행 간격 = H) 놓입니다. 배열은 H256 크기로 잡고 H128은 앞부분만 씁니다. 학습 중에는 바꿀 수 없습니다.
+  - 기본 H256 근거: 두 타입을 동시에 15시간(FAST → DEEP) 학습한 best를 수당 100 ms로 2000판 대결해 H256이 +55 ± 14 Elo였습니다. H256은 계산이 느려 같은 시간에 세대가 약 11% 적었고 시간 고정 대결이라 탐색도 불리했는데 이겼습니다. 짧은 학습(60세대)에서는 H128이 앞섰으므로, 휴대폰에서 짧게 학습할 때는 H128이 나을 수 있습니다.
 - 특징 인덱스(관점 p): 기물 `(우리0/상대1 ·6 + 종류−1)·64 + (p가 흑이면 sq^56)`, 캐슬링 `768 + …`, 앙파상 `772 + 파일`.
 - **차례**는 별도 입력이 아니라 concat 순서에 담깁니다. 색 대칭이 구조적으로 보장되고, 출력이 곧 차례 기준 cp라 변환이 없습니다.
 - **양자화**: FT int16(QA=255), 출력 가중치 int16(QB=64).
@@ -659,7 +661,7 @@ target = w_res·G_t + w_hce·H_t + w_imp·I_t + w_trap·T_t
     ```
     상대 차례 샘플은 자기 관점의 HCE로 따로 계산되므로, 한쪽의 가점 수순은 다른 쪽에서는 감점 수순으로 나타납니다. 자기대국이 끝난 뒤 게임 전체의 HCE로 계산해 샘플의 `trap`에 기록합니다.
 - 기본값: `games_per_gen=500`, `epochs=1`(3.0은 2, 새 FAST 실행에 적용), `window_gens=4`, `batch=512`. DEEP은 `epochs=2`입니다.
-- **FAST 종료 → DEEP 자동 전환** (`fast_patience`, 기본 10, 0 = 끔): FAST로 최소 `fast_min_gens`(200)세대를 학습했고 게이트가 연속으로 `fast_patience`번 불합격하면(게이트 10세대마다 → 약 100세대 동안 best 정체) FAST가 수렴했다고 보고, 다음 세대 시작에서 같은 실행을 DEEP으로 바꿉니다. 최소 세대 조건은 학습률이 높은 초반의 흔들림으로 섣불리 끝나는 것을 막습니다(이전에는 GitHub에서 FAST가 약 20초, 30세대 만에 끝났습니다).
+- **FAST 종료 → DEEP 자동 전환** (`fast_patience`, 기본 10, 0 = 끔): FAST로 최소 `fast_min_gens`(600, 학습률 주기 한 번)세대를 학습했고 게이트가 연속으로 `fast_patience`번 불합격하면(게이트 10세대마다 → 약 100세대 동안 best 정체) FAST가 수렴했다고 보고, 다음 세대 시작에서 같은 실행을 DEEP으로 바꿉니다. 최소 세대 조건은 학습률이 높은 구간의 흔들림으로 섣불리 끝나는 것을 막고, 학습률이 내려가며 다듬어지는 주기 후반까지 거치게 합니다. FAST는 처음부터 탐색으로 배우면 느리니 **기본기만 알려주는 단계**라 주기 한 번 넘게 끌지 않습니다.
   - 학습 가중치는 FAST best에서 시작하고 Adam 상태는 0으로 둡니다. best는 그대로(DEEP 첫 게이트의 상대).
   - 학습률 스케줄과 HCE 비중 감쇠(`anneal_gens`)는 전환 세대부터 다시 셉니다. 데이터 창도 전환 세대부터(FAST 데이터는 쓰지 않음).
   - `config.cfg`는 `mode = deep`으로 바뀌고, FAST 기본값인 `epochs=1`은 DEEP 기본값 2로 바뀝니다(사용자가 바꾼 값은 그대로).
@@ -702,7 +704,8 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 - **작업 한 번**: 빌드 → `test unit nnue` → 약 5시간 학습 → `stop`으로 정상 중단·저장 → 상태와 결과를 릴리스에 올림. 쓰레드·워커는 러너의 코어 수.
 - **상태 저장**: 릴리스 `train-state`에 `state-<실행>.tar.gz`(체크포인트, 설정, 로그, 최근 `window_gens` 세대 데이터, 최근 3세대 망과 best)와 `active-run.txt`. 그보다 오래된 데이터와 세대 망은 지웁니다(학습에 쓰이지 않음).
 - **결과**: 릴리스 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`. 작업 요약에 log.csv 마지막 줄을 적습니다.
-- **망 타입 비교** (`compare.yml`): 한 번 실행하면 H128·H256 실행(`<이름>-h128`, `<이름>-h256`)을 러너 2대에서 동시에 FAST로 같은 시간(기본 12시간) 학습합니다(FAST가 끝나면 위 규칙으로 DEEP). 작업당 6시간 제한 때문에 3단계(단계당 시간/3)로 나눠 단계 사이에 상태를 저장합니다. 끝나면 두 best를 수당 시간 고정(기본 100 ms, 2000판, 동시 = 코어 수)으로 대결해 Elo ± 95% 구간과 SPRT(0, 10) 참고 판정을 `<이름>-match.txt`로 올립니다. 시간 기준이라 H256의 느린 속도(NPS)가 결과에 들어갑니다. 활성 실행과 `dolus.nnue`는 건드리지 않습니다.
+- **학습 설정 비교** (`compare.yml`): 설정 A·B(`k=v k=v`, 비우면 기본)로 두 실행(`<이름>-a`, `<이름>-b`)을 러너 2대에서 동시에 FAST로 같은 시간(기본 12시간) 학습합니다(FAST가 끝나면 위 규칙으로 DEEP). 준비 작업에서 설정 키를 먼저 검사합니다. 작업당 6시간 제한 때문에 3단계(단계당 시간/3)로 나눠 단계 사이에 상태를 저장합니다. 끝나면 두 best를 수당 시간 고정(기본 100 ms, 2000판, 동시 = 코어 수)으로 대결해 Elo ± 95% 구간과 SPRT(0, 10) 참고 판정을 `<이름>-match.txt`로 올립니다. 시간 기준이라 계산 속도 차이(예: H256의 느린 NPS)가 결과에 들어갑니다. 활성 실행과 `dolus.nnue`는 건드리지 않습니다.
+- **엔진 기법 SPRT** (`sprt.yml`): 학습 없이 엔진 대 엔진으로 탐색·평가 기법을 검사합니다. 엔진 표기는 `test match`와 같고 `NET`은 릴리스 `latest-net`의 망 파일입니다(예: `NET-lmr` 대 `NET`). 기본 SPRT(−5, 5), 최대 20000판, 수당 100 ms. 판정이 나면 멈추고 결과를 `<이름>.txt`로 올립니다.
 
 ---
 
@@ -833,13 +836,30 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 
 ## 10. 앞으로 개발할 사항
 
+### 10.1 정밀 검사 후보 (GitHub Actions)
+켜지 않은 기능과, 켜져 있지만 근거가 짧은 학습·HCE·옛 탐색에서 나온 기능입니다. 탐색·평가는 `sprt`(학습 없음, 1\~6시간), 학습 설정은 `compare`(설정별 학습 시간 + 대결, 반나절 이상)로 검사합니다. 망은 cmp3 H256 best처럼 오래 학습한 망을 씁니다.
+
+| 분류 | 기능 (현재) | 근거·의문 | 방법 (A 대 B) |
+|---|---|---|---|
+| 탐색, 켬 | `lmr`, `nmp`, `asp`, `history`, `checkext` | M3\~M5에서 HCE로 함께 넣고 하나씩 따로 잰 적 없음 | `sprt`: `NET-lmr` 대 `NET` 등, SPRT(−5, 5) |
+| 탐색, 켬 | `rfp`, `lmp`, `futility` | 3.0 HCE 측정 | `sprt`: `NET-rfp` 대 `NET` 등 |
+| 탐색, 켬 | `iir`, `see` | 60세대 망 측정 | `sprt`: `NET-iir`, `NET-see` 대 `NET` |
+| HCE, 끔 | `exch` (교환 성향) | +8.6 Elo 미판정. FAST 정답과 HCE 모드에 영향 | `sprt`: `v4+exch` 대 `v4` (HCE 엔진) |
+| 학습, 끔 | `w_trap` (함정 수 추세 정답) | 60세대에서 −5 미판정 | `compare`: B = `w_trap=0.5` |
+| 학습, 끔 | `mirror_aug` (좌우 반전) | 측정 없음 | `compare`: B = `mirror_aug=1` |
+| 학습, 끔 | `h0`·`anneal_gens` (DEEP 정답의 HCE 비중) | 측정 없음 | `compare`: B = `h0=0.2 anneal_gens=600` |
+| 학습, 끔 | `loss=huber` / `sigmoid` | sigmoid는 같은 학습률에서 H0 | `compare`: B = `loss=huber` |
+| 학습, 켬 | `fast_quiet_only` | 짧은 학습 SPRT H1 | `compare`: B = `fast_quiet_only=0` |
+| 학습, 켬 | `filter_check`, `filter_capture`, `adjudicate` | 측정 없음 | `compare`: B = `filter_capture=0` 등 |
+| 학습 값 | DEEP `epochs` 2, `window_gens` 4, `lambda` 0.3, `deep_depth` 6·`deep_nodes` 8000, `games_per_gen` 500 | 원안 값 그대로 | `compare`: 한 값씩 |
+| 학습 값 | DEEP 최고 학습률 | DEEP 1\~3번째 주기에서 망이 best보다 약함 | `compare`: B = `lr=0.0002` (DEEP 단계에도 적용됨) |
+
+### 10.2 그 밖
+
 | 항목 | 내용 | 비고 |
 |---|---|---|
 | 기기 검증 | 휴대폰에서 `test all`(특히 NEON int32/int64 경로 일치), `std::thread` 동작, 실제 GUI 앱 연결 | NEON은 교차 컴파일만 확인됨 |
-| 강한 망으로 재측정 | 탐색 기법 SPRT를 오래 학습한 망으로 다시 비교 | 3.1 NNUE 측정은 60세대 망 |
-| FAST `w_trap` | 더 긴 학습에서 함정 수 추세 정답 비교 | 탐색 루트 보정은 H0로 삭제, 학습 쪽은 60세대에서 미판정(−5 Elo) |
 | 수지상 가지 (다시 시도) | 출력 뉴런에 비선형 가지를 붙여 본체가 틀린 만큼(잔차)을 배우게 해 작은 망으로 큰 망만큼 강하게 하려는 구조. 3.1 구현은 가지마다 2H 내적이라 H128+가지 8이 H256보다 느려 시간 기준에서 불리했고(대 H256 −8.5 미판정, 대 H128 H0) 코드를 지웠습니다. 다시 할 때는 SCReLU 값을 한 번만 계산해 가지들을 행렬곱으로 묶고(int8), 가지 입력을 은닉 일부로 줄이는 식으로 비용을 먼저 낮춥니다 | 3.1에서 삭제 |
-| H256 재비교 | 긴 학습(수백 세대)에서 H256 대 H128 시간 기준 SPRT | 3.1은 60세대에서 H128 +82 Elo |
 | 망 깊이 | FT 뒤에 작은 은닉층(예: 2H→16→32→1, int8 행렬곱)을 두는 구조 | 표현력은 늘지만 평가마다 행렬곱이 들고 학습 데이터가 더 필요. 시간 기준 SPRT로 판단 |
 | 출력 버킷 | 기물 수로 출력층 가중치 세트를 고르는 구조 | 3.1 60세대에서 H0으로 삭제. 긴 학습에서 다시 볼 수 있음 |
 | 학습률 일정 | 코사인(H0)·스텝 외에 더 긴 학습에서 바닥 학습률 비교 | 140세대 스텝 감쇠는 1.6e-5까지 내려감 |

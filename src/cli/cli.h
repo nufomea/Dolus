@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/cli/cli.h
+// Dolus 3 — src/cli/cli.h
 // ======================================================================
 // 책임: 메인 메뉴 REPL.
 //
@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "settings.h"
+#include "../util/version.h"
 #include "play_session.h"
 #include "train_cli.h"
 #include "uci.h"
@@ -29,7 +30,7 @@
 namespace dolus::cli {
 
 inline void print_help() {
-    std::cout << "Dolus 3.1 (탐색 v3·HCE·NNUE·학습 모드 A/B·UCI)\n"
+    std::cout << util::ENGINE_NAME << " (탐색·HCE·NNUE·학습 모드 A/B·UCI)\n"
                  "  play                 대국 세션 (기본: 엔진이 흑)\n"
                  "  analyze              분석 전용 세션\n"
                  "  play|analyze fen <FEN>  지정 국면에서 시작\n"
@@ -137,7 +138,7 @@ inline int run_cli(int argc, char** argv) {
     // GUI 가 실행하면 표준 입력이 터미널이 아니다: 배너·프롬프트를 내보내지 않아 첫 'uci' 응답이 깨끗하게 나간다
     const bool interactive = util::stdin_is_terminal();
     if (interactive) {
-        std::cout << "Dolus 3.1 — help 로 명령 목록 보기\n";
+        std::cout << util::ENGINE_NAME << " — help 로 명령 목록 보기\n";
         if (!eval::current_network_path().empty()) std::cout << "NNUE 망: " << eval::current_network_path() << "\n";
         std::string why;
         if (!st->engine.ready(&why)) std::cout << "참고: " << why << "\n";

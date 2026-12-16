@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/test/test_runner.h
+// Dolus 3 — src/test/test_runner.h
 // ======================================================================
 // 책임: `test ...` 명령 진입점.
 //
@@ -43,8 +43,8 @@ inline void print_test_help(std::ostream& out) {
            "test bench-nnue [깊이] [128|256]  같은 벤치를 NNUE 경로로 (망 타입별 무작위 시험 망, 서명·NPS)\n"
            "test nnue-gen <file> [seed] [128|256]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]\n"
-           "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = M5~M9 탐색, v3 = 3.0(v2+rfp·lmp·futility), v4 = 현재(v3+iir·see), hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
-           "                             nnue:<file> = 현재 탐색 + 그 망). 프리셋(망 파일) 뒤 +기법/-기법: rfp, iir, lmp, futility, see, exch\n"
+           "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = M5~M9 탐색, v3 = v2+rfp·lmp·futility, v4 = 현재(v3+iir·see), hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
+           "                             nnue:<file> = 현재 탐색 + 그 망). 프리셋(망 파일) 뒤 +기법/-기법: asp, nmp, lmr, history, checkext, rfp, iir, lmp, futility, see, exch\n"
            "                             (예: v4-see, v4+exch). 960 on: Chess960 배치 오프닝, adj on: 조기 판정\n"
            "test uci                     UCI 자기 시험 (명령 시나리오 → 기대 출력)\n"
            "test all                     perft-suite(+960 깊이 4) + random-pos 2000 + unit + bench·bench-nnue 서명 + UCI\n";
@@ -174,7 +174,7 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             o.eval_mode = eval::EvalMode::HCE;
             o.hash_mb = 16;
             // 프리셋 뒤에 +기법 / -기법 으로 스위치 (예: v2+rfp+iir, v2-lmp, v4-see, v4+exch, nnue:a.nnue-iir)
-            //   Phase 2: rfp, iir, lmp, futility, see / HCE 교환 성향: exch
+            //   기본 기법: asp, nmp, lmr, history, checkext / Phase 2: rfp, iir, lmp, futility, see / HCE 교환 성향: exch
             auto parse_mods = [](const std::string& s, size_t from, std::vector<std::pair<std::string, bool>>& mods) {
                 size_t i = s.find_first_of("+-", from);
                 const size_t cut = i;
@@ -207,7 +207,7 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
                 if (cut != std::string::npos) base = name.substr(0, cut);
                 if (base == "v1") o.features = search::SearchFeatures::v1();
                 else if (base == "v2") o.features = search::SearchFeatures::v2();
-                else if (base == "v3") o.features = search::SearchFeatures::v3();  // 3.0 기본 (v2 + rfp·lmp·futility)
+                else if (base == "v3") o.features = search::SearchFeatures::v3();  // iir·see 이전 기본 (v2 + rfp·lmp·futility)
                 else if (base == "v4") o.features = search::SearchFeatures();      // 현재 기본 (v3 + iir·see)
                 else if (base == "hce_m4") o.hce_weights = std::make_shared<eval::HceWeights>(eval::HceWeights::m4());
                 else return false;
@@ -215,7 +215,7 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             for (const auto& [f, on] : mods) {
                 if (f == "exch") o.hce_exchange = on;
                 else if (!o.features.set_phase2(f, on)) {
-                    out << "알 수 없는 기법: " << f << " (rfp, iir, lmp, futility, see, exch)\n";
+                    out << "알 수 없는 기법: " << f << " (asp, nmp, lmr, history, checkext, rfp, iir, lmp, futility, see, exch)\n";
                     return false;
                 }
             }

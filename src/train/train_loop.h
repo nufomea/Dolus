@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/train/train_loop.h
+// Dolus 3 — src/train/train_loop.h
 // ======================================================================
 // 책임: 세대 루프 오케스트레이션과 중단/재개.
 //
@@ -102,7 +102,7 @@ public:
         cfg.mode = mode;
         cfg.from = from;
         if (mode == TrainMode::FAST) {
-            cfg.epochs = 1;             // 3.1: 같은 데이터 반복을 줄인다 (SPRT H1)
+            cfg.epochs = 1;             // 같은 데이터 반복을 줄인다 (SPRT H1)
         }
         cfg.workers = std::max(1, int(std::thread::hardware_concurrency()) / 2);
         cfg.train_threads = cfg.workers;
@@ -296,7 +296,7 @@ private:
             out << "데이터 파일을 열 수 없음: " << path << "\n";
             return false;
         }
-        // 자기대국은 최신 학습 가중치로 (3.1: best 로 두면 게이트 불합격이 이어질 때 데이터가 정체된다).
+        // 자기대국은 최신 학습 가중치로 (best 로 두면 게이트 불합격이 이어질 때 데이터가 정체된다).
         // 자기대국 중에는 가중치가 바뀌지 않으므로 중단·재개해도 같은 망이다
         const std::shared_ptr<const eval::Network> net(tr_.net.quantize());
         util::Stopwatch sw;

@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/cli/settings.h
+// Dolus 3 — src/cli/settings.h
 // ======================================================================
 // 책임: 사용자 설정 (dolus.cfg): 엔진 옵션, 기본 제한, 랜덤 선택, 표시 옵션.
 //
@@ -22,6 +22,7 @@
 
 #include "../search/limits.h"
 #include "../util/kvconfig.h"
+#include "../util/version.h"
 
 namespace dolus::cli {
 
@@ -98,7 +99,7 @@ struct Settings {
         kv.set("prune_futility", f.futility);
         kv.set("prune_see", f.see_prune);
         kv.set("hce_exchange", engine.hce_exchange);
-        return kv.save(path, "Dolus 3.0 설정");
+        return kv.save(path, std::string(util::ENGINE_NAME) + " 설정");
     }
 
     // set <key> <value>. 성공 시 true

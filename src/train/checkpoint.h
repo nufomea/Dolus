@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/train/checkpoint.h
+// Dolus 3 — src/train/checkpoint.h
 // ======================================================================
 // 책임: 학습 상태 전체 저장·복원 (이어하기).
 //
@@ -35,7 +35,7 @@ inline const char* phase_name(Phase p) {
 }
 
 constexpr char CKPT_MAGIC[8] = {'D', 'L', 'S', '3', 'C', 'K', 'P', 'T'};
-constexpr uint32_t CKPT_VERSION = 6;  // v6 (3.1): v5 + FAST→DEEP 자동 전환 상태. v5 도 읽는다. 그 이전은 읽지 않는다 (새로 학습)
+constexpr uint32_t CKPT_VERSION = 6;  // v6: v5 + FAST→DEEP 자동 전환 상태. v5 도 읽는다. 그 이전은 읽지 않는다 (새로 학습)
 
 // 이어하기에 필요한 진행 상태 (가중치·Adam 상태는 Trainer 쪽)
 struct TrainState {

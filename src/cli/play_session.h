@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/cli/play_session.h
+// Dolus 3 — src/cli/play_session.h
 // ======================================================================
 // 책임: 대국/분석 세션 (DESIGN §7.2).
 //
@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "settings.h"
+#include "../util/version.h"
 #include "board_view.h"
 #include "../game/game.h"
 #include "../game/random_pos.h"
@@ -428,8 +429,8 @@ private:
         if (c == "fen") { std::cout << game_.pos().fen() << "\n"; return true; }
         if (c == "pgn") {
             std::map<std::string, std::string> tags;
-            tags["White"] = engineSide_[WHITE] ? "Dolus 3.1" : "사람";
-            tags["Black"] = engineSide_[BLACK] ? "Dolus 3.1" : "사람";
+            tags["White"] = engineSide_[WHITE] ? util::ENGINE_NAME : "사람";
+            tags["Black"] = engineSide_[BLACK] ? util::ENGINE_NAME : "사람";
             const std::string pgn = game_.pgn(tags);
             if (w.size() >= 2) {
                 std::ofstream f(arg(1));

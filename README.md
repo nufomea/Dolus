@@ -1,14 +1,14 @@
-# Dolus 3.1
+# Dolus 3
 
 모바일(Cxxdroid)에서 빌드·대국·학습이 가능한 UCI 체스 엔진입니다.
 NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합니다.
 
 - 기획서: [docs/DESIGN.md](docs/DESIGN.md)
 - 변경 기록: [docs/CHANGELOG.md](docs/CHANGELOG.md)
-- 현재 버전: **3.1**
+- 현재 버전: **3.2.0** (메이저.일반.마이너, `src/util/version.h` 한 곳에서 정함)
   - 탐색: PVS·Aspiration·NMP(검증)·LMR·히스토리·단계식 수 정렬·체크 연장, 가지치기(RFP·LMP·Futility·IIR·SEE), Lazy SMP, 근사 최선수 랜덤 선택
-  - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON, 망 타입 H128·H256 선택), HCE(9개 카테고리, 교환 성향 선택), hybrid
-  - 학습(FAST): 조용한 샘플 위주 학습, 에폭 1 (3.1 SPRT로 기본 켬), warmup + cosine 주기 학습률(기본)
+  - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON, 망 타입 H256(기본)·H128 선택), HCE(9개 카테고리, 교환 성향 선택), hybrid
+  - 학습(FAST): 조용한 샘플 위주 학습, 에폭 1, warmup + cosine 주기 학습률
   - 학습: 모드 A(FAST, 깊이 1 + HCE 정답), 모드 B(DEEP, 얕은 탐색), 두 모드 모두 게이트 SPRT(자기대국과 같은 탐색 제한)로 best 교체, 중단·재개 비트 일치, Chess960 시작 배치
   - 대국: 대화형 CLI(평가치는 둔 쪽 입장으로 표시), UCI(UCI_Chess960), 종료 시 수순 출력
 - 평가값은 엔진 내부에서 차례 기준이고, 대국 화면에는 둔 쪽 입장(`(백 입장)`/`(흑 입장)`)으로 표시합니다.
@@ -25,7 +25,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ./dolus3 test nnue-gen nets/test.nnue   # 무작위 시험 망 파일 생성 → 대화형에서 `net nets/test.nnue`
 ./dolus3 train new a1 fast        # 학습 실행 만들기 (runs/a1/config.cfg)
 ./dolus3 train config a1 games_per_gen 500
-./dolus3 train config a1 hidden 256   # 망 타입 H256 (기본 128, 학습 시작 전에만)
+./dolus3 train config a1 hidden 128   # 망 타입 H128 (기본 256, 학습 시작 전에만)
 ./dolus3 train start a1 threads 4 # 학습 (실행 중 stop / status). 다시 start/resume 하면 이어서
                                   #   loss 읽는 법은 기획서 §6.1 (train_loss 증가는 기력 저하 신호가 아님)
 ./dolus3 train status a1          # 진행 상황, log.csv 마지막 행
@@ -51,10 +51,16 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 - 시작: Actions → `train` → Run workflow. 입력은 실행 이름, 모드(fast/deep), 목표 세대, 망 타입(128/256), 이어받을 실행(`from_run`, 그 실행의 best로 시작), 추가 설정(`키=값 …`).
 - 이후 6시간마다 예약 작업이 마지막으로 시작한 실행을 목표 세대까지 이어서 학습합니다(작업 하나당 약 5시간 학습 후 `stop`으로 저장).
 - 결과: Releases의 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`(가장 최근 best)가 올라갑니다. 이어하기 상태는 `train-state` 릴리스에 둡니다.
-- FAST는 최소 200세대 학습 뒤 게이트가 10번 연속 불합격하면(약 100세대 동안 best 정체) 같은 실행에서 DEEP으로 자동 전환합니다(`fast_min_gens`, `fast_patience`, 0 = 끔).
+- FAST는 기본기를 알려주는 단계로, 최소 600세대(학습률 주기 한 번) 학습 뒤 게이트가 10번 연속 불합격하면(약 100세대 동안 best 정체) 같은 실행에서 DEEP으로 자동 전환합니다(`fast_min_gens`, `fast_patience`, 0 = 끔).
 - 학습률은 600세대 주기로 반복합니다: 120세대 동안 5e-5에서 최고값까지 반코사인으로 천천히 올리고, 남은 480세대 동안 cosine으로 5e-5까지 내립니다. 최고값은 4e-4에서 시작해 주기마다 × 0.7(4e-4, 2.8e-4, …)입니다(`lr_schedule=warmcos`, `lr_cycle_gens`, `lr_warmup_gens`, `lr_cycle_decay`). 목표 세대 기본은 3000입니다.
-- **망 타입 비교**: Actions → `compare` → Run workflow. H128과 H256을 동시에 각 12시간(`hours`) 학습한 뒤 두 best를 수당 100 ms로 2000판 대결합니다. 결과는 실행 요약과 `latest-net`의 `<이름>-match.txt`(Elo ± 95% 구간, A = H128). 망은 `<이름>-h128-best.nnue`, `<이름>-h256-best.nnue`.
-- 스크립트: `tools/ci_train.sh`, 워크플로: `.github/workflows/train.yml`, `.github/workflows/compare.yml`.
+- **학습 설정 비교** (학습 기능 정밀 검사): Actions → `compare` → Run workflow. 설정 A·B(`키=값 …`, 비우면 기본)로 두 실행을 동시에 각 `hours`시간 학습한 뒤 두 best를 수당 100 ms로 2000판 대결합니다.
+  - 예: A 비움, B = `w_trap=0.5` / 망 타입 비교는 A = `hidden=128`, B = `hidden=256`
+  - 결과: 실행 요약과 `latest-net`의 `<이름>-match.txt`(Elo ± 95% 구간, A = 설정 A). 망은 `<이름>-a-best.nnue`, `<이름>-b-best.nnue`.
+- **엔진 기법 SPRT** (탐색·평가 기능 정밀 검사, 학습 없음): Actions → `sprt` → Run workflow.
+  - 엔진 A·B: `NET`(= `net` 입력의 망, 릴리스 `latest-net`의 파일) 또는 HCE 프리셋 `v4` 등, 뒤에 `+기법`/`-기법`(asp, nmp, lmr, history, checkext, rfp, iir, lmp, futility, see, exch)
+  - 예: A = `NET-lmr`, B = `NET` → LMR을 끄면 나빠지는지. 기본 SPRT(−5, 5), 최대 20000판, 판정이 나면 멈춤. 결과는 `latest-net`의 `<이름>.txt`
+  - 검사 후보 목록: [기획서 §10.1](docs/DESIGN.md)
+- 스크립트: `tools/ci_train.sh`, 워크플로: `.github/workflows/train.yml`, `compare.yml`, `sprt.yml`.
 
 ## 빌드
 - Cxxdroid: `src/main.cpp`를 열고 플래그 `-O3 -std=c++17 -pthread`로 실행합니다.

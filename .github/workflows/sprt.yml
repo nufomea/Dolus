@@ -1,0 +1,75 @@
+# Dolus 엔진 기법 SPRT (GitHub Actions) — 탐색·평가 기능의 정밀 검사 (학습 없이 대국만)
+#  - Actions → sprt → Run workflow
+#  - 엔진 표기 (test match 와 같음): v1 | v2 | v3 | v4 | hce_m4 | NET (= 아래 망 파일의 NNUE), 뒤에 +기법 / -기법
+#      기법: asp, nmp, lmr, history, checkext, rfp, iir, lmp, futility, see (탐색) / exch (HCE 교환 성향)
+#      예: A = "NET-lmr", B = "NET"  → LMR 을 끄면 나빠지는지 (H0 이면 끈 쪽이 강하지 않음)
+#          A = "v4+exch", B = "v4"   → HCE 엔진에서 교환 성향 항
+#  - 망: 릴리스 'latest-net' 의 파일 이름 (예: cmp3-h256-best.nnue)
+#  - SPRT 로 판정이 나면 멈춘다 (최대 판 수까지). 결과: 실행 요약과 릴리스 'latest-net' 의 <name>.txt
+name: sprt
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "검사 이름 (결과 파일 <이름>.txt)"
+        required: true
+        default: "sprt1"
+      a:
+        description: "엔진 A (검사 대상)"
+        required: true
+        default: "NET-lmr"
+      b:
+        description: "엔진 B (기준)"
+        required: true
+        default: "NET"
+      net:
+        description: "NET 망 (릴리스 latest-net 의 파일 이름)"
+        required: true
+        default: "cmp3-h256-best.nnue"
+      games:
+        description: "최대 판 수"
+        required: true
+        default: "20000"
+      time_ms:
+        description: "수당 시간 (ms)"
+        required: true
+        default: "100"
+      elo0:
+        description: "SPRT elo0"
+        required: true
+        default: "-5"
+      elo1:
+        description: "SPRT elo1"
+        required: true
+        default: "5"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dolus-sprt-${{ inputs.name }}
+  cancel-in-progress: false
+
+jobs:
+  sprt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      IN_NAME: ${{ inputs.name }}
+      IN_A: ${{ inputs.a }}
+      IN_B: ${{ inputs.b }}
+      IN_NET: ${{ inputs.net }}
+      IN_GAMES: ${{ inputs.games }}
+      IN_TIME: ${{ inputs.time_ms }}
+      IN_E0: ${{ inputs.elo0 }}
+      IN_E1: ${{ inputs.elo1 }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - run: |
+          [[ "$IN_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "검사 이름은 영문·숫자·_·- 만"; exit 1; }
+          tools/ci_train.sh prepare
+      - run: tools/ci_train.sh sprt "$IN_A" "$IN_B" "$IN_NET" "$IN_GAMES" "$IN_TIME" "$IN_E0" "$IN_E1" "$IN_NAME"

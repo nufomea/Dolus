@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/train/dataformat.h
+// Dolus 3 — src/train/dataformat.h
 // ======================================================================
 // 책임: 학습 샘플 포맷과 데이터 파일 입출력 (DESIGN §6.1).
 //
@@ -40,7 +40,7 @@ enum SampleFlags : uint8_t {
     SF_CASTLING_SHIFT = 1,  // bits 1..4: castling (WHITE_OO=1 ...) << 1
     SF_HAS_EP = 1 << 5,
     SF_HAS_HCE = 1 << 6,
-    SF_NOISY = 1 << 7,  // 3.1: 체크 중이거나 재료 QS 이득 > quiet_margin (없으면 조용함 → 3.0 데이터는 모두 조용한 것으로 본다)
+    SF_NOISY = 1 << 7,  // 체크 중이거나 재료 QS 이득 > quiet_margin (플래그가 없던 옛 데이터는 모두 조용한 것으로 본다)
 };
 
 struct PackedSample {

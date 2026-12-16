@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.1 — src/eval/nnue_arch.h
+// Dolus 3 — src/eval/nnue_arch.h
 // ======================================================================
 // 책임: NNUE 구조 상수와 파일 헤더 정의.
 //
@@ -39,7 +39,7 @@ constexpr int SCALE = 400;  // 기본 출력 배율 (파일 헤더 값이 실제
 constexpr int MAX_ACTIVE = 32 + CASTLING_FEATURES + 1;
 
 constexpr char NNUE_MAGIC[8] = {'D', 'L', 'S', '3', 'N', 'N', 'U', 'E'};
-constexpr uint32_t NNUE_VERSION = 3;  // v3 (3.1): H128·H256 두 타입, 출력 1개. 이전 형식은 읽지 않는다
+constexpr uint32_t NNUE_VERSION = 3;  // v3: H128·H256 두 타입, 출력 1개. 이전 형식은 읽지 않는다
 
 // 구조 식별값: 입력 크기, 활성화, 출력 결합 방식을 FNV-1a 로 섞는다 (은닉 크기는 헤더의 H).
 // 구조가 바뀌면 값이 달라져 맞지 않는 망 파일을 거부한다.

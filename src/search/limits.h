@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/search/limits.h
+// Dolus 3 — src/search/limits.h
 // ======================================================================
 // 책임: 탐색 제한과 수 선택 정책 정의.
 //
@@ -62,7 +62,7 @@ struct SearchFeatures {
     bool history = true;     // 버터플라이·캡처 히스토리, 카운터무브 (끄면 MVV-LVA + 킬러)
     bool check_ext = true;
     bool qsearch = true;     // 끄면 깊이 0 에서 정적 평가 (학습 FAST 모드 선택 사항)
-    // [Phase 2] (M10 실험, DESIGN §4.2). SPRT 를 통과한 것만 기본으로 켠다 (rfp, lmp, futility; 3.1: iir, see)
+    // [Phase 2] (M10 실험, DESIGN §4.2). SPRT 를 통과한 것만 기본으로 켠다 (rfp, lmp, futility, iir, see)
     bool rfp = true;        // Reverse futility: !PV, depth ≤ 6, eval − 80·depth ≥ β → eval
     bool iir = true;        // IIR: TT 수가 없고 depth ≥ 4 → depth − 1
     bool lmp = true;        // LMP: !PV, depth ≤ 8, 조용한 수 moveCount > 3 + depth² → 나머지 조용한 수 생략
@@ -80,15 +80,21 @@ struct SearchFeatures {
         f.rfp = f.iir = f.lmp = f.futility = f.see_prune = false;
         return f;
     }
-    // 3.0 의 탐색 (iir·see 끔): 비교용 프리셋 v3
+    // iir·see 를 넣기 전 탐색: 비교용 프리셋 v3
     static SearchFeatures v3() {
         SearchFeatures f;
         f.iir = f.see_prune = false;
         return f;
     }
-    // 이름으로 스위치 켜기/끄기 (Phase 2: rfp, iir, lmp, futility, see). 모르는 이름이면 false
+    // 이름으로 스위치 켜기/끄기 (Phase 2: rfp, iir, lmp, futility, see / 기본 기법: asp, nmp, lmr, history, checkext).
+    // 모르는 이름이면 false. 엔진 대 엔진 정밀 검사(test match, sprt 워크플로)에 쓴다
     bool set_phase2(const std::string& name, bool on) {
-        if (name == "rfp") rfp = on;
+        if (name == "asp") aspiration = on;
+        else if (name == "nmp") null_move = on;
+        else if (name == "lmr") lmr = on;
+        else if (name == "history") history = on;
+        else if (name == "checkext") check_ext = on;
+        else if (name == "rfp") rfp = on;
         else if (name == "iir") iir = on;
         else if (name == "lmp") lmp = on;
         else if (name == "futility") futility = on;

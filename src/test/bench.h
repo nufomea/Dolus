@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/test/bench.h
+// Dolus 3 — src/test/bench.h
 // ======================================================================
 // 책임: 고정 포지션 벤치마크 (노드 서명 + NPS).
 //
@@ -27,8 +27,8 @@ namespace dolus::test {
 // 기본 벤치는 HCE 모드. NNUE 벤치(bench-nnue)는 학습 망이 생기기 전까지 고정 시드 무작위 망
 // (make_random_network(7))으로 NNUE 경로(증분 갱신·순전파·탐색 연동)의 회귀와 속도를 본다.
 inline constexpr int BenchDepth = 9;
-inline constexpr uint64_t BenchSignature = 234064;  // 3.1 (Phase 2: rfp·iir·lmp·futility·see 켬, HCE, 깊이 9, 1 쓰레드)
-inline constexpr uint64_t NnueBenchSignature = 187998;    // 3.1 (Phase 2 켬, iir·see 포함, 무작위 망 seed 7, 깊이 9, 1 쓰레드)
+inline constexpr uint64_t BenchSignature = 234064;  // (Phase 2: rfp·iir·lmp·futility·see 켬, HCE, 깊이 9, 1 쓰레드)
+inline constexpr uint64_t NnueBenchSignature = 187998;    // (Phase 2 켬, iir·see 포함, 무작위 망 seed 7, 깊이 9, 1 쓰레드)
 inline constexpr uint64_t NnueBenchSeed = 7;
 inline constexpr uint64_t NnueBenchSignature128 = 397503;  // H128 시험 망 (같은 시드, 깊이 9, 1 쓰레드)
 

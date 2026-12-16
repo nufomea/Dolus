@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/test/unit_tests.h
+// Dolus 3 — src/test/unit_tests.h
 // ======================================================================
 // 책임: 단위 테스트 모음 (그룹: core, movegen, rules, notation, game, eval, nnue, search, smp, train, perft). DESIGN §8 참조.
 //
@@ -35,6 +35,7 @@
 #include "../train/checkpoint.h"
 #include "../train/train_loop.h"
 #include "../util/rng.h"
+#include "../util/version.h"
 #include "perft.h"
 #include "bench.h"
 #include "../game/match.h"
@@ -991,7 +992,7 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
-    t.push_back({"search", "기법 스위치 프리셋: 기본(v4) iir·see 켬, v3 = 3.0, v1·v2 Phase 2 끔, 이름 스위치", [](std::string& msg) {
+    t.push_back({"search", "기법 스위치 프리셋: 기본(v4) iir·see 켬, v3 = iir·see 이전, v1·v2 Phase 2 끔, 이름 스위치", [](std::string& msg) {
         const search::SearchFeatures d, v3 = search::SearchFeatures::v3(), v2 = search::SearchFeatures::v2(),
                                      v1 = search::SearchFeatures::v1();
         DOLUS_CHECK(d.rfp && d.iir && d.lmp && d.futility && d.see_prune);
@@ -1001,6 +1002,8 @@ inline std::vector<TestCase> all_tests() {
         search::SearchFeatures f = v3;
         DOLUS_CHECK(f.set_phase2("iir", true) && f.set_phase2("see", true) && f.iir && f.see_prune);
         DOLUS_CHECK(!f.set_phase2("trap", true) && !f.set_phase2("xyz", true));
+        DOLUS_CHECK(f.set_phase2("asp", false) && f.set_phase2("nmp", false) && f.set_phase2("lmr", false) && f.set_phase2("history", false)
+                    && f.set_phase2("checkext", false) && !f.aspiration && !f.null_move && !f.lmr && !f.history && !f.check_ext);
         return true;
     }});
 
@@ -1473,7 +1476,7 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
-    t.push_back({"train", "조용한 샘플 판정(재료 QS), 코사인 학습률, 3.1 설정 키 해시", [](std::string& msg) {
+    t.push_back({"train", "조용한 샘플 판정(재료 QS), 코사인 학습률, 설정 키 해시", [](std::string& msg) {
         struct Q { const char* fen; int gain; bool noisy; };
         const Q qs[] = {
             {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 0, false},
@@ -1533,8 +1536,12 @@ inline std::vector<TestCase> all_tests() {
         }
         // 망 타입은 128 | 256 만, 바꾸면 해시가 바뀐다
         train::TrainConfig d0, d1;
-        DOLUS_CHECK(d0.hidden == 128 && d1.set("hidden", "128") && d0.hash() == d1.hash() && d0.fast_quiet_only);
-        DOLUS_CHECK(d1.set("hidden", "256") && d0.hash() != d1.hash());
+        DOLUS_CHECK(d0.hidden == 256 && d1.set("hidden", "256") && d0.hash() == d1.hash() && d0.fast_quiet_only && d0.fast_min_gens == 600);
+        DOLUS_CHECK(d1.set("hidden", "128") && d0.hash() != d1.hash());
+        // 버전: 문자열이 세 숫자와 같다 (버전은 util/version.h 한 곳에서만 정한다)
+        DOLUS_CHECK(std::string(util::VERSION) == std::to_string(util::VERSION_MAJOR) + "." + std::to_string(util::VERSION_FEATURE) + "."
+                                                       + std::to_string(util::VERSION_MINOR)
+                    && std::string(util::ENGINE_NAME) == std::string("Dolus ") + util::VERSION);
         DOLUS_CHECK(!d1.set("hidden", "192") && !d1.set("hidden", "64") && !d1.set("lr_schedule", "linear"));
         return true;
     }});

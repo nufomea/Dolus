@@ -6,7 +6,8 @@
 #
 # 사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra "k=v k=v"> <limit_sec>
 #       ci_train.sh continue <limit_sec>          (예약 실행: active-run.txt 의 실행을 이어서)
-#       ci_train.sh stage <run> <hidden> <extra> <limit_sec>   (비교 실험: 없으면 FAST 로 만들고, 있으면 이어서. 활성 실행·dolus.nnue 는 건드리지 않음)
+#       ci_train.sh stage <run> <config "k=v k=v"> <limit_sec>   (비교 실험: 없으면 FAST 로 만들고 설정 적용, 있으면 이어서. 활성 실행·dolus.nnue 는 건드리지 않음)
+#       ci_train.sh sprt <engineA> <engineB> <net_asset> <games> <time_ms> <elo0> <elo1> <out_name>   (엔진 기법 정밀 검사)
 #       ci_train.sh match <runA> <runB> <games> <time_ms> <out_name>   (두 실행의 best 대결, 기록을 latest-net 에 올림)
 #       ci_train.sh prepare        (릴리스 두 개를 한 번만 만들고, 같은 태그의 빈 중복 릴리스를 지운다. 병렬 작업 전에 한 번)
 set -euo pipefail
@@ -156,15 +157,18 @@ continue)
     summary "$run"
     ;;
 stage)
-    run=$2 hidden=$3 extra=${4:-} limit=$5
+    run=$2 config=${3:-} limit=$4
     [[ "$run" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실행 이름은 영문·숫자·_·- 만: $run"; exit 1; }
     if fetch_state "$run"; then
         echo "실행 '$run' 을 이어서 학습합니다 (세대 $(current_gen "$run"))."
     else
         ./dolus3 train new "$run" fast
-        ./dolus3 train config "$run" hidden "$hidden"
         ./dolus3 train config "$run" max_gens 0
-        for kv in $extra; do ./dolus3 train config "$run" "${kv%%=*}" "${kv#*=}"; done
+        for kv in $config; do
+            [[ "$kv" == *=* ]] || { echo "설정은 키=값: $kv"; exit 1; }
+            ./dolus3 train config "$run" "${kv%%=*}" "${kv#*=}"
+        done
+        echo "설정: ${config:-(기본)}"
     fi
     train "$run" "$limit" || true
     NO_LATEST=1 save_state "$run"
@@ -192,6 +196,31 @@ match)
             echo "### $a 대 $b (A = $a)"
             echo '```'
             grep -E '^#|^결과|^Elo|^SPRT' "$log"
+            echo '```'
+            echo "전체 기록: 릴리스 \`$NET_TAG\` 의 \`$outName.txt\`"
+        } >> "$GITHUB_STEP_SUMMARY"
+    fi
+    ;;
+sprt)
+    ea=$2 eb=$3 net=$4 games=$5 ms=$6 e0=$7 e1=$8 outName=$9
+    for v in "$ea" "$eb"; do [[ "$v" =~ ^[A-Za-z0-9_.:+-]+$ ]] || { echo "엔진 표기 오류: $v"; exit 1; }; done
+    [[ "$games" =~ ^[0-9]+$ && "$ms" =~ ^[0-9]+$ && "$e0" =~ ^-?[0-9.]+$ && "$e1" =~ ^-?[0-9.]+$ ]] || { echo "숫자 입력 오류"; exit 1; }
+    if [[ "$ea$eb" == *NET* ]]; then   # NET = latest-net 릴리스의 망 (예: NET-see 대 NET)
+        [[ "$net" =~ ^[A-Za-z0-9_.-]+\.nnue$ ]] || { echo "망 파일 이름 오류: $net"; exit 1; }
+        gh release download "$NET_TAG" -p "$net" -O "$WORK/net.nnue" || { echo "릴리스 $NET_TAG 에 $net 이 없습니다"; exit 1; }
+        ea=${ea//NET/nnue:$WORK/net.nnue}
+        eb=${eb//NET/nnue:$WORK/net.nnue}
+    fi
+    log="$WORK/$outName.txt"
+    echo "# $2 대 $3 (망 $net): 최대 ${games}판, 수당 ${ms} ms, SPRT($e0, $e1), 동시 $THREADS" > "$log"
+    ./dolus3 test match "$ea" "$eb" games "$games" time "$ms" conc "$THREADS" sprt "$e0" "$e1" | tee -a "$log"
+    ensure_release "$NET_TAG" "$NET_DESC"
+    gh release upload "$NET_TAG" "$log" --clobber
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+            echo "### $2 대 $3 (A = $2)"
+            echo '```'
+            grep -E '^#|^결과|^Elo' "$log"
             echo '```'
             echo "전체 기록: 릴리스 \`$NET_TAG\` 의 \`$outName.txt\`"
         } >> "$GITHUB_STEP_SUMMARY"

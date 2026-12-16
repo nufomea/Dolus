@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/eval/hce_weights.h
+// Dolus 3 — src/eval/hce_weights.h
 // ======================================================================
 // 책임: HCE 카테고리 배수와 세부 가중치. 파일(nets/hce.cfg)로 저장/로드, 추후 Texel 튜닝 대상.
 //
@@ -24,6 +24,7 @@
 
 #include "../core/types.h"
 #include "../util/kvconfig.h"
+#include "../util/version.h"
 
 namespace dolus::eval {
 
@@ -233,7 +234,7 @@ inline bool load_hce_weights(const std::string& path) {
 inline bool save_hce_weights(const std::string& path) {
     util::KvConfig kv;
     g_hceWeights.save(kv);
-    return kv.save(path, "Dolus 3.0 HCE 가중치 (Score = mg eg)");
+    return kv.save(path, std::string(util::ENGINE_NAME) + " HCE 가중치 (Score = mg eg)");
 }
 
 }  // namespace dolus::eval

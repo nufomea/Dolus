@@ -1,4 +1,4 @@
-# Dolus 3.0 — Linux / Colab / VPS 빌드
+# Dolus 3 — Linux / Colab / VPS 빌드
 # Cxxdroid에서는 src/main.cpp 를 직접 열어 빌드한다 (단일 TU).
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O3 -pthread -DNDEBUG -Wall -Wextra

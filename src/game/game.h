@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/game/game.h
+// Dolus 3 — src/game/game.h
 // ======================================================================
 // 책임: 대국 기록과 종료 판정, 무르기/다시 두기.
 //
@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "../util/version.h"
 #include "../core/movegen.h"
 #include "notation.h"
 
@@ -137,7 +138,7 @@ public:
     }
 
     std::string pgn(std::map<std::string, std::string> tags = {}) const {
-        if (!tags.count("Event")) tags["Event"] = "Dolus 3.1 game";
+        if (!tags.count("Event")) tags["Event"] = std::string(util::ENGINE_NAME) + " game";
         if (!tags.count("Site")) tags["Site"] = "?";
         if (!tags.count("Date")) tags["Date"] = "????.??.??";
         if (!tags.count("Round")) tags["Round"] = "-";

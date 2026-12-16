@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 3.0 — src/train/train_config.h
+// Dolus 3 — src/train/train_config.h
 // ======================================================================
 // 책임: 학습 설정 (runs/<name>/config.cfg).
 //
@@ -24,6 +24,7 @@
 #include "../eval/nnue_arch.h"
 #include "../game/random_pos.h"
 #include "../util/kvconfig.h"
+#include "../util/version.h"
 
 namespace dolus::train {
 
@@ -46,22 +47,22 @@ struct TrainConfig {
     int workers = 1;            // 자기대국 동시 게임 수 (결과에 영향 없음)
     int train_threads = 1;      // 학습 쓰레드 수 (결과에 영향 없음: 기울기 샤드 고정)
     int games_per_gen = 500;
-    int epochs = 2;             // 새 FAST 실행은 1 (TrainRun::create, 3.1 SPRT H1), DEEP 은 2
+    int epochs = 2;             // 새 FAST 실행은 1 (TrainRun::create, SPRT H1), DEEP 은 2
     int window_gens = 4;
     int batch = 512;
-    double lr = 4e-4;           // 최고 학습률 (3.1: 1e-3 → 4e-4. 로컬 FAST 에서 5e-4 를 넘는 구간의 망은 best 보다 −50 ~ −250 Elo)
+    double lr = 4e-4;           // 최고 학습률 (1e-3 → 4e-4: 로컬 FAST 에서 5e-4 를 넘는 구간의 망은 best 보다 −50 ~ −250 Elo)
     double wd = 1e-5;
     double beta1 = 0.9, beta2 = 0.999;
     double lr_decay = 0.5;      // step: 세대 단위 스텝 감쇠 lr · lr_decay^floor(gen / lr_decay_gens)
     int lr_decay_gens = 20;
-    LrSchedule lr_schedule = LrSchedule::WARM_COSINE;  // 3.1 기본: warmup + cosine 주기 반복 (step 은 GitHub 처럼 세대가 빠르면 1시간 만에 lr≈0)
+    LrSchedule lr_schedule = LrSchedule::WARM_COSINE;  // 기본: warmup + cosine 주기 반복 (step 은 GitHub 처럼 세대가 빠르면 1시간 만에 lr≈0)
     double lr_min = 5e-5;       // cosine·warmcos: 바닥 학습률
     int lr_cosine_gens = 200;   // cosine: 이 세대에 lr_min 에 닿고 이후 유지
     int lr_warmup_gens = 120;   // warmcos: 주기마다 lr_min → 최고값으로 반코사인으로 천천히 올리는 세대 수
     int lr_cycle_gens = 600;    // warmcos: 주기 길이 (warmup 포함). 주기가 끝나면 다시 lr_min 근처에서 warmup 부터
     double lr_cycle_decay = 0.7;  // warmcos: 주기마다 최고 학습률에 곱한다 (lr, lr·0.7, lr·0.49 … 하한 lr_min).
-                                  // 3.1 측정: warmup 5세대·주기 200 은 재시작이 급격해 게이트가 −25 ~ −100 Elo 로 졌다
-    int hidden = 128;           // 망 타입: 은닉 크기 128 | 256 (기본 128: 3.1 SPRT H1). 학습 시작 때 정하고 이후 바꿀 수 없다
+                                  // 측정: warmup 5세대·주기 200 은 재시작이 급격해 게이트가 −25 ~ −100 Elo 로 졌다
+    int hidden = 256;           // 망 타입: 은닉 크기 128 | 256 (기본 256: 15시간 학습 비교에서 H128 대비 +55 ± 14 Elo). 학습 시작 때 정하고 이후 바꿀 수 없다
     int max_plies = 300;
     LossKind loss = LossKind::MSE;
     bool mirror_aug = false;    // 좌우 반전 (캐슬링 없는 샘플만, 확률 0.5)
@@ -84,7 +85,8 @@ struct TrainConfig {
     double w_res = 1.0, w_hce = 1.0, w_imp = 0.5;
     double w_trap = 0.0;  // 함정 수 추세 항 (targets.h trap_trend). 0 = 끔 (기력 검증 전까지 기본 끔)
     int fast_patience = 10;        // 게이트 연속 불합격이 이만큼이면 FAST 를 끝내고 같은 실행에서 DEEP 으로 (0 = 끔)
-    int fast_min_gens = 200;       // FAST 최소 학습 세대: 이 전에는 연속 불합격이어도 전환하지 않는다
+    int fast_min_gens = 600;       // FAST 최소 학습 세대 (학습률 주기 한 번): 이 전에는 연속 불합격이어도 전환하지 않는다.
+                                   // FAST 는 처음부터 탐색으로 배우면 느리니 기본기만 알려주는 단계라 길게 끌지 않는다
     bool fast_quiet_only = true;   // 학습·검증에 조용한 샘플만 (SF_NOISY 없는 것). 데이터는 모두 기록된다.
                                    // SPRT H1 (2 시드) 로 기본 켬
     int quiet_margin = 60;         // 기록 시: |정적 재료 − 재료 QS| > margin 이면 시끄러운 샘플
@@ -101,8 +103,8 @@ struct TrainConfig {
     bool record_hce = false;
     bool filter_check = true, filter_capture = true, adjudicate = true;
     int gate_every = 10, gate_max_games = 800;  // 두 모드 공통. 게이트 탐색 제한은 자기대국과 같다
-                                                // (3.1: 2세대마다면 DEEP 시간의 약 70% 가 게이트였다)
-    double gate_elo0 = 0, gate_elo1 = 15;      // 3.1: (0, 10)·최대 400판은 +50 Elo 미만 향상을 거의 판정하지 못했다
+                                                // (2세대마다면 DEEP 시간의 약 70% 가 게이트였다)
+    double gate_elo0 = 0, gate_elo1 = 15;      // (0, 10)·최대 400판은 +50 Elo 미만 향상을 거의 판정하지 못했다
 
     // 실행 중 값 (config.cfg 에 저장하지 않음): 현재 모드가 시작된 세대. FAST→DEEP 전환 뒤
     // 학습률 스케줄과 HCE 비중 감쇠(anneal)는 이 세대부터 다시 센다 (TrainRun 이 체크포인트에서 채움)
@@ -293,7 +295,7 @@ struct TrainConfig {
     bool save(const std::string& path) const {
         util::KvConfig kv;
         to_kv(kv);
-        return kv.save(path, "Dolus 3.1 학습 설정 (train config <name> <키> <값> 으로 수정)");
+        return kv.save(path, std::string(util::ENGINE_NAME) + " 학습 설정 (train config <name> <키> <값> 으로 수정)");
     }
 
     // 결과에 영향을 주는 설정의 해시 (체크포인트에 기록, 재개 시 바뀌었는지 알림)
