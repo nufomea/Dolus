@@ -2,10 +2,12 @@
 #  - Actions → sprt → Run workflow
 #  - 엔진 표기 (test match 와 같음): v1 | v2 | v3 | v4 | hce_m4 | NET (= 아래 망 파일의 NNUE), 뒤에 +기법 / -기법
 #      기법: asp, nmp, lmr, history, checkext, rfp, iir, lmp, futility, see (탐색) / exch (HCE 교환 성향)
-#      예: A = "NET-lmr", B = "NET"  → LMR 을 끄면 나빠지는지 (H0 이면 끈 쪽이 강하지 않음)
-#          A = "v4+exch", B = "v4"   → HCE 엔진에서 교환 성향 항
+#      예: A = "NET-rfp", B = "NET"  → RFP 를 끄면 나빠지는지 (H0 이면 끈 쪽이 강하지 않음 = 켜 두는 게 맞음)
+#          A = "v4-rfp", B = "v4"    → 같은 검사를 HCE 엔진으로
 #  - 망: 릴리스 'latest-net' 의 파일 이름 (예: cmp3-h256-best.nnue)
-#  - SPRT 로 판정이 나면 멈춘다 (최대 판 수까지). 결과: 실행 요약과 릴리스 'latest-net' 의 <name>.txt
+#  - 러너 N 대가 동시에 (러너마다 오프닝 시드가 다름) 단계 시간만큼 두고, 단계가 끝날 때마다 전부 합쳐 SPRT 판정.
+#    판정이 나면 다음 단계는 건너뛴다. 단계 = ceil(hours / 5), 단계 하나 = hours / 단계 수 (러너 한 번 최대 6시간 제한 때문)
+#  - 결과: 실행 요약(단계마다)과 릴리스 'latest-net' 의 <name>.txt (단계마다 덮어씀, 누적)
 name: sprt
 
 on:
@@ -14,11 +16,11 @@ on:
       name:
         description: "검사 이름 (결과 파일 <이름>.txt)"
         required: true
-        default: "sprt1"
+        default: "sprt2"
       a:
         description: "엔진 A (검사 대상)"
         required: true
-        default: "NET-lmr"
+        default: "NET-rfp"
       b:
         description: "엔진 B (기준)"
         required: true
@@ -27,14 +29,18 @@ on:
         description: "NET 망 (릴리스 latest-net 의 파일 이름)"
         required: true
         default: "cmp3-h256-best.nnue"
-      games:
-        description: "최대 판 수"
-        required: true
-        default: "20000"
       time_ms:
         description: "수당 시간 (ms)"
         required: true
-        default: "100"
+        default: "1500"
+      hours:
+        description: "최대 시간 (1~15, 5시간씩 단계로 나눔)"
+        required: true
+        default: "15"
+      runners:
+        description: "동시 러너 수 (1~20)"
+        required: true
+        default: "10"
       elo0:
         description: "SPRT elo0"
         required: true
@@ -51,25 +57,176 @@ concurrency:
   group: dolus-sprt-${{ inputs.name }}
   cancel-in-progress: false
 
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  IN_NAME: ${{ inputs.name }}
+  IN_A: ${{ inputs.a }}
+  IN_B: ${{ inputs.b }}
+  IN_NET: ${{ inputs.net }}
+  IN_TIME: ${{ inputs.time_ms }}
+  IN_E0: ${{ inputs.elo0 }}
+  IN_E1: ${{ inputs.elo1 }}
+
 jobs:
-  sprt:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      IN_NAME: ${{ inputs.name }}
-      IN_A: ${{ inputs.a }}
-      IN_B: ${{ inputs.b }}
-      IN_NET: ${{ inputs.net }}
-      IN_GAMES: ${{ inputs.games }}
-      IN_TIME: ${{ inputs.time_ms }}
-      IN_E0: ${{ inputs.elo0 }}
-      IN_E1: ${{ inputs.elo1 }}
+    timeout-minutes: 30
+    outputs:
+      stages: ${{ steps.plan.outputs.stages }}
+      limit: ${{ steps.plan.outputs.limit }}
+      runners: ${{ steps.plan.outputs.runners }}
     steps:
       - uses: actions/checkout@v4
       - run: make -j"$(nproc)"
-      - run: |
+      - id: plan
+        env:
+          IN_HOURS: ${{ inputs.hours }}
+          IN_RUNNERS: ${{ inputs.runners }}
+        run: |
           [[ "$IN_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "검사 이름은 영문·숫자·_·- 만"; exit 1; }
+          [[ "$IN_TIME" =~ ^[0-9]+$ && "$IN_TIME" -ge 1 ]] || { echo "수당 시간 오류"; exit 1; }
+          [[ "$IN_HOURS" =~ ^[0-9]+$ && "$IN_HOURS" -ge 1 && "$IN_HOURS" -le 15 ]] || { echo "시간은 1~15"; exit 1; }
+          [[ "$IN_RUNNERS" =~ ^[0-9]+$ && "$IN_RUNNERS" -ge 1 && "$IN_RUNNERS" -le 20 ]] || { echo "러너는 1~20"; exit 1; }
+          for v in "$IN_E0" "$IN_E1"; do [[ "$v" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || { echo "elo 오류: $v"; exit 1; }; done
+          ./dolus3 test sprt-calc 0 0 0 "$IN_E0" "$IN_E1" > /dev/null || { echo "elo0 < elo1 이어야 합니다"; exit 1; }
+          stages=$(( (IN_HOURS + 4) / 5 ))
+          limit=$(( IN_HOURS * 3600 / stages ))
+          runners=$(seq -s, 1 "$IN_RUNNERS")
+          echo "stages=$stages" >> "$GITHUB_OUTPUT"
+          echo "limit=$limit" >> "$GITHUB_OUTPUT"
+          echo "runners=[$runners]" >> "$GITHUB_OUTPUT"
+          echo "단계 $stages 개 × ${limit}초, 러너 $IN_RUNNERS 대"
           tools/ci_train.sh prepare
-      - run: tools/ci_train.sh sprt "$IN_A" "$IN_B" "$IN_NET" "$IN_GAMES" "$IN_TIME" "$IN_E0" "$IN_E1" "$IN_NAME"
+
+  stage1:
+    needs: [prepare]
+    if: ${{ true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.prepare.outputs.runners) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - env:
+          LIMIT: ${{ needs.prepare.outputs.limit }}
+          RUNNER: ${{ matrix.runner }}
+        run: |
+          mkdir -p parts
+          tools/ci_train.sh sprt-part "$IN_A" "$IN_B" "$IN_NET" "$IN_TIME" $(( 1 * 1000 + RUNNER )) "$LIMIT" "parts/s1-r$RUNNER.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-s1-r${{ matrix.runner }}
+          path: parts/s1-r${{ matrix.runner }}.txt
+          retention-days: 30
+
+  combine1:
+    needs: [prepare, stage1]
+    if: ${{ !cancelled() && (needs.stage1.result == 'success' || needs.stage1.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      decision: ${{ steps.calc.outputs.decision }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - id: calc
+        env:
+          STAGES: ${{ needs.prepare.outputs.stages }}
+        run: tools/ci_train.sh sprt-combine "$IN_NAME" "$IN_A" "$IN_B" "$IN_NET" "$IN_TIME" "$IN_E0" "$IN_E1" parts 1 "$STAGES"
+
+  stage2:
+    needs: [prepare, combine1]
+    if: ${{ fromJSON(needs.prepare.outputs.stages) >= 2 && needs.combine1.outputs.decision == '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.prepare.outputs.runners) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - env:
+          LIMIT: ${{ needs.prepare.outputs.limit }}
+          RUNNER: ${{ matrix.runner }}
+        run: |
+          mkdir -p parts
+          tools/ci_train.sh sprt-part "$IN_A" "$IN_B" "$IN_NET" "$IN_TIME" $(( 2 * 1000 + RUNNER )) "$LIMIT" "parts/s2-r$RUNNER.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-s2-r${{ matrix.runner }}
+          path: parts/s2-r${{ matrix.runner }}.txt
+          retention-days: 30
+
+  combine2:
+    needs: [prepare, stage2]
+    if: ${{ !cancelled() && (needs.stage2.result == 'success' || needs.stage2.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      decision: ${{ steps.calc.outputs.decision }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - id: calc
+        env:
+          STAGES: ${{ needs.prepare.outputs.stages }}
+        run: tools/ci_train.sh sprt-combine "$IN_NAME" "$IN_A" "$IN_B" "$IN_NET" "$IN_TIME" "$IN_E0" "$IN_E1" parts 2 "$STAGES"
+
+  stage3:
+    needs: [prepare, combine2]
+    if: ${{ fromJSON(needs.prepare.outputs.stages) >= 3 && needs.combine2.outputs.decision == '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.prepare.outputs.runners) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - env:
+          LIMIT: ${{ needs.prepare.outputs.limit }}
+          RUNNER: ${{ matrix.runner }}
+        run: |
+          mkdir -p parts
+          tools/ci_train.sh sprt-part "$IN_A" "$IN_B" "$IN_NET" "$IN_TIME" $(( 3 * 1000 + RUNNER )) "$LIMIT" "parts/s3-r$RUNNER.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-s3-r${{ matrix.runner }}
+          path: parts/s3-r${{ matrix.runner }}.txt
+          retention-days: 30
+
+  combine3:
+    needs: [prepare, stage3]
+    if: ${{ !cancelled() && (needs.stage3.result == 'success' || needs.stage3.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      decision: ${{ steps.calc.outputs.decision }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j"$(nproc)"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - id: calc
+        env:
+          STAGES: ${{ needs.prepare.outputs.stages }}
+        run: tools/ci_train.sh sprt-combine "$IN_NAME" "$IN_A" "$IN_B" "$IN_NET" "$IN_TIME" "$IN_E0" "$IN_E1" parts 3 "$STAGES"

@@ -700,12 +700,12 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 ### 6.6 원격 학습 (GitHub Actions, `tools/ci_train.sh`)
 - **시작**(수동, workflow_dispatch): 실행 이름·모드·목표 세대(`max_gens`, 기본 3000)·H·`from_run`·추가 설정으로 `train new` 후 학습합니다. 시작한 실행을 "활성 실행"으로 기록합니다.
 - **릴리스 준비** (`ci_train.sh prepare`): 학습 전에 릴리스 두 개를 한 번만 만들고, 같은 태그에 빈 릴리스가 여럿이면 지웁니다. 비교 워크플로는 병렬 작업보다 먼저 이 단계를 거쳐 중복 릴리스가 생기지 않습니다.
-- **이어하기**(6시간마다 예약): 활성 실행의 상태를 내려받아 목표 세대까지 이어서 학습합니다. 활성 실행이 없거나 목표에 닿았으면 아무것도 하지 않습니다.
+- **이어하기**: 같은 실행 이름으로 다시 수동 실행하면 상태를 내려받아 목표 세대까지 이어서 학습합니다. 예약 실행은 없습니다(3.2.1에서 제거: 활성 실행이 없을 때도 6시간마다 빌드만 하고 끝나던 작업). `ci_train.sh continue`(활성 실행 이어하기)는 손으로 쓸 때를 위해 남깁니다.
 - **작업 한 번**: 빌드 → `test unit nnue` → 약 5시간 학습 → `stop`으로 정상 중단·저장 → 상태와 결과를 릴리스에 올림. 쓰레드·워커는 러너의 코어 수.
 - **상태 저장**: 릴리스 `train-state`에 `state-<실행>.tar.gz`(체크포인트, 설정, 로그, 최근 `window_gens` 세대 데이터, 최근 3세대 망과 best)와 `active-run.txt`. 그보다 오래된 데이터와 세대 망은 지웁니다(학습에 쓰이지 않음).
 - **결과**: 릴리스 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`. 작업 요약에 log.csv 마지막 줄을 적습니다.
 - **학습 설정 비교** (`compare.yml`): 설정 A·B(`k=v k=v`, 비우면 기본)로 두 실행(`<이름>-a`, `<이름>-b`)을 러너 2대에서 동시에 FAST로 같은 시간(기본 12시간) 학습합니다(FAST가 끝나면 위 규칙으로 DEEP). 준비 작업에서 설정 키를 먼저 검사합니다. 작업당 6시간 제한 때문에 3단계(단계당 시간/3)로 나눠 단계 사이에 상태를 저장합니다. 끝나면 두 best를 수당 시간 고정(기본 100 ms, 2000판, 동시 = 코어 수)으로 대결해 Elo ± 95% 구간과 SPRT(0, 10) 참고 판정을 `<이름>-match.txt`로 올립니다. 시간 기준이라 계산 속도 차이(예: H256의 느린 NPS)가 결과에 들어갑니다. 활성 실행과 `dolus.nnue`는 건드리지 않습니다.
-- **엔진 기법 SPRT** (`sprt.yml`): 학습 없이 엔진 대 엔진으로 탐색·평가 기법을 검사합니다. 엔진 표기는 `test match`와 같고 `NET`은 릴리스 `latest-net`의 망 파일입니다(예: `NET-lmr` 대 `NET`). 기본 SPRT(−5, 5), 최대 20000판, 수당 100 ms. 판정이 나면 멈추고 결과를 `<이름>.txt`로 올립니다.
+- **엔진 기법 SPRT** (`sprt.yml`): 학습 없이 엔진 대 엔진으로 탐색·평가 기법을 검사합니다. 엔진 표기는 `test match`와 같고 `NET`은 릴리스 `latest-net`의 망 파일입니다(예: `NET-rfp` 대 `NET`). 기본 SPRT(−5, 5), 수당 1500 ms. 러너 N대(기본 10, 최대 20)가 오프닝 시드를 달리해(`단계×1000 + 러너 번호`) `test match … stop_after <초>`로 단계 시간만큼 두고(`ci_train.sh sprt-part`), 단계가 끝나면 지금까지의 모든 러너 결과를 합쳐 `test sprt-calc`로 판정합니다(`sprt-combine`, 결과 `<이름>.txt`를 덮어씀). 최대 `hours`(1\~15)를 ceil(hours/5) 단계로 똑같이 나누고, 판정이 나면 다음 단계는 건너뜁니다. 판정은 단계 끝에만 하므로 단계 중간에 경계를 넘어도 그 단계는 끝까지 둡니다.
 
 ---
 
@@ -800,7 +800,8 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 | `test bench [깊이]` | `data/bench.epd` 12개, 깊이 9, HCE, 포지션마다 TT·히스토리 초기화 | 노드 서명 = `BenchSignature` |
 | `test bench-nnue [깊이]` | 같은 벤치를 NNUE로 (고정 시드 시험 망) | 노드 서명 = `NnueBenchSignature` |
 | `test nnue-gen <file> [seed]` | 무작위 시험 망 파일 생성 | — |
-| `test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]` | 엔진 대국 + SPRT. A, B = 프리셋(`v1`, `v2`, `v3`, `v4`, `hce_m4`) 또는 `nnue:<망>.nnue`, 뒤에 `+기법`/`-기법` | 무작위 8수 오프닝(960이면 Chess960 배치에서)을 색 바꿔 2판, 삼항 근사 LLR |
+| `test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on] [seed N] [stop_after 초]` | 엔진 대국 + SPRT. A, B = 프리셋(`v1`, `v2`, `v3`, `v4`, `hce_m4`) 또는 `nnue:<망>.nnue`, 뒤에 `+기법`/`-기법` | 무작위 8수 오프닝(960이면 Chess960 배치에서)을 색 바꿔 2판, 삼항 근사 LLR |
+| `test sprt-calc <W> <D> <L> <elo0> <elo1>` | 승·무·패 합계로 Elo ± 95% 구간과 SPRT 판정 | 여러 러너로 나눠 둔 결과를 합칠 때. 마지막 줄 `decision=1/0/-1` |
 | `test uci` | UCI 시나리오 11개 | 기대 출력 일치 |
 | `test all` | perft 스위트 + perft960(깊이 4) + random-pos 2000 + unit + 벤치 서명 2종 + UCI | 전부 통과 |
 
@@ -837,11 +838,12 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 ## 10. 앞으로 개발할 사항
 
 ### 10.1 정밀 검사 후보 (GitHub Actions)
-켜지 않은 기능과, 켜져 있지만 근거가 짧은 학습·HCE·옛 탐색에서 나온 기능입니다. 탐색·평가는 `sprt`(학습 없음, 1\~6시간), 학습 설정은 `compare`(설정별 학습 시간 + 대결, 반나절 이상)로 검사합니다. 망은 cmp3 H256 best처럼 오래 학습한 망을 씁니다.
+켜지 않은 기능과, 켜져 있지만 근거가 짧은 학습·HCE·옛 탐색에서 나온 기능입니다. 탐색·평가는 `sprt`(학습 없음, 수당 1500 ms, 러너 여러 대로 최대 15시간), 학습 설정은 `compare`(설정별 학습 시간 + 대결, 반나절 이상)로 검사합니다. 망은 cmp3 H256 best처럼 오래 학습한 망을 씁니다.
 
 | 분류 | 기능 (현재) | 근거·의문 | 방법 (A 대 B) |
 |---|---|---|---|
-| 탐색, 켬 | `lmr`, `nmp`, `asp`, `history`, `checkext` | M3\~M5에서 HCE로 함께 넣고 하나씩 따로 잰 적 없음 | `sprt`: `NET-lmr` 대 `NET` 등, SPRT(−5, 5) |
+| 탐색, 켬 | `lmr` | **검사 끝: 켜 둠.** sprt1(cmp3 H256 best, 수당 100 ms): `NET-lmr` 대 `NET` +74 =82 −143, −81.6 ± 34.2 Elo, H0 | — |
+| 탐색, 켬 | `nmp`, `asp`, `history`, `checkext` | M3\~M5에서 HCE로 함께 넣고 하나씩 따로 잰 적 없음 | `sprt`: `NET-nmp` 대 `NET` 등, SPRT(−5, 5) |
 | 탐색, 켬 | `rfp`, `lmp`, `futility` | 3.0 HCE 측정 | `sprt`: `NET-rfp` 대 `NET` 등 |
 | 탐색, 켬 | `iir`, `see` | 60세대 망 측정 | `sprt`: `NET-iir`, `NET-see` 대 `NET` |
 | HCE, 끔 | `exch` (교환 성향) | +8.6 Elo 미판정. FAST 정답과 HCE 모드에 영향 | `sprt`: `v4+exch` 대 `v4` (HCE 엔진) |

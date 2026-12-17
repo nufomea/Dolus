@@ -5,9 +5,10 @@
 # 결과 공개: 릴리스 'latest-net'   — <run>-best.nnue, <run>-log.csv, dolus.nnue (마지막으로 학습한 실행의 best)
 #
 # 사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra "k=v k=v"> <limit_sec>
-#       ci_train.sh continue <limit_sec>          (예약 실행: active-run.txt 의 실행을 이어서)
+#       ci_train.sh continue <limit_sec>          (active-run.txt 의 실행을 이어서. 워크플로 예약 실행은 없앴고 수동용)
 #       ci_train.sh stage <run> <config "k=v k=v"> <limit_sec>   (비교 실험: 없으면 FAST 로 만들고 설정 적용, 있으면 이어서. 활성 실행·dolus.nnue 는 건드리지 않음)
-#       ci_train.sh sprt <engineA> <engineB> <net_asset> <games> <time_ms> <elo0> <elo1> <out_name>   (엔진 기법 정밀 검사)
+#       ci_train.sh sprt-part <A> <B> <net_asset> <time_ms> <seed> <stop_sec> <out_file>   (엔진 기법 검사, 러너 하나의 몫)
+#       ci_train.sh sprt-combine <name> <A> <B> <net_asset> <time_ms> <elo0> <elo1> <parts_dir> <stage> <stages>   (러너 결과 합쳐 판정)
 #       ci_train.sh match <runA> <runB> <games> <time_ms> <out_name>   (두 실행의 best 대결, 기록을 latest-net 에 올림)
 #       ci_train.sh prepare        (릴리스 두 개를 한 번만 만들고, 같은 태그의 빈 중복 릴리스를 지운다. 병렬 작업 전에 한 번)
 set -euo pipefail
@@ -201,28 +202,49 @@ match)
         } >> "$GITHUB_STEP_SUMMARY"
     fi
     ;;
-sprt)
-    ea=$2 eb=$3 net=$4 games=$5 ms=$6 e0=$7 e1=$8 outName=$9
+sprt-part)   # 러너 하나의 몫: 시간이 될 때까지 두고 결과 파일을 남긴다 (합치기는 sprt-combine)
+    ea=$2 eb=$3 net=$4 ms=$5 seed=$6 stopSec=$7 out=$8
     for v in "$ea" "$eb"; do [[ "$v" =~ ^[A-Za-z0-9_.:+-]+$ ]] || { echo "엔진 표기 오류: $v"; exit 1; }; done
-    [[ "$games" =~ ^[0-9]+$ && "$ms" =~ ^[0-9]+$ && "$e0" =~ ^-?[0-9.]+$ && "$e1" =~ ^-?[0-9.]+$ ]] || { echo "숫자 입력 오류"; exit 1; }
+    [[ "$ms" =~ ^[0-9]+$ && "$seed" =~ ^[0-9]+$ && "$stopSec" =~ ^[0-9]+$ ]] || { echo "숫자 입력 오류"; exit 1; }
     if [[ "$ea$eb" == *NET* ]]; then   # NET = latest-net 릴리스의 망 (예: NET-see 대 NET)
         [[ "$net" =~ ^[A-Za-z0-9_.-]+\.nnue$ ]] || { echo "망 파일 이름 오류: $net"; exit 1; }
         gh release download "$NET_TAG" -p "$net" -O "$WORK/net.nnue" || { echo "릴리스 $NET_TAG 에 $net 이 없습니다"; exit 1; }
         ea=${ea//NET/nnue:$WORK/net.nnue}
         eb=${eb//NET/nnue:$WORK/net.nnue}
     fi
-    log="$WORK/$outName.txt"
-    echo "# $2 대 $3 (망 $net): 최대 ${games}판, 수당 ${ms} ms, SPRT($e0, $e1), 동시 $THREADS" > "$log"
-    ./dolus3 test match "$ea" "$eb" games "$games" time "$ms" conc "$THREADS" sprt "$e0" "$e1" | tee -a "$log"
+    ./dolus3 test match "$ea" "$eb" games 1000000 time "$ms" conc "$THREADS" seed "$seed" stop_after "$stopSec" > "$WORK/part.txt"
+    grep -E '^결과' "$WORK/part.txt" | tail -1 | sed "s/^/seed $seed /" > "$out"
+    cat "$out"
+    ;;
+sprt-combine)   # 지금까지의 러너 결과(parts_dir/*.txt)를 합쳐 판정, 릴리스에 <name>.txt 로 올린다. decision 을 GITHUB_OUTPUT 에
+    name=$2 ea=$3 eb=$4 net=$5 ms=$6 e0=$7 e1=$8 dir=$9 stage=${10} stages=${11}
+    W=0 D=0 L=0 n=0
+    for f in "$dir"/*.txt; do
+        [ -e "$f" ] || continue
+        read -r w d l < <(sed -n 's/.*결과: +\([0-9]*\) =\([0-9]*\) -\([0-9]*\).*/\1 \2 \3/p' "$f" | tail -1)
+        [ -n "${w:-}" ] || continue
+        W=$((W + w)) D=$((D + d)) L=$((L + l)) n=$((n + 1))
+    done
+    log="$WORK/$name.txt"
+    calc=$(./dolus3 test sprt-calc "$W" "$D" "$L" "$e0" "$e1")
+    dec=$(printf '%s\n' "$calc" | sed -n 's/^decision=//p')
+    {
+        echo "# $ea 대 $eb (A = $ea, 망 $net): 수당 ${ms} ms, SPRT($e0, $e1), 단계 $stage/$stages, 러너 결과 $n개"
+        printf '%s\n' "$calc" | grep -v '^decision='
+        echo "## 러너별"
+        cat "$dir"/*.txt 2>/dev/null
+    } > "$log"
+    cat "$log"
     ensure_release "$NET_TAG" "$NET_DESC"
     gh release upload "$NET_TAG" "$log" --clobber
+    [ -n "${GITHUB_OUTPUT:-}" ] && echo "decision=$dec" >> "$GITHUB_OUTPUT"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         {
-            echo "### $2 대 $3 (A = $2)"
+            echo "### $ea 대 $eb (단계 $stage/$stages)"
             echo '```'
             grep -E '^#|^결과|^Elo' "$log"
             echo '```'
-            echo "전체 기록: 릴리스 \`$NET_TAG\` 의 \`$outName.txt\`"
+            echo "전체 기록: 릴리스 \`$NET_TAG\` 의 \`$name.txt\`"
         } >> "$GITHUB_STEP_SUMMARY"
     fi
     ;;

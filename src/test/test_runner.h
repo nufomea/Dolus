@@ -12,7 +12,10 @@
 // ======================================================================
 #pragma once
 
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <thread>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -42,12 +45,28 @@ inline void print_test_help(std::ostream& out) {
            "test bench [깊이]            고정 포지션 벤치, HCE (노드 서명, NPS)\n"
            "test bench-nnue [깊이] [128|256]  같은 벤치를 NNUE 경로로 (망 타입별 무작위 시험 망, 서명·NPS)\n"
            "test nnue-gen <file> [seed] [128|256]  무작위 시험 망 파일 생성 (파이프라인 시험용, 기력 없음)\n"
-           "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]\n"
+           "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on] [seed N] [stop_after 초]\n"
            "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = M5~M9 탐색, v3 = v2+rfp·lmp·futility, v4 = 현재(v3+iir·see), hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
            "                             nnue:<file> = 현재 탐색 + 그 망). 프리셋(망 파일) 뒤 +기법/-기법: asp, nmp, lmr, history, checkext, rfp, iir, lmp, futility, see, exch\n"
-           "                             (예: v4-see, v4+exch). 960 on: Chess960 배치 오프닝, adj on: 조기 판정\n"
+           "                             (예: v4-see, v4+exch). 960 on: Chess960 배치 오프닝, adj on: 조기 판정,\n"
+           "                             stop_after: 그 시간이 지나면 진행 중인 쌍만 마치고 멈춤 (여러 러너로 나눠 두고 합칠 때)\n"
+           "test sprt-calc <W> <D> <L> <elo0> <elo1>  승·무·패 합계로 Elo ± 95% 구간과 SPRT 판정 (나눠 둔 결과 합치기)\n"
            "test uci                     UCI 자기 시험 (명령 시나리오 → 기대 출력)\n"
            "test all                     perft-suite(+960 깊이 4) + random-pos 2000 + unit + bench·bench-nnue 서명 + UCI\n";
+}
+
+// 대국 결과 한 줄 (test match, test sprt-calc 공통)
+inline std::string format_sprt_line(const game::SprtState& st) {
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "+%d =%d -%d  (%d판)  Elo %+.1f  LLR %.2f [%.2f, %.2f]", st.w, st.d, st.l, st.games(), st.elo(),
+                  st.llr(), st.lower(), st.upper());
+    return buf;
+}
+inline std::string format_elo_ci(const game::SprtState& st) {
+    char ci[160];
+    std::snprintf(ci, sizeof(ci), "Elo (A − B): %+.1f ± %.1f (95%% 신뢰 구간 %+.1f \xE2\x80\xA6 %+.1f)", st.elo(), st.elo_error95(),
+                  st.elo() - st.elo_error95(), st.elo() + st.elo_error95());
+    return ci;
 }
 
 // args[0] == "test"
@@ -223,13 +242,14 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         };
         game::MatchConfig cfg;
         if (args.size() < 4 || !preset(args[2], cfg.a, cfg.net_a) || !preset(args[3], cfg.b, cfg.net_b)) {
-            out << "사용법: test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on]\n"
+            out << "사용법: test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on] [seed N] [stop_after 초]\n"
                    "  A, B = v1 | v2 | v3 | v4 | hce_m4 | nnue:<망 파일> (뒤에 +기법/-기법)\n";
             return 1;
         }
         cfg.nameA = args[2];
         cfg.nameB = args[3];
         cfg.limits.time_ms = 100;
+        int stopAfter = 0;
         for (size_t i = 4; i + 1 < args.size(); i += 2) {
             const std::string& k = args[i];
             if (k == "games") cfg.games = std::stoi(args[i + 1]);
@@ -237,6 +257,7 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             else if (k == "nodes") { cfg.limits.nodes = std::stoull(args[i + 1]); cfg.limits.time_ms = 0; }
             else if (k == "conc") cfg.concurrency = std::stoi(args[i + 1]);
             else if (k == "seed") cfg.seed = std::stoull(args[i + 1]);
+            else if (k == "stop_after") stopAfter = std::max(0, std::stoi(args[i + 1]));
             else if (k == "960") cfg.chess960 = args[i + 1] == "on" || args[i + 1] == "1";
             else if (k == "adj") cfg.adj.enabled = args[i + 1] == "on" || args[i + 1] == "1";
             else if (k == "sprt" && i + 2 < args.size()) {
@@ -250,25 +271,54 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
             << (cfg.limits.nodes ? std::to_string(cfg.limits.nodes) + " 노드" : std::to_string(cfg.limits.time_ms) + " ms")
             << ", 동시 " << cfg.concurrency << (cfg.chess960 ? ", Chess960 오프닝" : "") << (cfg.adj.enabled ? ", 조기 판정" : "")
             << "\n";
-        auto report = [&](const game::SprtState& st) {
-            char buf[200];
-            std::snprintf(buf, sizeof(buf), "+%d =%d -%d  (%d판)  Elo %+.1f  LLR %.2f [%.2f, %.2f]", st.w, st.d, st.l,
-                          st.games(), st.elo(), st.llr(), st.lower(), st.upper());
-            return std::string(buf);
-        };
+        // stop_after: 시간이 되면 stop → 진행 중인 쌍(두 판)은 마저 두고 멈춘다
+        std::atomic<bool> stop{false}, finished{false};
+        std::thread timer;
+        if (stopAfter > 0)
+            timer = std::thread([&]() {
+                const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(stopAfter);
+                while (!finished.load() && std::chrono::steady_clock::now() < end)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                stop = true;
+            });
         const game::SprtState st = game::run_match(cfg, [&](const game::MatchProgress& p) {
-            out << "  " << report(p.state) << "  " << p.last_game << "\n" << std::flush;
-        });
-        out << "결과: " << report(st);
+            out << "  " << format_sprt_line(p.state) << "  " << p.last_game << "\n" << std::flush;
+        }, &stop);
+        finished = true;
+        if (timer.joinable()) timer.join();
+        out << "결과: " << format_sprt_line(st);
         if (cfg.sprt) out << "  → " << (st.decide() > 0 ? "H1 채택 (A가 더 강함)" : st.decide() < 0 ? "H0 채택" : "판정 없음");
-        char ci[160];
-        std::snprintf(ci, sizeof(ci), "\nElo (A − B): %+.1f ± %.1f (95%% 신뢰 구간 %+.1f \xE2\x80\xA6 %+.1f)", st.elo(), st.elo_error95(),
-                      st.elo() - st.elo_error95(), st.elo() + st.elo_error95());
-        out << ci;
+        out << "\n" << format_elo_ci(st);
         if (!cfg.sprt)  // 고정 판수: 참고로 SPRT(0, 10) 판정도 (A 가 10 Elo 이상 강한가 / 0 이하인가)
             out << "\nSPRT(" << st.elo0 << ", " << st.elo1 << ") 참고 판정: "
                 << (st.decide() > 0 ? "H1 (A가 더 강함)" : st.decide() < 0 ? "H0 (A가 강하다고 볼 수 없음)" : "판정 없음");
         out << "\n";
+        return 0;
+    }
+    if (cmd == "sprt-calc") {
+        if (args.size() < 7) {
+            out << "사용법: test sprt-calc <W> <D> <L> <elo0> <elo1>\n";
+            return 1;
+        }
+        game::SprtState st;
+        try {
+            st.w = std::stoi(args[2]);
+            st.d = std::stoi(args[3]);
+            st.l = std::stoi(args[4]);
+            st.elo0 = std::stod(args[5]);
+            st.elo1 = std::stod(args[6]);
+        } catch (...) {
+            out << "숫자가 아닙니다\n";
+            return 1;
+        }
+        if (st.w < 0 || st.d < 0 || st.l < 0 || !(st.elo0 < st.elo1)) {
+            out << "W·D·L 은 0 이상, elo0 < elo1 이어야 합니다\n";
+            return 1;
+        }
+        out << "결과: " << format_sprt_line(st) << "  → "
+            << (st.decide() > 0 ? "H1 채택 (A가 더 강함)" : st.decide() < 0 ? "H0 채택" : "판정 없음") << "\n"
+            << format_elo_ci(st) << "\n"
+            << "decision=" << st.decide() << "\n";
         return 0;
     }
     if (cmd == "all") {

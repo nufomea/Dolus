@@ -49,7 +49,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ## 원격 학습 (GitHub Actions)
 - 저장소를 공개로 바꾸면(Settings → General → Change visibility) Actions를 무료로 씁니다.
 - 시작: Actions → `train` → Run workflow. 입력은 실행 이름, 모드(fast/deep), 목표 세대, 망 타입(128/256), 이어받을 실행(`from_run`, 그 실행의 best로 시작), 추가 설정(`키=값 …`).
-- 이후 6시간마다 예약 작업이 마지막으로 시작한 실행을 목표 세대까지 이어서 학습합니다(작업 하나당 약 5시간 학습 후 `stop`으로 저장).
+- 작업 한 번은 약 5시간 학습 후 `stop`으로 저장합니다. 예약 실행은 없으니, 더 학습하려면 같은 실행 이름으로 다시 Run workflow 하세요(목표 세대까지 이어서 학습).
 - 결과: Releases의 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`(가장 최근 best)가 올라갑니다. 이어하기 상태는 `train-state` 릴리스에 둡니다.
 - FAST는 기본기를 알려주는 단계로, 최소 600세대(학습률 주기 한 번) 학습 뒤 게이트가 10번 연속 불합격하면(약 100세대 동안 best 정체) 같은 실행에서 DEEP으로 자동 전환합니다(`fast_min_gens`, `fast_patience`, 0 = 끔).
 - 학습률은 600세대 주기로 반복합니다: 120세대 동안 5e-5에서 최고값까지 반코사인으로 천천히 올리고, 남은 480세대 동안 cosine으로 5e-5까지 내립니다. 최고값은 4e-4에서 시작해 주기마다 × 0.7(4e-4, 2.8e-4, …)입니다(`lr_schedule=warmcos`, `lr_cycle_gens`, `lr_warmup_gens`, `lr_cycle_decay`). 목표 세대 기본은 3000입니다.
@@ -58,7 +58,10 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
   - 결과: 실행 요약과 `latest-net`의 `<이름>-match.txt`(Elo ± 95% 구간, A = 설정 A). 망은 `<이름>-a-best.nnue`, `<이름>-b-best.nnue`.
 - **엔진 기법 SPRT** (탐색·평가 기능 정밀 검사, 학습 없음): Actions → `sprt` → Run workflow.
   - 엔진 A·B: `NET`(= `net` 입력의 망, 릴리스 `latest-net`의 파일) 또는 HCE 프리셋 `v4` 등, 뒤에 `+기법`/`-기법`(asp, nmp, lmr, history, checkext, rfp, iir, lmp, futility, see, exch)
-  - 예: A = `NET-lmr`, B = `NET` → LMR을 끄면 나빠지는지. 기본 SPRT(−5, 5), 최대 20000판, 판정이 나면 멈춤. 결과는 `latest-net`의 `<이름>.txt`
+  - 예: A = `NET-rfp`, B = `NET` → RFP를 끄면 나빠지는지(H0 = 끈 쪽이 강하지 않음 → 켜 둠). 기본 SPRT(−5, 5), 수당 1500 ms.
+  - 러너 `runners`대(기본 10, 최대 20)가 동시에 두고(러너마다 오프닝 시드가 다름), 최대 `hours`시간(기본 15)을 5시간 이하 단계로 나눠 단계마다 결과를 합쳐 판정합니다. 판정이 나면 다음 단계는 건너뜁니다.
+  - 결과는 실행 요약(단계마다)과 `latest-net`의 `<이름>.txt`(누적 합계, 러너별 기록)
+  - 손으로 합치기: `./dolus3 test sprt-calc <승> <무> <패> -5 5`
   - 검사 후보 목록: [기획서 §10.1](docs/DESIGN.md)
 - 스크립트: `tools/ci_train.sh`, 워크플로: `.github/workflows/train.yml`, `compare.yml`, `sprt.yml`.
 
