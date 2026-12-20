@@ -667,7 +667,7 @@ inline std::vector<TestCase> all_tests() {
             eval::HceBreakdown bd;
             const Value vs = eval::evaluate_hce(pos, cached, &bd);
             const Value v = search::white_view(vs, pos.side_to_move());
-            int sum = 0;
+            int sum = bd.exchange;  // 교환 성향 항 (기본 켬)
             for (int c = 0; c < eval::CAT_NB; ++c) {
                 sum += bd.total[c];
                 DOLUS_CHECK_MSG(std::abs(bd.total[c] - (bd.white[c] - bd.black[c])) <= 2, f);  // 배수·테이퍼 반올림

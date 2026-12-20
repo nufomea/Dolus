@@ -48,7 +48,7 @@ inline void print_test_help(std::ostream& out) {
            "test match <A> <B> [games N] [time ms] [nodes N] [conc N] [sprt elo0 elo1] [960 on] [adj on] [seed N] [stop_after 초]\n"
            "                             엔진 대국 (프리셋: v1 = M3 탐색, v2 = M5~M9 탐색, v3 = v2+rfp·lmp·futility, v4 = 현재(v3+iir·see), hce_m4 = 현재 탐색 + M4 HCE 가중치,\n"
            "                             nnue:<file> = 현재 탐색 + 그 망). 프리셋(망 파일) 뒤 +기법/-기법: asp, nmp, lmr, history, checkext, rfp, iir, lmp, futility, see, exch\n"
-           "                             (예: v4-see, v4+exch). 960 on: Chess960 배치 오프닝, adj on: 조기 판정,\n"
+           "                             (예: v4-see, v4-exch). 960 on: Chess960 배치 오프닝, adj on: 조기 판정,\n"
            "                             stop_after: 그 시간이 지나면 진행 중인 쌍만 마치고 멈춤 (여러 러너로 나눠 두고 합칠 때)\n"
            "test sprt-calc <W> <D> <L> <elo0> <elo1>  승·무·패 합계로 Elo ± 95% 구간과 SPRT 판정 (나눠 둔 결과 합치기)\n"
            "test uci                     UCI 자기 시험 (명령 시나리오 → 기대 출력)\n"
@@ -192,7 +192,7 @@ inline int run_test_command(const std::vector<std::string>& args, std::ostream& 
         auto preset = [&out](const std::string& name, search::EngineOptions& o, std::shared_ptr<const eval::Network>& net) {
             o.eval_mode = eval::EvalMode::HCE;
             o.hash_mb = 16;
-            // 프리셋 뒤에 +기법 / -기법 으로 스위치 (예: v2+rfp+iir, v2-lmp, v4-see, v4+exch, nnue:a.nnue-iir)
+            // 프리셋 뒤에 +기법 / -기법 으로 스위치 (예: v2+rfp+iir, v2-lmp, v4-see, v4-exch, nnue:a.nnue-iir)
             //   기본 기법: asp, nmp, lmr, history, checkext / Phase 2: rfp, iir, lmp, futility, see / HCE 교환 성향: exch
             auto parse_mods = [](const std::string& s, size_t from, std::vector<std::pair<std::string, bool>>& mods) {
                 size_t i = s.find_first_of("+-", from);

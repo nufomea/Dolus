@@ -537,7 +537,7 @@ inline Score scaled(Score s, double mul) { return Score(int(std::lround(s.mg * m
 }  // namespace hce_detail
 
 // 교환 성향 스위치 기본값 (SPRT 로 검증해 정한다; 엔진 옵션 hce_exchange 의 기본값)
-inline constexpr bool HceExchangeDefault = false;
+inline constexpr bool HceExchangeDefault = true;  // sprt2: +5.6 ± 6.4 Elo, H1
 
 // 교환 성향 항 (백 기준 cp): clamp(D, ±cap) × (24 − phase)/24 × pct/100
 inline Value exchange_term(const Position& pos, const HceWeights& w, int phase) {

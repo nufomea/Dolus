@@ -491,7 +491,7 @@ d 12/19  -0.45 (흑 입장)  nodes 3,452,100  nps 412k  2.37s  hash 23.4%  tt 41
 
 - 통과 폰 추가: 연결 +30%, 경로가 빔 +20%, 보호 +15%, 엔드게임에서 킹 거리(아군 −2, 상대 +5 / 칸), 규칙의 사각형을 벗어난 폰 엔드게임 +300(eg).
 
-#### 5.1.4 교환 성향 (`hce_exchange`, 기본 끔: 사용자 선택)
+#### 5.1.4 교환 성향 (`hce_exchange`, 기본 켬)
 - 의도: 유리하면 변수를 줄여 승리를 굳히도록 기물 교환을 유도하고 상대의 교환 제안을 거절하지 않게, 불리하면 변수를 남기도록 교환을 피하게 합니다.
 - 계산 (백 기준 cp, 카테고리 밖이라 배수 없음):
   ```
@@ -503,7 +503,7 @@ d 12/19  -0.45 (흑 입장)  nodes 3,452,100  nps 412k  2.37s  hash 23.4%  tt 41
   - 예: 룩 하나 앞섬(480), 퀸이 있을 때 phase 10 → +28, 퀸을 바꾼 뒤 phase 2 → +44.
 - tapered 합계에 더한 뒤 메이트 범위 밖으로 자릅니다. `eval` 분해표에 "교환 성향" 줄로 보입니다.
 - 스위치는 엔진 옵션 `hce_exchange`(EvalContext로 전달)이고, 계수는 `HceWeights`의 `exchangePct`, `exchangeCap`입니다.
-- 3.1 측정(수당 20ms, 3000판)은 +8.6 Elo로 미판정이었습니다. 기력 차이는 작고 대국 성향(앞서면 교환, 뒤지면 회피)을 바꾸는 기능이라 사용자가 고르게 둡니다.
+- 3.3에서 기본으로 켰습니다: sprt2(HCE `v4+exch` 대 `v4`, 수당 1500 ms, 7582판) +5.6 ± 6.4 Elo, SPRT(−5, 5) H1. 95% 구간이 0을 포함할 만큼 이득은 작습니다. 기본값 상수 `eval::HceExchangeDefault` 하나가 엔진 옵션과 학습(자기대국 샘플의 HCE 값 → FAST 정답, DEEP의 HCE 비중)에 함께 쓰입니다. 끄려면 설정 `hce_exchange false`.
 - 학습 타깃의 HCE(`selfplay.h`)는 `HceExchangeDefault`를 따릅니다.
 
 ### 5.2 NNUE (`nnue_*.h`)
@@ -774,7 +774,7 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 | `random_margin`, `random_until_ply`, `random_candidates`, `random_mode`, `random_temp` | 0, 0, 4, uniform, 1 | 근사 최선수 랜덤 선택 |
 | `prune_rfp`, `prune_lmp`, `prune_futility` | true | 가지치기 (§4.2) |
 | `prune_iir`, `prune_see` | true (3.1) | 가지치기 (§4.2) |
-| `hce_exchange` | false (사용자 선택) | HCE 교환 성향, 대국 성향 (§5.1.4) |
+| `hce_exchange` | true (3.3) | HCE 교환 성향, 대국 성향 (§5.1.4) |
 
 ### 7.5 학습 명령 (`train …`)
 | 명령 | 기능 |
@@ -845,8 +845,9 @@ h: 기본 h0 = 0 (HCE 미사용). h0 > 0 이면 anneal_gens > 0 일 때 세대�
 | 탐색, 켬 | `lmr` | **검사 끝: 켜 둠.** sprt1(cmp3 H256 best, 수당 100 ms): `NET-lmr` 대 `NET` +74 =82 −143, −81.6 ± 34.2 Elo, H0 | — |
 | 탐색, 켬 | `nmp`, `asp`, `history`, `checkext` | M3\~M5에서 HCE로 함께 넣고 하나씩 따로 잰 적 없음 | `sprt`: `NET-nmp` 대 `NET` 등, SPRT(−5, 5) |
 | 탐색, 켬 | `rfp`, `lmp`, `futility` | 3.0 HCE 측정 | `sprt`: `NET-rfp` 대 `NET` 등 |
-| 탐색, 켬 | `iir`, `see` | 60세대 망 측정 | `sprt`: `NET-iir`, `NET-see` 대 `NET` |
-| HCE, 끔 | `exch` (교환 성향) | +8.6 Elo 미판정. FAST 정답과 HCE 모드에 영향 | `sprt`: `v4+exch` 대 `v4` (HCE 엔진) |
+| 탐색, 켬 | `iir` | **검사 끝: 켜 둠.** sprt5(수당 1500 ms): `NET-iir` 대 `NET` +1211 =1276 −1363 (3850판), −13.7 ± 9.0 Elo, H0 | — |
+| 탐색, 켬 | `see` | **검사 끝: 켜 둠.** `NET-see` 대 `NET` (수당 1500 ms) +1195 =1307 −1316 (3818판), −11.0 ± 8.9 Elo, H0 | — |
+| HCE, **켬 (3.3)** | `exch` (교환 성향) | **검사 끝: 켬.** sprt2(HCE, 수당 1500 ms): `v4+exch` 대 `v4` +2614 =2476 −2492 (7582판), +5.6 ± 6.4 Elo, H1. 이득은 작음(95% 구간 −0.8 \~ +12.0) | — |
 | 학습, 끔 | `w_trap` (함정 수 추세 정답) | 60세대에서 −5 미판정 | `compare`: B = `w_trap=0.5` |
 | 학습, 끔 | `mirror_aug` (좌우 반전) | 측정 없음 | `compare`: B = `mirror_aug=1` |
 | 학습, 끔 | `h0`·`anneal_gens` (DEEP 정답의 HCE 비중) | 측정 없음 | `compare`: B = `h0=0.2 anneal_gens=600` |

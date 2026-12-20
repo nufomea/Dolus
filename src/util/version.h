@@ -16,9 +16,9 @@
 namespace dolus::util {
 
 inline constexpr int VERSION_MAJOR = 3;
-inline constexpr int VERSION_FEATURE = 2;  // 일반
-inline constexpr int VERSION_MINOR = 1;    // 마이너
-inline constexpr const char* VERSION = "3.2.1";  // 위 세 숫자와 같게 (unit 테스트가 확인)
-inline constexpr const char* ENGINE_NAME = "Dolus 3.2.1";
+inline constexpr int VERSION_FEATURE = 3;  // 일반
+inline constexpr int VERSION_MINOR = 0;    // 마이너
+inline constexpr const char* VERSION = "3.3.0";  // 위 세 숫자와 같게 (unit 테스트가 확인)
+inline constexpr const char* ENGINE_NAME = "Dolus 3.3.0";
 
 }  // namespace dolus::util
