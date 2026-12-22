@@ -39,6 +39,7 @@
 #include "perft.h"
 #include "bench.h"
 #include "../game/match.h"
+#include "../zero/explain.h"
 
 namespace dolus::test {
 
@@ -2074,6 +2075,224 @@ inline std::vector<TestCase> all_tests() {
             msg = out.str();
             return false;
         }
+        return true;
+    }});
+
+    // ------------------------------------------------------------ Dolus 4 예비 (zero)
+    t.push_back({"zero", "이동·잡는·체크·메이트 칸 = 합법수 생성기", [](std::string& msg) {
+        util::Rng rng(404);
+        int mates = 0, eps = 0;
+        // us 쪽 정보가 "us 차례인 포지션 p"의 합법수와 같은가
+        auto same = [&](const zero::SidePlanes& sp, Position& p) {
+            zero::SidePlanes ref;
+            for (const ExtMove& e : MoveList<LEGAL>(p)) {
+                if (is_castle(e.move)) continue;
+                const PieceType pt = type_of(p.piece_on(from_sq(e.move)));
+                const Bitboard to = square_bb(to_sq(e.move));
+                ref.p[is_capture(e.move) ? zero::I_CAPTURE : zero::I_MOVE][pt] |= to;
+                eps += is_ep(e.move);
+                if (!p.gives_check(e.move)) continue;
+                ref.p[zero::I_CHECK][pt] |= to;
+                StateInfo si;
+                p.do_move(e.move, si);
+                if (!has_legal_move(p)) { ref.p[zero::I_MATE][pt] |= to; ++mates; }
+                p.undo_move(e.move);
+            }
+            for (int i : {zero::I_MOVE, zero::I_CAPTURE, zero::I_CHECK, zero::I_MATE})
+                for (int pt = PAWN; pt <= KING; ++pt)
+                    if (ref.p[i][pt] != sp.p[i][pt]) {
+                        msg = p.fen() + " : " + zero::INFO_NAME[i] + " 기물 " + std::to_string(pt);
+                        return false;
+                    }
+            return true;
+        };
+        for (int g = 0; g < 400; ++g) {
+            std::deque<StateInfo> st(1);
+            Position pos;
+            if (g % 2) pos.set(StartFEN, st[0]);
+            else if (!game::generate_random_position(rng, game::RandomPosConfig(), pos, st[0])) continue;
+            for (int ply = 0; ply < 80; ++ply) {
+                zero::SidePlanes us, them;
+                const zero::Board b = zero::board_of(pos);
+                const Color c = pos.side_to_move();
+                zero::compute_side(b, c, us);
+                zero::compute_side(b, ~c, them);
+                if (!same(us, pos)) return false;
+                if (!pos.checkers()) {  // 상대 정보 = 차례를 넘겼을 때의 합법수
+                    StateInfo si;
+                    pos.do_null_move(si);
+                    const bool ok = same(them, pos);
+                    pos.undo_null_move();
+                    if (!ok) return false;
+                }
+                MoveList<LEGAL> l(pos);
+                if (!l.size()) break;
+                st.emplace_back();
+                pos.do_move(l.begin()[rng.uniform(l.size())].move, st.back());
+            }
+        }
+        DOLUS_CHECK_MSG(mates > 20 && eps > 20, std::to_string(mates) + " " + std::to_string(eps));
+        return true;
+    }});
+
+    t.push_back({"zero", "잠재적 칸: 가로막힘·아군·핀·체크·메이트", [](std::string& msg) {
+        auto planes = [](const char* fen, Color c) {
+            StateInfo si;
+            Position p;
+            p.set(fen, si);
+            zero::SidePlanes s;
+            zero::compute_side(zero::board_of(p), c, s);
+            return s;
+        };
+        auto bb = [](std::initializer_list<Square> l) {
+            Bitboard b = 0;
+            for (Square s : l) b |= square_bb(s);
+            return b;
+        };
+        // 룩 a1: a3 아군 폰 너머 a4~a6 빈 칸, a7 상대 폰. a8 은 장애물 둘이라 제외
+        zero::SidePlanes s = planes("4k3/p7/8/8/8/P7/8/R3K3 w - - 0 1", WHITE);
+        DOLUS_CHECK(s.p[zero::I_POT_MOVE][ROOK] == bb({SQ_A3, SQ_A4, SQ_A5, SQ_A6, SQ_E1, SQ_F1, SQ_G1, SQ_H1}));
+        DOLUS_CHECK(s.p[zero::I_POT_ATTACK][ROOK] == bb({SQ_A7}));
+        // 핀 걸린 나이트 e2: 모든 이동이 잠재적
+        s = planes("4k3/4r3/8/8/8/3p4/4N3/4K3 w - - 0 1", WHITE);
+        DOLUS_CHECK(!s.p[zero::I_MOVE][KNIGHT] && !s.p[zero::I_CAPTURE][KNIGHT]);
+        DOLUS_CHECK(s.p[zero::I_POT_MOVE][KNIGHT] == bb({SQ_C1, SQ_G1, SQ_C3, SQ_G3, SQ_D4, SQ_F4}));
+        // 룩 d1 앞의 아군 비숍 d4 가 비키면 d8 에서 메이트 (g8 킹, f7·g7·h7 폰)
+        s = planes("6k1/5ppp/8/8/3B4/8/8/3R2K1 w - - 0 1", WHITE);
+        DOLUS_CHECK(s.p[zero::I_POT_CHECK][ROOK] == bb({SQ_D8}) && s.p[zero::I_POT_MATE][ROOK] == bb({SQ_D8}));
+        DOLUS_CHECK(!s.any(zero::I_CHECK) || !(s.p[zero::I_CHECK][ROOK]));
+        // 막힌 폰
+        s = planes("4k3/8/8/8/4p3/4P3/8/4K3 w - - 0 1", WHITE);
+        DOLUS_CHECK(s.p[zero::I_POT_MOVE][PAWN] == bb({SQ_E4}) && !s.p[zero::I_MOVE][PAWN]);
+        return true;
+    }});
+
+    t.push_back({"zero", "색 반전·샘플 압축·좌우 반전에서 특징 일치", [](std::string& msg) {
+        for (const std::string& fen : sample_fens()) {
+            StateInfo a, b;
+            Position p, q;
+            DOLUS_CHECK(p.set(fen, a) && q.set(Position::flip_fen(fen), b));
+            zero::Features f, g, h;
+            zero::extract(zero::board_of(p), f);
+            zero::extract(zero::board_of(q), g);
+            zero::extract(zero::board_of(train::pack(p)), h);
+            DOLUS_CHECK(f.n == g.n && f.n == h.n && f.rule50 == h.rule50);
+            for (int t = 0; t < zero::TOK_STATE; ++t) {
+                std::set<int> x(f.idx + f.start[t], f.idx + f.start[t + 1]), y(g.idx + g.start[t], g.idx + g.start[t + 1]),
+                    z(h.idx + h.start[t], h.idx + h.start[t + 1]);
+                DOLUS_CHECK_MSG(x == y && x == z, fen + " " + zero::token_key(t));
+            }
+        }
+        return true;
+    }});
+
+    t.push_back({"zero", "ViT 역전파 = 수치 미분, 배치 = 하나씩", [](std::string& msg) {
+        zero::NetConfig c;
+        c.d = 24;
+        c.layers = 2;
+        c.heads = 3;
+        c.mlp = 40;
+        c.tokens &= ~(1u << 5);  // 토큰 하나를 끈 상태도 함께 확인
+        zero::Net net(c);
+        net.init(3);
+        std::vector<zero::Features> f;
+        for (const std::string& fen : sample_fens()) {
+            if (f.size() == 5) break;
+            StateInfo si;
+            Position p;
+            p.set(fen, si);
+            f.emplace_back();
+            zero::extract(zero::board_of(p), f.back());
+        }
+        std::vector<const zero::Features*> ptr;
+        for (const auto& x : f) ptr.push_back(&x);
+        const int B = int(ptr.size());
+        const float co[5] = {1.0f, -0.7f, 0.4f, 1.3f, -1.1f};
+        zero::Pass ps;
+        std::vector<float> o(ptr.size()), grad(net.w.size(), 0.0f);
+        auto loss = [&]() {
+            ps.forward(net, ptr.data(), B, o.data());
+            double s = 0;
+            for (int i = 0; i < B; ++i) s += double(co[i]) * o[size_t(i)];
+            return s;
+        };
+        loss();
+        const std::vector<float> all = o;
+        ps.backward(net, ptr.data(), co, grad.data());
+        for (int i = 0; i < B; ++i) {
+            float v;
+            ps.forward(net, &ptr[size_t(i)], 1, &v);
+            DOLUS_CHECK(std::abs(v - all[size_t(i)]) < 1e-5);
+        }
+        // 매개변수 묶음마다 무작위 방향의 방향 미분을 비교
+        util::Rng rng(9);
+        std::vector<std::pair<size_t, size_t>> group = {{net.emb[0], net.emb[3]}, {net.emb[zero::TOK_CASTLE], net.tokBias}, {net.tokBias, net.layer[0].ln1}};
+        for (const zero::Net::Layer& l : net.layer)
+            for (auto r : {std::pair<size_t, size_t>{l.ln1, l.qkv}, {l.qkv, l.qkvB}, {l.qkvB, l.out}, {l.out, l.outB}, {l.outB, l.ln2}, {l.ln2, l.w1},
+                           {l.w1, l.b1}, {l.b1, l.w2}, {l.w2, l.b2}, {l.b2, l.b2 + 24}})
+                group.push_back(r);
+        group.push_back({net.finLN, net.headW});
+        group.push_back({net.headW, net.w.size()});
+        for (const auto& [lo, hi] : group) {
+            double nrm = 0, want = 0;  // 기울기 방향으로 움직인다: 방향 미분 = |g|
+            for (size_t i = lo; i < hi; ++i) nrm += double(grad[i]) * grad[i];
+            nrm = std::sqrt(nrm);
+            DOLUS_CHECK_MSG(nrm > 1e-7, std::to_string(lo));
+            const std::vector<float> keep = net.w;
+            const double eps = 3e-3;
+            for (size_t i = lo; i < hi; ++i) net.w[i] = float(keep[i] + eps * grad[i] / nrm);
+            want = loss();
+            for (size_t i = lo; i < hi; ++i) net.w[i] = float(keep[i] - eps * grad[i] / nrm);
+            want = (want - loss()) / (2 * eps);
+            net.w = keep;
+            DOLUS_CHECK_MSG(std::abs(want - nrm) < 0.02 * nrm + 2e-4, std::to_string(lo) + " 수치 " + std::to_string(want) + " 역전파 " + std::to_string(nrm));
+        }
+        return true;
+    }});
+
+    t.push_back({"zero", "한 수 메이트 선택, 할인 목표값, 저장·재개", [](std::string& msg) {
+        zero::ZeroConfig c;
+        c.d_model = 16;
+        c.layers = 1;
+        c.heads = 2;
+        c.mlp = 16;
+        c.games_per_gen = 4;
+        c.batch = 16;
+        c.max_gens = 2;
+        c.eval_every = 0;
+        c.lambda = 1;
+        zero::NetConfig nc;
+        DOLUS_CHECK(c.net_config(nc));
+        auto net = std::make_shared<zero::Net>(nc);
+        net->init(1);
+        zero::Agent a(net);
+        StateInfo si;
+        Position p;
+        p.set("6k1/5ppp/8/8/8/8/8/3R2K1 w - - 0 1", si);
+        DOLUS_CHECK(game::to_uci(a.evaluate(p)[size_t(a.pick())].move) == "d1d8");
+        // λ = 1: 목표값 = ±γ^(남은 수), 결과 부호와 일치
+        int decisive = 0;
+        for (uint64_t s = 0; s < 40; ++s) {
+            std::vector<train::PackedSample> g;
+            const zero::GameStats gs = zero::play_selfplay_game(a, c, s, g);
+            decisive += gs.mate;
+            for (const train::PackedSample& x : g) {
+                const double want = gs.result ? x.result * std::pow(c.gamma, double(x.plies_to_end)) : 0.0;
+                DOLUS_CHECK_MSG(std::abs(x.search_score / 32000.0 - want) < 1e-3, std::to_string(x.search_score) + " " + std::to_string(want * 32000));
+            }
+        }
+        DOLUS_CHECK(decisive > 0);
+        const int rc = std::system("rm -rf runs/.zerotest");
+        (void)rc;
+        std::string err;
+        std::ostringstream sink;
+        zero::ZeroRun r(".zerotest");
+        DOLUS_CHECK_MSG(r.create(c, &err) && r.train(2, 0, sink, nullptr, &err), err);
+        zero::ZeroRun q(".zerotest");
+        DOLUS_CHECK_MSG(q.open(&err), err);
+        DOLUS_CHECK(q.gen == 2 && q.net->w == r.net->w && zero::Net::load(q.net_path())->w == r.net->w);
+        const int rc2 = std::system("rm -rf runs/.zerotest");
+        (void)rc2;
         return true;
     }});
 

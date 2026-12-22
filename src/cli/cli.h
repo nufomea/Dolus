@@ -24,6 +24,7 @@
 #include "../util/version.h"
 #include "play_session.h"
 #include "train_cli.h"
+#include "zero_cli.h"
 #include "uci.h"
 #include "../test/test_runner.h"
 
@@ -42,6 +43,7 @@ inline void print_help() {
                  "  net [file]           NNUE 망 불러오기 / 현재 망 보기\n"
                  "  help, quit\n"
                  "  train ...            NNUE 학습 (train 만 입력하면 도움말)\n"
+                 "  zero ...             Dolus 4 예비: 한 수 앞만 보는 ViT (zero 만 입력하면 도움말)\n"
                  "  uci                  UCI 모드 (GUI 연결; ./dolus3 uci 로도 시작)\n";
 }
 
@@ -101,6 +103,7 @@ inline bool execute(CliState& st, const std::vector<std::string>& w, int& status
         if (w.size() > 1) a.push_back(w[1]);
         test::run_test_command(a);
     } else if (c == "train") status = run_train_command(w);
+    else if (c == "zero") status = run_zero_command(w);
     else if (c == "uci") {
         util::AsyncInput::instance().start();
         status = uci_loop(st.settings, st.engine);
