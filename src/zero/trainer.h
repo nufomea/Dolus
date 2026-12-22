@@ -36,7 +36,7 @@ struct ZeroConfig {
     double temp = 0.10, temp_late = 0.03;  // 처음 temp_plies 수까지 temp, 그 뒤 temp_late (점수 −1 ~ 1 기준 온도)
     int temp_plies = 20;
     // 보상
-    double gamma = 0.995, lambda = 1.0;
+    double gamma = 0.995, lambda = 0.8;  // λ 비교: docs/DOLUS4.md §4
     // 학습
     int batch = 256, buffer = 300000;
     double reuse = 3, lr = 5e-4, lr_min = 5e-5, wd = 0.01;
