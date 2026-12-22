@@ -1,0 +1,121 @@
+# Dolus 4 예비 학습 (GitHub Actions). 이 파일만 main 에 있고, 코드는 dolus4 브랜치를 받아 쓴다
+#  - Actions → train4 → Run workflow. 같은 실행 이름이면 이어서 학습
+#  - 최대 hours 시간(1~15)을 5시간 이하 단계로 나눠 학습하고, 끝나면 정보 중요도 통계와 Dolus 3 상대 전적을 낸다
+#  - 결과: 실행 요약과 릴리스 'zero-net'. 설명은 dolus4 브랜치의 docs/DOLUS4.md
+name: train4
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_name:
+        description: "실행 이름 (영문·숫자·_·-). 이미 있으면 이어서 학습"
+        required: true
+        default: "z1"
+      hours:
+        description: "학습 시간 (1~15, 5시간씩 단계로 나눔)"
+        required: true
+        default: "15"
+      config:
+        description: "설정 ('k=v k=v', 비우면 기본. 망 구조는 새 실행에서만)"
+        required: false
+        default: ""
+      net3:
+        description: "전적을 잴 Dolus 3 망 (릴리스 latest-net 의 파일 이름)"
+        required: true
+        default: "cmp3-h256-best.nnue"
+      games:
+        description: "상대마다 대국 수"
+        required: true
+        default: "100"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dolus4-train-${{ inputs.run_name }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  IN_RUN: ${{ inputs.run_name }}
+  IN_CFG: ${{ inputs.config }}
+  IN_NET3: ${{ inputs.net3 }}
+  IN_GAMES: ${{ inputs.games }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      stages: ${{ steps.plan.outputs.stages }}
+      limit: ${{ steps.plan.outputs.limit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dolus4
+      - id: plan
+        env:
+          IN_HOURS: ${{ inputs.hours }}
+        run: |
+          [[ "$IN_RUN" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실행 이름은 영문·숫자·_·- 만"; exit 1; }
+          [[ "$IN_HOURS" =~ ^[0-9]+$ && "$IN_HOURS" -ge 1 && "$IN_HOURS" -le 15 ]] || { echo "시간은 1~15"; exit 1; }
+          stages=$(( (IN_HOURS + 4) / 5 ))
+          echo "stages=$stages" >> "$GITHUB_OUTPUT"
+          echo "limit=$(( IN_HOURS * 3600 / stages ))" >> "$GITHUB_OUTPUT"
+      - run: make -j"$(nproc)"
+      - run: ./dolus3 test unit zero
+      - run: tools/ci_zero.sh prepare
+
+  stage1:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dolus4
+      - run: make -j"$(nproc)"
+      - env:
+          LIMIT: ${{ needs.prepare.outputs.limit }}
+        run: tools/ci_zero.sh stage "$IN_RUN" "$IN_CFG" "$LIMIT"
+
+  stage2:
+    needs: [prepare, stage1]
+    if: ${{ fromJSON(needs.prepare.outputs.stages) >= 2 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dolus4
+      - run: make -j"$(nproc)"
+      - env:
+          LIMIT: ${{ needs.prepare.outputs.limit }}
+        run: tools/ci_zero.sh stage "$IN_RUN" "" "$LIMIT"
+
+  stage3:
+    needs: [prepare, stage2]
+    if: ${{ fromJSON(needs.prepare.outputs.stages) >= 3 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dolus4
+      - run: make -j"$(nproc)"
+      - env:
+          LIMIT: ${{ needs.prepare.outputs.limit }}
+        run: tools/ci_zero.sh stage "$IN_RUN" "" "$LIMIT"
+
+  report:
+    needs: [prepare, stage1, stage2, stage3]
+    if: ${{ !cancelled() && needs.stage1.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dolus4
+      - run: make -j"$(nproc)"
+      - run: tools/ci_zero.sh report "$IN_RUN" "$IN_NET3" "$IN_GAMES" 1500
