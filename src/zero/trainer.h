@@ -29,7 +29,8 @@ namespace dolus::zero {
 struct ZeroConfig {
     // 망
     int d_model = 128, layers = 4, heads = 4, mlp = 256;
-    std::string tokens_off;  // 끌 토큰 키를 쉼표로 (예: us_pmate,them_pmate)
+    std::string token_kind = "info";  // 토큰화 방식: info | piece | square
+    std::string tokens_off;  // 끌 정보 키를 쉼표로 (예: us_pmate,them_pmate)
     // 자기대국
     int games_per_gen = 128, max_plies = 200, random_plies_min = 2, random_plies_max = 10;
     double start_mix = 0.5;
@@ -48,7 +49,7 @@ struct ZeroConfig {
 
     template <class F>
     void each(F&& f) {
-        f("d_model", d_model); f("layers", layers); f("heads", heads); f("mlp", mlp); f("tokens_off", tokens_off);
+        f("d_model", d_model); f("layers", layers); f("heads", heads); f("mlp", mlp); f("token_kind", token_kind); f("tokens_off", tokens_off);
         f("games_per_gen", games_per_gen); f("max_plies", max_plies);
         f("random_plies_min", random_plies_min); f("random_plies_max", random_plies_max);
         f("start_mix", start_mix); f("temp", temp); f("temp_late", temp_late); f("temp_plies", temp_plies);
@@ -65,7 +66,7 @@ struct ZeroConfig {
     }
     static bool parse(const std::string& s, std::string& v) { v = s; return true; }
     static bool structural(const std::string& k) {
-        return k == "d_model" || k == "layers" || k == "heads" || k == "mlp" || k == "tokens_off";
+        return k == "d_model" || k == "layers" || k == "heads" || k == "mlp" || k == "token_kind" || k == "tokens_off";
     }
     bool set(const std::string& key, const std::string& val) {
         bool ok = false;
@@ -90,7 +91,7 @@ struct ZeroConfig {
     bool valid(std::string* why) const {
         auto bad = [&](const char* m) { if (why) *why = m; return false; };
         NetConfig n;
-        if (!net_config(n)) return bad("tokens_off 에 모르는 토큰이 있거나 모두 꺼졌습니다 (zero tokens 로 목록 보기)");
+        if (!net_config(n)) return bad("token_kind 는 info|piece|square, tokens_off 는 zero tokens 의 키만 (모두 끌 수는 없음)");
         if (!n.valid()) return bad("망 구조 값이 범위를 벗어났습니다 (d_model 은 heads 의 배수, 16~1024)");
         if (games_per_gen < 1 || max_plies < 10 || random_plies_min < 0 || random_plies_max < random_plies_min) return bad("자기대국 값 오류");
         if (start_mix < 0 || start_mix > 1 || temp < 0 || temp_late < 0) return bad("start_mix 는 0~1, temp 는 0 이상");
@@ -104,6 +105,10 @@ struct ZeroConfig {
         n.layers = layers;
         n.heads = heads;
         n.mlp = mlp;
+        n.kind = -1;
+        for (int k = 0; k < TOKEN_KIND_NB; ++k)
+            if (token_kind == TOKEN_KIND_KEY[k]) n.kind = k;
+        if (n.kind < 0) return false;
         std::stringstream ss(tokens_off);
         for (std::string k; std::getline(ss, k, ',');) {
             if (k.empty()) continue;
@@ -245,7 +250,7 @@ inline std::vector<uint8_t> decay_mask(const Net& n) {
     std::vector<uint8_t> k(n.w.size(), 1);
     const size_t d = size_t(n.cfg.d), m = size_t(n.cfg.mlp);
     auto off = [&](size_t o, size_t c) { std::fill_n(k.begin() + long(o), c, uint8_t(0)); };
-    off(n.tokBias, (TOKEN_NB + 1) * d);
+    off(n.tokBias, size_t(slot_biases(n.cfg.kind)) * d);
     off(n.finLN, 2 * d);
     off(n.headB, 1);
     for (const Net::Layer& l : n.layer) { off(l.ln1, 2 * d); off(l.ln2, 2 * d); off(l.qkvB, 3 * d); off(l.outB, d); off(l.b1, m); off(l.b2, d); }
@@ -271,7 +276,7 @@ public:
                 const Features* p[CH];
                 float out[CH], dout[CH];
                 for (int i = 0; i < n; ++i) {
-                    extract(board_of(*batch[size_t(lo + i)]), w.f[size_t(i)], flip[size_t(lo + i)] != 0);
+                    extract(board_of(*batch[size_t(lo + i)]), w.f[size_t(i)], net.cfg.kind, net.cfg.tokens, flip[size_t(lo + i)] != 0);
                     p[i] = &w.f[size_t(i)];
                 }
                 w.pass.forward(net, p, n, out);
@@ -472,7 +477,7 @@ public:
         out << dir_ << ": 세대 " << gen << " / " << cfg.max_gens << ", 게임 " << games_ << ", 포지션 " << samples_ << ", 버퍼 " << buf_.size()
             << ", 학습 시간 " << std::fixed << std::setprecision(1) << seconds_ / 3600 << "시간\n  망 d" << net->cfg.d << " 층 " << net->cfg.layers << " 머리 "
             << net->cfg.heads << " mlp " << net->cfg.mlp << ", 매개변수 " << net->w.size() << "개, 토큰 "
-            << __builtin_popcount(net->cfg.tokens) << "개\n";
+            << TOKEN_KIND_KEY[net->cfg.kind] << ", 정보 " << __builtin_popcount(net->cfg.tokens) << "종\n";
     }
 
 private:

@@ -4,8 +4,8 @@
 // 책임: 가치 ViT 의 순전파·역전파·저장 (외부 라이브러리 없음, float32).
 //
 // 구조 (docs/DOLUS4.md §3):
-//   정보 토큰 t 의 입력 = 편향[t] + 배율[t] · Σ 임베딩[t][특징]     (배율은 해석용, 평소 1)
-//   [CLS] + 켜진 정보 토큰 → L × { x += 어텐션(LN x), x += MLP(LN x) (ReLU) } → LN → CLS → tanh = 가치 v ∈ (−1, 1)
+//   토큰 하나의 입력 = 편향 + Σ 배율[정보] · 임베딩[정보][특징]     (배율은 해석용, 평소 1)
+//   [CLS] + 토큰들 (정보별·기물별·칸별, features.h TokenKind. 기물별은 포지션마다 수가 다르다) → L × { x += 어텐션(LN x), x += MLP(LN x) (ReLU) } → LN → CLS → tanh = 가치 v ∈ (−1, 1)
 //   v 는 그 포지션의 차례인 쪽 기준. 승률 표시는 (v + 1) / 2.
 //
 // 포함할 내용:
@@ -106,13 +106,14 @@ inline float fast_exp(float x) {  // 상대 오차 약 1e-7·수 배, 자동 벡
 // ---------------------------------------------------------------- 망
 struct NetConfig {
     int d = 128, layers = 4, heads = 4, mlp = 256;
-    uint32_t tokens = (1u << TOKEN_NB) - 1;  // 켜진 정보 토큰 비트
+    uint32_t tokens = (1u << TOKEN_NB) - 1;  // 켜진 정보 비트
+    int kind = TK_INFO;                      // 토큰화 방식
     bool operator==(const NetConfig& o) const {
-        return d == o.d && layers == o.layers && heads == o.heads && mlp == o.mlp && tokens == o.tokens;
+        return d == o.d && layers == o.layers && heads == o.heads && mlp == o.mlp && tokens == o.tokens && kind == o.kind;
     }
     bool valid() const {
         return d >= 16 && d <= 1024 && layers >= 1 && layers <= 24 && heads >= 1 && d % heads == 0 && mlp >= 16 && mlp <= 4096
-            && tokens && tokens < (1u << TOKEN_NB);
+            && tokens && tokens < (1u << TOKEN_NB) && kind >= 0 && kind < TOKEN_KIND_NB;
     }
 };
 
@@ -136,8 +137,8 @@ public:
             return o;
         };
         const size_t d = size_t(c.d), m = size_t(c.mlp);
-        for (int t = 0; t < TOKEN_NB; ++t) emb[t] = take(size_t(token_feats(t)) * d);
-        tokBias = take(size_t(TOKEN_NB + 1) * d);  // [0] = CLS, [1 + t] = 토큰 t
+        for (int t = 0; t < TOKEN_NB; ++t) emb[t] = take(size_t(info_rows(c.kind, t)) * d);
+        tokBias = take(size_t(slot_biases(c.kind)) * d);  // [0] = CLS (features.h slot_biases)
         for (int l = 0; l < c.layers; ++l)
             layer.push_back({take(2 * d), take(3 * d * d), take(3 * d), take(d * d), take(d), take(2 * d), take(d * m), take(m), take(m * d), take(d)});
         finLN = take(2 * d);
@@ -156,8 +157,8 @@ public:
         };
         const size_t d = size_t(cfg.d), m = size_t(cfg.mlp);
         std::fill(w.begin(), w.end(), 0.0f);
-        for (int t = 0; t < TOKEN_NB; ++t) fill(emb[t], size_t(token_feats(t)) * d, 0.05);
-        fill(tokBias, size_t(TOKEN_NB + 1) * d, 0.1);
+        for (int t = 0; t < TOKEN_NB; ++t) fill(emb[t], size_t(info_rows(cfg.kind, t)) * d, 0.05);
+        fill(tokBias, size_t(slot_biases(cfg.kind)) * d, 0.1);
         const double res = 1.0 / std::sqrt(2.0 * cfg.layers);  // 잔차 출력은 층 수만큼 작게
         for (const Layer& l : layer) {
             std::fill_n(w.begin() + long(l.ln1), d, 1.0f);
@@ -174,12 +175,13 @@ public:
     // ---- 파일: "D4ZN" | 버전 | 구조 | 매개변수 | crc32
     void write(util::BinWriter& b) const {
         b.bytes("D4ZN", 4);
-        b.u32(1);
+        b.u32(2);  // 1: 정보 토큰만 (토큰화 방식 필드 없음)
         b.u32(uint32_t(cfg.d));
         b.u32(uint32_t(cfg.layers));
         b.u32(uint32_t(cfg.heads));
         b.u32(uint32_t(cfg.mlp));
         b.u32(cfg.tokens);
+        b.u32(uint32_t(cfg.kind));
         b.u64(w.size());
         b.f32_array(w.data(), w.size());
     }
@@ -190,13 +192,15 @@ public:
         };
         char magic[4] = {};
         r.bytes(magic, 4);
-        if (!r.ok() || std::memcmp(magic, "D4ZN", 4) || r.u32() != 1) return fail("Dolus 4 망 파일이 아닙니다");
+        const uint32_t ver = r.u32();
+        if (!r.ok() || std::memcmp(magic, "D4ZN", 4) || ver < 1 || ver > 2) return fail("Dolus 4 망 파일이 아닙니다");
         NetConfig c;
         c.d = int(r.u32());
         c.layers = int(r.u32());
         c.heads = int(r.u32());
         c.mlp = int(r.u32());
         c.tokens = r.u32();
+        if (ver >= 2) c.kind = int(r.u32());
         const uint64_t n = r.u64();
         if (!r.ok() || !c.valid()) return fail("망 구조 값이 잘못되었습니다");
         auto net = std::make_shared<Net>(c);
@@ -230,16 +234,23 @@ public:
 // ---------------------------------------------------------------- 배치 순전파·역전파 (쓰레드마다 하나)
 class Pass {
 public:
-    // scale: 포지션마다 TOKEN_NB 개의 임베딩 배율 (null = 모두 1). out[i] = 가치
-    void forward(const Net& net, const Features* const* f, int B, float* out, const float* scale = nullptr) {
+    // scale: 포지션마다 TOKEN_NB 개의 정보별 배율 (null = 모두 1). slotOff[b]: 특징을 지울 슬롯 (−1 = 없음). out[i] = 가치
+    // 포지션마다 토큰 수가 달라도 채움 없이 이어 붙인다: b 번째 포지션의 행 = [off_[b], off_[b + 1])
+    void forward(const Net& net, const Features* const* f, int B, float* out, const float* scale = nullptr, const int* slotOff = nullptr) {
         const int d = net.cfg.d, L = net.cfg.layers, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H;
         const float* w = net.w.data();
-        toks_.clear();
-        for (int t = 0; t < TOKEN_NB; ++t)
-            if (net.cfg.tokens >> t & 1) toks_.push_back(t);
-        N_ = int(toks_.size()) + 1;
+        off_.assign(1, 0);
+        offA_.assign(1, 0);
+        int NM = 0;
+        for (int b = 0; b < B; ++b) {
+            const int n = f[b]->slots + 1;
+            off_.push_back(off_.back() + size_t(n));
+            offA_.push_back(offA_.back() + size_t(n) * n);
+            NM = std::max(NM, n);
+        }
         B_ = B;
-        const int N = N_, R = B * N;
+        const int R = int(off_.back());
+        const size_t AN = offA_.back() * H;
         const size_t RD = size_t(R) * d;
         fit(x_, RD);
         fit(xf_, size_t(B) * d);
@@ -248,7 +259,7 @@ public:
             fit(c.n1, RD);
             fit(c.is1, size_t(R));
             fit(c.qkv, 3 * RD);
-            fit(c.att, size_t(B) * H * N * N);
+            fit(c.att, AN);
             fit(c.z, RD);
             fit(c.n2, RD);
             fit(c.is2, size_t(R));
@@ -256,20 +267,22 @@ public:
         }
         // 임베딩
         for (int b = 0; b < B; ++b) {
-            float* x = &x_[size_t(b) * N * d];
+            const Features& F = *f[b];
+            float* x = &x_[off_[size_t(b)] * d];
             std::memcpy(x, w + net.tokBias, size_t(d) * 4);
-            for (int i = 1; i < N; ++i) {
-                const int t = toks_[size_t(i - 1)];
-                float* r = x + size_t(i) * d;
-                std::memcpy(r, w + net.tokBias + size_t(1 + t) * d, size_t(d) * 4);
-                const float s = scale ? scale[size_t(b) * TOKEN_NB + t] : 1.0f;
-                if (s != 0.0f)
-                    for (int k = f[b]->start[t]; k < f[b]->start[t + 1]; ++k)
-                        axpy(d, s * f[b]->value(t, k), w + net.emb[t] + size_t(f[b]->idx[k]) * d, r);
+            for (int i = 0; i < F.slots; ++i) {
+                float* r = x + size_t(i + 1) * d;
+                std::memcpy(r, w + net.tokBias + size_t(F.bias[i]) * d, size_t(d) * 4);
+                if (slotOff && slotOff[b] == i) continue;
+                for (int k = F.start[i]; k < F.start[i + 1]; ++k) {
+                    const int t = F.info[k];
+                    const float s = scale ? scale[size_t(b) * TOKEN_NB + t] : 1.0f;
+                    axpy(d, s * F.value(k), w + net.emb[t] + size_t(F.idx[k]) * d, r);
+                }
             }
         }
         const float ds = 1.0f / std::sqrt(float(dh));
-        fit(kt_, size_t(dh) * N);
+        fit(kt_, size_t(dh) * NM);
         for (int l = 0; l < L; ++l) {
             const Net::Layer& p = net.layer[size_t(l)];
             Cache& c = c_[size_t(l)];
@@ -277,15 +290,16 @@ public:
             rows(R, 3 * d, w + p.qkvB, c.qkv.data());
             gemm(R, d, 3 * d, c.n1.data(), d, w + p.qkv, 3 * d, c.qkv.data(), 3 * d);
             std::fill_n(c.z.begin(), RD, 0.0f);
-            std::fill_n(c.att.begin(), size_t(B) * H * N * N, 0.0f);
+            std::fill_n(c.att.begin(), AN, 0.0f);
             for (int b = 0; b < B; ++b)
                 for (int h = 0; h < H; ++h) {
-                    const float* q = &c.qkv[size_t(b) * N * 3 * d + size_t(h) * dh];
-                    float* a = &c.att[(size_t(b) * H + h) * N * N];
+                    const int N = rows_of(b);
+                    const float* q = &c.qkv[off_[size_t(b)] * 3 * d + size_t(h) * dh];
+                    float* a = &c.att[offA_[size_t(b)] * H + size_t(h) * N * N];
                     transpose(N, dh, q + d, 3 * d, kt_.data());
                     gemm(N, dh, N, q, 3 * d, kt_.data(), N, a, N);
                     for (int i = 0; i < N; ++i) softmax(N, ds, a + size_t(i) * N);
-                    gemm(N, N, dh, a, N, q + 2 * d, 3 * d, &c.z[size_t(b) * N * d + size_t(h) * dh], d);
+                    gemm(N, N, dh, a, N, q + 2 * d, 3 * d, &c.z[off_[size_t(b)] * d + size_t(h) * dh], d);
                 }
             add_rows(R, d, w + p.outB, x_.data());
             gemm(R, d, d, c.z.data(), d, w + p.out, d, x_.data(), d);
@@ -300,7 +314,7 @@ public:
         fit(cls_, size_t(B) * d);
         fit(isf_, size_t(B));
         out_.resize(size_t(B));
-        for (int b = 0; b < B; ++b) std::memcpy(&cls_[size_t(b) * d], &x_[size_t(b) * N * d], size_t(d) * 4);
+        for (int b = 0; b < B; ++b) std::memcpy(&cls_[size_t(b) * d], &x_[off_[size_t(b)] * d], size_t(d) * 4);
         norm(B, d, cls_.data(), w + net.finLN, xf_.data(), isf_.data());
         for (int b = 0; b < B; ++b) {
             float s = w[net.headB];
@@ -310,16 +324,18 @@ public:
     }
 
     // 직전 forward 의 역전파. dOut[b] = ∂손실/∂v_b, grad(매개변수 크기)에 더한다.
-    // dTok 이 있으면 ∂손실/∂(토큰 입력 행) 을 B×TOKEN_NB×d 로 준다 (해석용, 꺼진 토큰은 0)
-    void backward(const Net& net, const Features* const* f, const float* dOut, float* grad, std::vector<float>* dTok = nullptr) {
-        const int d = net.cfg.d, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H, N = N_, B = B_, R = B * N;
+    // 끝난 뒤 input_grad(b, 슬롯) 으로 ∂손실/∂(토큰 입력 행) 을 볼 수 있다 (해석용)
+    void backward(const Net& net, const Features* const* f, const float* dOut, float* grad) {
+        const int d = net.cfg.d, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H, B = B_, R = int(off_.back());
+        int NM = 0;
+        for (int b = 0; b < B; ++b) NM = std::max(NM, rows_of(b));
         const size_t RD = size_t(R) * d;
         const float* w = net.w.data();
         fit(g_, RD);
         std::fill_n(g_.begin(), RD, 0.0f);
         fit(t1_, size_t(R) * std::max(3 * d, m));
         fit(t2_, size_t(R) * std::max(3 * d, m));
-        fit(wt_, size_t(std::max(d, 1)) * std::max(3 * d, m));
+        fit(wt_, std::max(size_t(d) * std::max(3 * d, m), size_t(NM) * NM));
         fit(xt_, size_t(R) * std::max(d, m));
         // 머리
         fit(gc_, size_t(B) * d);
@@ -332,11 +348,11 @@ public:
         fit(gc2_, size_t(B) * d);
         std::fill_n(gc2_.begin(), size_t(B) * d, 0.0f);
         norm_back(B, d, xf_.data(), isf_.data(), w + net.finLN, grad + net.finLN, gc_.data(), gc2_.data());
-        for (int b = 0; b < B; ++b) std::memcpy(&g_[size_t(b) * N * d], &gc2_[size_t(b) * d], size_t(d) * 4);
+        for (int b = 0; b < B; ++b) std::memcpy(&g_[off_[size_t(b)] * d], &gc2_[size_t(b) * d], size_t(d) * 4);
 
-        fit(kt_, size_t(dh) * N);
+        fit(kt_, size_t(dh) * NM);
         std::vector<float>& da = da_;
-        fit(da, size_t(N) * N);
+        fit(da, size_t(NM) * NM);
         for (int l = net.cfg.layers - 1; l >= 0; --l) {
             const Net::Layer& p = net.layer[size_t(l)];
             Cache& c = c_[size_t(l)];
@@ -351,10 +367,11 @@ public:
             const float ds = 1.0f / std::sqrt(float(dh));
             for (int b = 0; b < B; ++b)
                 for (int h = 0; h < H; ++h) {
-                    const float* q = &c.qkv[size_t(b) * N * 3 * d + size_t(h) * dh];
-                    const float* a = &c.att[(size_t(b) * H + h) * N * N];
-                    const float* dz = &t1_[size_t(b) * N * d + size_t(h) * dh];
-                    float* dq = &t2_[size_t(b) * N * 3 * d + size_t(h) * dh];
+                    const int N = rows_of(b);
+                    const float* q = &c.qkv[off_[size_t(b)] * 3 * d + size_t(h) * dh];
+                    const float* a = &c.att[offA_[size_t(b)] * H + size_t(h) * N * N];
+                    const float* dz = &t1_[off_[size_t(b)] * d + size_t(h) * dh];
+                    float* dq = &t2_[off_[size_t(b)] * 3 * d + size_t(h) * dh];
                     // dV = Aᵀ·dz
                     transpose(N, N, a, N, wt_.data());
                     gemm(N, N, dh, wt_.data(), N, dz, d, dq + 2 * d, 3 * d);
@@ -377,34 +394,35 @@ public:
             linear_back(R, d, 3 * d, c.n1.data(), w + p.qkv, grad + p.qkv, grad + p.qkvB, t2_.data(), t1_.data());
             norm_back(R, d, c.n1.data(), c.is1.data(), w + p.ln1, grad + p.ln1, t1_.data(), g_.data());
         }
-        if (dTok) dTok->assign(size_t(B) * TOKEN_NB * d, 0.0f);
         for (int b = 0; b < B; ++b) {
-            const float* g = &g_[size_t(b) * N * d];
-            axpy(d, 1.0f, g, grad + net.tokBias);
-            for (int i = 1; i < N; ++i) {
-                const int t = toks_[size_t(i - 1)];
-                const float* r = g + size_t(i) * d;
-                axpy(d, 1.0f, r, grad + net.tokBias + size_t(1 + t) * d);
-                for (int k = f[b]->start[t]; k < f[b]->start[t + 1]; ++k)
-                    axpy(d, f[b]->value(t, k), r, grad + net.emb[t] + size_t(f[b]->idx[k]) * d);
-                if (dTok) std::memcpy(&(*dTok)[(size_t(b) * TOKEN_NB + t) * d], r, size_t(d) * 4);
+            const Features& F = *f[b];
+            axpy(d, 1.0f, &g_[off_[size_t(b)] * d], grad + net.tokBias);
+            for (int i = 0; i < F.slots; ++i) {
+                const float* r = &g_[(off_[size_t(b)] + size_t(i + 1)) * d];
+                axpy(d, 1.0f, r, grad + net.tokBias + size_t(F.bias[i]) * d);
+                for (int k = F.start[i]; k < F.start[i + 1]; ++k)
+                    axpy(d, F.value(k), r, grad + net.emb[F.info[k]] + size_t(F.idx[k]) * d);
             }
         }
     }
+    // 직전 backward 의 b 번째 포지션, 슬롯 i 입력에 대한 기울기 (d 개)
+    const float* input_grad(const Net& net, int b, int i) const { return &g_[(off_[size_t(b)] + size_t(i + 1)) * size_t(net.cfg.d)]; }
 
-    // 직전 forward 의 CLS 어텐션: 층·머리 평균. out[TOKEN_NB] (꺼진 토큰 0, CLS 자신은 뺀 비율)
-    void cls_attention(const Net& net, int b, float* out) const {
-        std::fill_n(out, TOKEN_NB, 0.0f);
-        float sum = 0;
+    // 직전 forward 의 CLS 어텐션: 층·머리 평균. 슬롯별 비율 (CLS 자신은 뺀다)
+    std::vector<double> cls_attention(const Net& net, int b) const {
+        const int N = rows_of(b);
+        std::vector<double> out(size_t(N - 1), 0.0);
+        double sum = 0;
         for (const Cache& c : c_)
             for (int h = 0; h < net.cfg.heads; ++h) {
-                const float* a = &c.att[(size_t(b) * net.cfg.heads + h) * N_ * N_];
-                for (int i = 1; i < N_; ++i) {
-                    out[toks_[size_t(i - 1)]] += a[i];
+                const float* a = &c.att[offA_[size_t(b)] * net.cfg.heads + size_t(h) * N * N];
+                for (int i = 1; i < N; ++i) {
+                    out[size_t(i - 1)] += a[i];
                     sum += a[i];
                 }
             }
-        for (int t = 0; t < TOKEN_NB && sum > 0; ++t) out[t] /= sum;
+        for (double& x : out) x /= std::max(sum, 1e-12);
+        return out;
     }
 
 private:
@@ -484,8 +502,9 @@ private:
         gemm(R, M, K, dy, M, wt_.data(), K, dx, K);
     }
 
-    int N_ = 0, B_ = 0;
-    std::vector<int> toks_;
+    int rows_of(int b) const { return int(off_[size_t(b) + 1] - off_[size_t(b)]); }
+    int B_ = 0;
+    std::vector<size_t> off_, offA_;  // 포지션별 시작 행 / 어텐션 행렬 시작 (머리 하나 기준)
     std::vector<float> x_, xf_, cls_, isf_, out_, kt_, g_, gc_, gc2_, t1_, t2_, wt_, xt_, da_;
     std::vector<Cache> c_;
 };

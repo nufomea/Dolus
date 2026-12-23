@@ -2172,22 +2172,43 @@ inline std::vector<TestCase> all_tests() {
             StateInfo a, b;
             Position p, q;
             DOLUS_CHECK(p.set(fen, a) && q.set(Position::flip_fen(fen), b));
-            zero::Features f, g, h;
-            zero::extract(zero::board_of(p), f);
-            zero::extract(zero::board_of(q), g);
-            zero::extract(zero::board_of(train::pack(p)), h);
-            DOLUS_CHECK(f.n == g.n && f.n == h.n && f.rule50 == h.rule50);
-            for (int t = 0; t < zero::TOK_STATE; ++t) {
-                std::set<int> x(f.idx + f.start[t], f.idx + f.start[t + 1]), y(g.idx + g.start[t], g.idx + g.start[t + 1]),
-                    z(h.idx + h.start[t], h.idx + h.start[t + 1]);
-                DOLUS_CHECK_MSG(x == y && x == z, fen + " " + zero::token_key(t));
+            for (int kind = 0; kind < zero::TOKEN_KIND_NB; ++kind) {
+                // 슬롯을 (편향, 특징 집합)의 모음으로 비교한다: 기물별은 순서가 달라도 같은 입력
+                auto bag = [&](const zero::Board& bd, bool mirror) {
+                    zero::Features f;
+                    zero::extract(bd, f, kind, (1u << zero::TOKEN_NB) - 1, mirror);
+                    std::multiset<std::pair<int, std::set<std::pair<int, int>>>> r;
+                    for (int s = 0; s < f.slots; ++s) {
+                        std::set<std::pair<int, int>> e;
+                        for (int k = f.start[s]; k < f.start[s + 1]; ++k)
+                            if (f.info[k] != zero::TOK_STATE || f.idx[k] > zero::SF_BLACK_TURN) e.insert({f.info[k], f.idx[k]});
+                        r.insert({f.bias[s], e});
+                    }
+                    return r;
+                };
+                const auto x = bag(zero::board_of(p), false);
+                DOLUS_CHECK_MSG(x == bag(zero::board_of(q), false) && x == bag(zero::board_of(train::pack(p)), false), fen);
+                if (p.castling_rights()) continue;
+                // 좌우 반전 = 실제로 파일을 뒤집은 보드
+                zero::Board m = zero::board_of(p), o = m;
+                auto flip = [](Bitboard b2) {
+                    Bitboard r2 = 0;
+                    while (b2) r2 |= square_bb(Square(pop_lsb(b2) ^ 7));
+                    return r2;
+                };
+                for (Bitboard& t2 : m.type) t2 = flip(t2);
+                for (Bitboard& t2 : m.color) t2 = flip(t2);
+                if (m.ep != SQ_NONE) m.ep = Square(m.ep ^ 7);
+                DOLUS_CHECK_MSG(bag(o, true) == bag(m, false), fen + " mirror");
             }
         }
         return true;
     }});
 
     t.push_back({"zero", "ViT 역전파 = 수치 미분, 배치 = 하나씩", [](std::string& msg) {
+        for (int kind = 0; kind < zero::TOKEN_KIND_NB; ++kind) {
         zero::NetConfig c;
+        c.kind = kind;
         c.d = 24;
         c.layers = 2;
         c.heads = 3;
@@ -2202,7 +2223,7 @@ inline std::vector<TestCase> all_tests() {
             Position p;
             p.set(fen, si);
             f.emplace_back();
-            zero::extract(zero::board_of(p), f.back());
+            zero::extract(zero::board_of(p), f.back(), c.kind, c.tokens);
         }
         std::vector<const zero::Features*> ptr;
         for (const auto& x : f) ptr.push_back(&x);
@@ -2239,19 +2260,22 @@ inline std::vector<TestCase> all_tests() {
             nrm = std::sqrt(nrm);
             DOLUS_CHECK_MSG(nrm > 1e-7, std::to_string(lo));
             const std::vector<float> keep = net.w;
-            const double eps = 3e-3;
+            const double eps = 3e-4;  // 더 크면 ReLU 꺾임·곡률 오차가 보인다
             for (size_t i = lo; i < hi; ++i) net.w[i] = float(keep[i] + eps * grad[i] / nrm);
             want = loss();
             for (size_t i = lo; i < hi; ++i) net.w[i] = float(keep[i] - eps * grad[i] / nrm);
             want = (want - loss()) / (2 * eps);
             net.w = keep;
-            DOLUS_CHECK_MSG(std::abs(want - nrm) < 0.02 * nrm + 2e-4, std::to_string(lo) + " 수치 " + std::to_string(want) + " 역전파 " + std::to_string(nrm));
+            DOLUS_CHECK_MSG(std::abs(want - nrm) < 0.01 * nrm + 1e-3, std::to_string(lo) + " 수치 " + std::to_string(want) + " 역전파 " + std::to_string(nrm));
+        }
         }
         return true;
     }});
 
     t.push_back({"zero", "한 수 메이트 선택, 할인 목표값, 저장·재개", [](std::string& msg) {
         zero::ZeroConfig c;
+        for (const char* kind : zero::TOKEN_KIND_KEY) {
+        c.token_kind = kind;
         c.d_model = 16;
         c.layers = 1;
         c.heads = 2;
@@ -2293,6 +2317,7 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK(q.gen == 2 && q.net->w == r.net->w && zero::Net::load(q.net_path())->w == r.net->w);
         const int rc2 = std::system("rm -rf runs/.zerotest");
         (void)rc2;
+        }
         return true;
     }});
 

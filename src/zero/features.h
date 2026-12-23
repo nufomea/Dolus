@@ -1,12 +1,12 @@
 // ======================================================================
 // Dolus 4 (예비) — src/zero/features.h
 // ======================================================================
-// 책임: 포지션 → 23개 정보 토큰. 토큰 하나 = 정보 한 종류 (예: 아군 이동 가능 칸, 상대 잠재적 체크 칸).
+// 책임: 포지션 → 23종 정보 (예: 아군 이동 가능 칸, 상대 잠재적 체크 칸) → 토큰(정보별·기물별·칸별).
 //
 // 포함할 내용:
 //   - struct Board : 비트보드만 가진 가벼운 보드 (Position 또는 학습 샘플에서 만든다)
 //   - struct SidePlanes : 한쪽의 정보 10종 × 기물 6종 비트보드, compute_side()
-//   - struct Features : 토큰별 활성 특징 목록 (희소), extract()
+//   - enum TokenKind, struct Features : 슬롯(토큰)별 활성 특징 목록 (희소), extract()
 //   - is_mated() : 수를 둔 뒤의 보드에서 메이트 판정
 //
 // 정의 (docs/DOLUS4.md §2):
@@ -27,7 +27,7 @@ namespace dolus::zero {
 
 using namespace core;
 
-// ---------------------------------------------------------------- 토큰 정의
+// ---------------------------------------------------------------- 정보 정의 (정보별 토큰화에서는 정보 = 토큰)
 enum Info : int {
     I_PIECE, I_MOVE, I_ATTACK, I_CAPTURE, I_CHECK, I_MATE,
     I_POT_MOVE, I_POT_ATTACK, I_POT_CHECK, I_POT_MATE, INFO_NB
@@ -169,8 +169,15 @@ inline bool is_mated(const Board& b, Color def, Square ep = SQ_NONE) {
 }
 
 // ---------------------------------------------------------------- 한쪽의 정보 10종
+struct PieceInfo {  // 기물 하나의 정보
+    PieceType pt;
+    Square s;
+    Bitboard p[INFO_NB];
+};
 struct SidePlanes {
-    Bitboard p[INFO_NB][PIECE_TYPE_NB] = {};
+    Bitboard p[INFO_NB][PIECE_TYPE_NB] = {};  // 종류별 합집합
+    PieceInfo pc[64];                         // 기물별 (n 개)
+    int n = 0;
     Bitboard any(int info) const {
         Bitboard r = 0;
         for (int pt = PAWN; pt <= KING; ++pt) r |= p[info][pt];
@@ -179,6 +186,7 @@ struct SidePlanes {
 };
 
 inline void compute_side(const Board& b, Color us, SidePlanes& out) {
+    PieceInfo* cur = nullptr;
     const Color them = ~us;
     const Bitboard occ = b.occ(), own = b.color[us], opp = b.color[them];
     const Square k = lsb(b.pcs(us, KING)), ok = lsb(b.pcs(them, KING));
@@ -209,9 +217,9 @@ inline void compute_side(const Board& b, Color us, SidePlanes& out) {
                 x.remove(isEp ? to - up : to);
                 x.put(us, q, to);
                 if (direct || x.attackers(us, ok, x.occ())) {
-                    out.p[potential ? I_POT_CHECK : I_CHECK][pt] |= square_bb(to);
+                    cur->p[potential ? I_POT_CHECK : I_CHECK] |= square_bb(to);
                     const Square nep = pt == PAWN && int(to) - int(s) == 2 * up ? s + up : SQ_NONE;
-                    if (is_mated(x, them, nep)) out.p[potential ? I_POT_MATE : I_MATE][pt] |= square_bb(to);
+                    if (is_mated(x, them, nep)) cur->p[potential ? I_POT_MATE : I_MATE] |= square_bb(to);
                 }
             }
             if (!promo) break;
@@ -221,9 +229,11 @@ inline void compute_side(const Board& b, Color us, SidePlanes& out) {
     for (int pti = PAWN; pti <= KING; ++pti) {
         const PieceType pt = PieceType(pti);
         Bitboard ps = b.pcs(us, pt);
-        out.p[I_PIECE][pt] = ps;
         while (ps) {
             const Square s = pop_lsb(ps);
+            cur = &out.pc[out.n++];
+            *cur = PieceInfo{pt, s, {}};
+            cur->p[I_PIECE] = square_bb(s);
             const Bitboard line = (pinned & square_bb(s)) ? line_bb(k, s) : ~0ULL;
             Bitboard att, quiet, cap, potMove = 0, potAtt = 0, xray = 0;
             if (pt == PAWN) {
@@ -263,7 +273,7 @@ inline void compute_side(const Board& b, Color us, SidePlanes& out) {
                     }
                 }
             }
-            out.p[I_ATTACK][pt] |= att & ~own;
+            cur->p[I_ATTACK] |= att & ~own;
             cap &= ~square_bb(ok);
             // 핀 때문에 못 가는 칸
             potMove |= quiet & ~line;
@@ -277,10 +287,10 @@ inline void compute_side(const Board& b, Color us, SidePlanes& out) {
                 x.put(us, PAWN, ep);
                 if (!x.attackers(them, k, x.occ())) lc |= square_bb(ep);
             }
-            out.p[I_MOVE][pt] |= lq;
-            out.p[I_CAPTURE][pt] |= lc;
-            out.p[I_POT_MOVE][pt] |= potMove;
-            out.p[I_POT_ATTACK][pt] |= potAtt & ~square_bb(ok);
+            cur->p[I_MOVE] |= lq;
+            cur->p[I_CAPTURE] |= lc;
+            cur->p[I_POT_MOVE] |= potMove;
+            cur->p[I_POT_ATTACK] |= potAtt & ~square_bb(ok);
             for (Bitboard t = lq | lc; t;) check_after(pt, s, pop_lsb(t), SQ_NONE, false);
             for (Bitboard t = (potMove | potAtt) & ~square_bb(ok); t;) {
                 const Square to = pop_lsb(t);
@@ -291,18 +301,36 @@ inline void compute_side(const Board& b, Color us, SidePlanes& out) {
                 }
                 check_after(pt, s, to, obs, true);
             }
+            for (int i = 0; i < INFO_NB; ++i) out.p[i][pt] |= cur->p[i];
         }
     }
 }
 
 // ---------------------------------------------------------------- 희소 특징
+// 토큰화 방식: 트랜스포머에 들어가는 자리(슬롯)를 무엇으로 나눌까
+//   INFO   : 정보 종류마다 하나 (23개)
+//   PIECE  : 기물마다 하나 + 공통 하나 (캐슬링·앙파상·상태)
+//   SQUARE : 칸마다 하나 (64) + 공통 하나
+enum TokenKind : int { TK_INFO, TK_PIECE, TK_SQUARE, TOKEN_KIND_NB };
+inline const char* const TOKEN_KIND_KEY[TOKEN_KIND_NB] = {"info", "piece", "square"};
+constexpr int SLOT_MAX = 65;
+// 슬롯 편향 번호: 0 은 CLS. INFO: 1 + 정보. PIECE: 1 공통, 2 기물. SQUARE: 1 공통, 2 + 칸
+constexpr int slot_biases(int kind) { return kind == TK_INFO ? TOKEN_NB + 1 : kind == TK_PIECE ? 3 : 66; }
+// 정보 t 의 임베딩 행 수. SQUARE 는 칸이 슬롯 편향에 있으므로 기물 종류만
+constexpr int info_rows(int kind, int t) { return kind == TK_SQUARE && t < TOK_CASTLE ? 6 : token_feats(t); }
+
 struct Features {
     static constexpr int CAP = 1536;
-    uint16_t start[TOKEN_NB + 1] = {};
-    uint16_t idx[CAP];
-    float rule50 = 0;  // SF_RULE50 특징의 값 (나머지는 모두 1)
+    int slots = 0;
+    uint16_t start[SLOT_MAX + 1] = {};  // 슬롯 i 의 특징 = [start[i], start[i + 1])
+    uint8_t bias[SLOT_MAX];
+    int8_t piece[SLOT_MAX];   // PIECE: 기물 종류 (상대는 + 8), 공통 0. 해석용
+    int8_t square[SLOT_MAX];  // PIECE·SQUARE: 실제 칸 (공통 −1). 해석용
+    uint8_t info[CAP];        // 정보 종류 (0 ~ TOKEN_NB − 1)
+    uint16_t idx[CAP];        // 그 정보의 임베딩 행
+    float rule50 = 0;         // SF_RULE50 특징의 값 (나머지는 모두 1)
     int n = 0;
-    float value(int t, int i) const { return t == TOK_STATE && idx[i] == SF_RULE50 ? rule50 : 1.0f; }
+    float value(int i) const { return info[i] == TOK_STATE && idx[i] == SF_RULE50 ? rule50 : 1.0f; }
 };
 
 inline int feat_index(int pt, Square s, Color persp, bool mirror) {
@@ -319,50 +347,98 @@ inline bool castle_now(const Board& b, Color c, bool kingSide) {
     return true;
 }
 
-// 보드를 차례인 쪽에서 본 특징 목록으로. mirror: 좌우 반전 (캐슬링 권리가 없을 때만 쓸 것)
-inline void extract(const Board& b, Features& f, bool mirror = false) {
+// 보드를 차례인 쪽에서 본 특징 목록으로. infos: 켜진 정보 비트. mirror: 좌우 반전 (캐슬링 권리가 없을 때만 쓸 것)
+inline void extract(const Board& b, Features& f, int kind = TK_INFO, uint32_t infos = (1u << TOKEN_NB) - 1, bool mirror = false) {
     const Color us = b.stm;
-    f.n = 0;
-    auto add = [&](int i) {
-        if (f.n < Features::CAP) f.idx[f.n++] = uint16_t(i);
+    f.n = f.slots = 0;
+    auto open = [&](int bias, int piece = 0, int square = -1) {
+        f.bias[f.slots] = uint8_t(bias);
+        f.piece[f.slots] = int8_t(piece);
+        f.square[f.slots] = int8_t(square);
+        f.start[f.slots++] = uint16_t(f.n);
     };
-    for (int side = 0; side < 2; ++side) {
-        SidePlanes sp;
-        compute_side(b, side == 0 ? us : ~us, sp);
-        for (int i = 0; i < INFO_NB; ++i) {
-            f.start[side * INFO_NB + i] = uint16_t(f.n);
+    auto add = [&](int t, int i) {
+        if (f.n >= Features::CAP || !(infos >> t & 1)) return;
+        f.info[f.n] = uint8_t(t);
+        f.idx[f.n++] = uint16_t(i);
+    };
+    auto castle = [&]() {
+        if (b.castling)
+            for (int side = 0; side < 2; ++side)
+                for (int q = 0; q < 2; ++q) {
+                    const Color c = side == 0 ? us : ~us;
+                    if (b.castling & Position::castling_right(c, q == 0)) add(TOK_CASTLE, side * 4 + q);
+                    if (castle_now(b, c, q == 0)) add(TOK_CASTLE, side * 4 + 2 + q);
+                }
+    };
+    auto ep = [&]() {
+        if (b.ep != SQ_NONE) add(TOK_EP, file_of(b.ep) ^ (mirror ? 7 : 0));
+    };
+    f.rule50 = float(std::min(b.rule50, 100)) / 100.0f;
+    auto state = [&]() {
+        add(TOK_STATE, us == WHITE ? SF_WHITE_TURN : SF_BLACK_TURN);
+        add(TOK_STATE, SF_RULE50);
+        if (b.repeated) add(TOK_STATE, SF_REPEATED);
+        const Bitboard ch = b.attackers(~us, lsb(b.pcs(us, KING)), b.occ());
+        if (ch) add(TOK_STATE, SF_IN_CHECK);
+        if (more_than_one(ch)) add(TOK_STATE, SF_DOUBLE_CHECK);
+    };
+    if (kind != TK_INFO) {
+        open(1);
+        castle();
+        ep();
+        state();
+    }
+    SidePlanes sp[2];
+    compute_side(b, us, sp[0]);
+    compute_side(b, ~us, sp[1]);
+    if (kind == TK_INFO) {
+        for (int t = 0; t < TOK_CASTLE; ++t) {
+            if (!(infos >> t & 1)) continue;
+            open(1 + t);
             for (int pt = PAWN; pt <= KING; ++pt)
-                for (Bitboard t = sp.p[i][pt]; t;) add(feat_index(pt, pop_lsb(t), us, mirror));
+                for (Bitboard x = sp[t / INFO_NB].p[t % INFO_NB][pt]; x;) add(t, feat_index(pt, pop_lsb(x), us, mirror));
+        }
+        if (infos >> TOK_CASTLE & 1) { open(1 + TOK_CASTLE); castle(); }
+        if (infos >> TOK_EP & 1) { open(1 + TOK_EP); ep(); }
+        if (infos >> TOK_STATE & 1) { open(1 + TOK_STATE); state(); }
+    } else if (kind == TK_PIECE) {
+        for (int side = 0; side < 2; ++side)
+            for (int k = 0; k < sp[side].n && f.slots < SLOT_MAX; ++k) {
+                const PieceInfo& p = sp[side].pc[k];
+                open(2, p.pt + 8 * side, p.s);
+                for (int i = 0; i < INFO_NB; ++i)
+                    for (Bitboard x = p.p[i]; x;) add(side * INFO_NB + i, feat_index(p.pt, pop_lsb(x), us, mirror));
+            }
+    } else {
+        for (int q = 0; q < 64; ++q) {
+            const Square s = Square(q ^ (us == WHITE ? 0 : 56) ^ (mirror ? 7 : 0));
+            open(2 + q, 0, s);
+            for (int t = 0; t < TOK_CASTLE; ++t)
+                for (int pt = PAWN; pt <= KING; ++pt)
+                    if (sp[t / INFO_NB].p[t % INFO_NB][pt] & square_bb(s)) {
+                        if (t % INFO_NB == I_PIECE) f.piece[f.slots - 1] = int8_t(pt + 8 * (t / INFO_NB));
+                        add(t, pt - 1);
+                    }
         }
     }
-    f.start[TOK_CASTLE] = uint16_t(f.n);
-    if (b.castling)
-        for (int side = 0; side < 2; ++side)
-            for (int q = 0; q < 2; ++q) {
-                const Color c = side == 0 ? us : ~us;
-                if (b.castling & Position::castling_right(c, q == 0)) add(side * 4 + q);
-                if (castle_now(b, c, q == 0)) add(side * 4 + 2 + q);
-            }
-    f.start[TOK_EP] = uint16_t(f.n);
-    if (b.ep != SQ_NONE) add(file_of(b.ep) ^ (mirror ? 7 : 0));
-    f.start[TOK_STATE] = uint16_t(f.n);
-    add(us == WHITE ? SF_WHITE_TURN : SF_BLACK_TURN);
-    f.rule50 = float(std::min(b.rule50, 100)) / 100.0f;
-    add(SF_RULE50);
-    if (b.repeated) add(SF_REPEATED);
-    const Bitboard ch = b.attackers(~us, lsb(b.pcs(us, KING)), b.occ());
-    if (ch) add(SF_IN_CHECK);
-    if (more_than_one(ch)) add(SF_DOUBLE_CHECK);
-    f.start[TOKEN_NB] = uint16_t(f.n);
+    f.start[f.slots] = uint16_t(f.n);
 }
 
-// 특징 이름 (해석 출력용): "아군 룩 잠재적 이동 칸 e7"
-inline std::string feat_name(int t, int i, Color persp) {
-    static const char* pn[] = {"폰", "나이트", "비숍", "룩", "퀸", "킹"};
+inline const char* const PIECE_NAME[PIECE_TYPE_NB] = {"빈 칸", "폰", "나이트", "비숍", "룩", "퀸", "킹"};
+inline std::string sq_name(int s) { return std::string(1, char('a' + (s & 7))) + char('1' + (s >> 3)); }
+
+// 특징 이름 (해석 출력용): "아군 룩 a1 잠재적 이동 칸 e7". slot: 그 특징이 든 슬롯
+inline std::string feat_name(const Features& f, int kind, int slot, int k, Color persp) {
+    const int t = f.info[k], i = f.idx[k];
     if (t < TOK_CASTLE) {
-        const int s = (i & 63) ^ (persp == WHITE ? 0 : 56);
-        return std::string(t < INFO_NB ? "아군 " : "상대 ") + pn[i / 64] + " " + INFO_NAME[t % INFO_NB] + " "
-             + char('a' + (s & 7)) + char('1' + (s >> 3));
+        const std::string side = t < INFO_NB ? "아군 " : "상대 ";
+        const char* info = INFO_NAME[t % INFO_NB];
+        const bool bySquare = kind == TK_SQUARE;
+        const int s = bySquare ? f.square[slot] : (i & 63) ^ (persp == WHITE ? 0 : 56);
+        const std::string pn = PIECE_NAME[(bySquare ? i : i / 64) + 1];
+        const bool own = kind == TK_PIECE && t % INFO_NB != I_PIECE;
+        return side + pn + (own ? " " + sq_name(f.square[slot]) : "") + " " + info + " " + sq_name(s);
     }
     if (t == TOK_CASTLE)
         return std::string(i < 4 ? "아군 " : "상대 ") + ((i & 1) ? "퀸" : "킹") + "사이드 캐슬링 " + ((i & 2) ? "지금 가능" : "권리");

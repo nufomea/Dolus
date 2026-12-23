@@ -26,11 +26,11 @@ inline int zero_usage(std::ostream& out) {
            "  zero explain <망> [FEN]                토큰별·칸별로 무엇을 보고 판단했는지\n"
            "  zero stats <망> [포지션 수] [csv 파일] 여러 포지션 평균 중요도\n"
            "  zero tweak <망> <토큰> <배율> <새 망>  토큰의 가중치에 배율을 곱한 망 저장 (0 = 그 정보 제거)\n"
-           "  zero tokens                            토큰 목록과 키\n"
+           "  zero tokens                            정보 목록과 키\n"
            "  zero match <A> <B> [games N] [conc N] [seed N] [sprt elo0 elo1]\n"
            "       A, B = random | zero:<망.d4> | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드)\n"
            "  zero play <망> [white|black] [FEN]     대국 (why: 방금 둔 수 설명, undo, quit)\n"
-           "  zero bench [threads N]                 속도 측정 (무작위 망)\n"
+           "  zero bench [info|piece|square] [threads N]  속도 측정 (무작위 망)\n"
            "  <망> 은 .d4 파일 또는 실행 이름\n";
     return 1;
 }
@@ -117,9 +117,12 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         return 0;
     }
     if (c == "bench") {
-        auto net = std::make_shared<Net>();
+        NetConfig nc;
+        for (int k = 0; k < TOKEN_KIND_NB; ++k)
+            if (w.size() > 2 && w[2] == TOKEN_KIND_KEY[k]) nc.kind = k;
+        auto net = std::make_shared<Net>(nc);
         net->init(1);
-        out << "망 d128 층 4, 매개변수 " << net->w.size() << "개, " << util::SIMD_NAME << "\n";
+        out << "토큰 " << TOKEN_KIND_KEY[nc.kind] << ", 망 d128 층 4, 매개변수 " << net->w.size() << "개, " << util::SIMD_NAME << "\n";
         util::Rng rng(5);
         std::vector<train::PackedSample> s;
         Agent a(net);
@@ -139,7 +142,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         out << std::fixed << std::setprecision(3) << "평가 (쓰레드 1): 포지션당 " << ms / double(evals) << " ms, 한 수 " << ms / double(moves) << " ms\n";
         util::Stopwatch se;
         Features f;
-        for (int i = 0; i < 20000; ++i) extract(board_of(s[size_t(i) % s.size()]), f);
+        for (int i = 0; i < 20000; ++i) extract(board_of(s[size_t(i) % s.size()]), f, nc.kind);
         out << "특징 추출: " << double(se.elapsed_us()) / 20000 << " us\n";
         GradWorker gw;
         std::vector<float> grad;
@@ -221,7 +224,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         const int t = token_from_key(w[3]);
         double k = 0;
         if (t < 0 || !ZeroConfig::parse(w[4], k)) { out << "토큰 키(zero tokens)와 배율을 확인하세요\n"; return 1; }
-        for (size_t i = 0; i < size_t(token_feats(t)) * size_t(net->cfg.d); ++i) net->w[net->emb[t] + i] *= float(k);
+        for (size_t i = 0; i < size_t(info_rows(net->cfg.kind, t)) * size_t(net->cfg.d); ++i) net->w[net->emb[t] + i] *= float(k);
         if (!net->save(w[5])) { out << "저장 실패: " << w[5] << "\n"; return 1; }
         out << token_name(t) << " 가중치 × " << k << " → " << w[5] << "\n";
         return 0;

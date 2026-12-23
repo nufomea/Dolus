@@ -3,7 +3,7 @@
 // ======================================================================
 // 책임: 망이 어떤 정보를 중요하게 보는지 재는 통계 (포지션 하나, 여러 포지션 평균, 가중치 자체).
 //
-// 토큰별 지표 (docs/DOLUS4.md §5):
+// 정보별 지표 (docs/DOLUS4.md §5). 기물별·칸별 망에서는 슬롯(기물·칸)마다의 표도 함께 낸다:
 //   주목     CLS 토큰이 그 토큰에 준 어텐션 비율 (층·머리 평균). "보았다"는 뜻일 뿐 결과를 바꿨다는 뜻은 아니다
 //   제거     그 토큰의 가중치를 0 으로 했을 때 승률이 얼마나 달라지나 (원래 − 제거, %p). 가장 믿을 만한 지표
 //   2배      가중치를 2배로 했을 때 (2배 − 원래, %p)
@@ -28,8 +28,10 @@ struct TokenReport {
     double value = 0;  // 망 평가 (차례 기준 −1 ~ 1)
     std::array<double, TOKEN_NB> attention{}, removal{}, doubled{}, contrib{};
     std::array<int, TOKEN_NB> active{};  // 켜진 특징 수
-    struct Item { int token, feat; double contrib; };
-    std::vector<Item> items;  // 특징(칸)별 기여, 절댓값이 큰 순
+    struct Slot { int slot; double attention, removal, contrib; };
+    std::vector<Slot> slots;  // 기물별·칸별: 슬롯마다의 지표 (정보별 망에서는 비움)
+    struct Item { int slot, k; double contrib; };
+    std::vector<Item> items;  // 특징별 기여, 절댓값이 큰 순
 };
 
 class Explainer {
@@ -39,45 +41,54 @@ public:
     // 포지션 하나를 망이 평가한 값의 분해 (그 포지션의 차례인 쪽 기준)
     TokenReport position(const Board& b) {
         TokenReport r;
-        extract(b, f_);
-        const int B = 1 + 2 * TOKEN_NB;
+        const bool bySlot = net_->cfg.kind != TK_INFO;
+        extract(b, f_, net_->cfg.kind, net_->cfg.tokens);
+        const int S = bySlot ? f_.slots : 0, B = 1 + 2 * TOKEN_NB + S;
         std::vector<const Features*> p(size_t(B), &f_);
         std::vector<float> out(static_cast<size_t>(B)), sc(size_t(B) * TOKEN_NB, 1.0f);
+        std::vector<int> off(static_cast<size_t>(B), -1);
         for (int t = 0; t < TOKEN_NB; ++t) {
             sc[size_t(1 + t) * TOKEN_NB + t] = 0;
             sc[size_t(1 + TOKEN_NB + t) * TOKEN_NB + t] = 2;
         }
-        pass_.forward(*net_, p.data(), B, out.data(), sc.data());
+        for (int i = 0; i < S; ++i) off[size_t(1 + 2 * TOKEN_NB + i)] = i;
+        for (int lo = 0; lo < B; lo += 32)  // 칸별 망은 토큰이 많아 나눠 계산
+            pass_.forward(*net_, p.data() + lo, std::min(32, B - lo), out.data() + lo, &sc[size_t(lo) * TOKEN_NB], &off[size_t(lo)]);
         r.value = out[0];
-        float att[TOKEN_NB];
-        pass_.cls_attention(*net_, 0, att);
-        // 기울기: 원래 포지션만 다시 통과
+        // 어텐션과 기울기: 원래 포지션만 다시 통과
         float v1;
         pass_.forward(*net_, p.data(), 1, &v1);
+        const std::vector<double> att = pass_.cls_attention(*net_, 0);
         grad_.assign(net_->w.size(), 0.0f);
         const float one = 1;
-        pass_.backward(*net_, p.data(), &one, grad_.data(), &dTok_);
-        const int d = net_->cfg.d;
+        pass_.backward(*net_, p.data(), &one, grad_.data());
         for (int t = 0; t < TOKEN_NB; ++t) {
-            r.attention[size_t(t)] = att[t];
             r.removal[size_t(t)] = (out[0] - out[size_t(1 + t)]) * 50;
             r.doubled[size_t(t)] = (out[size_t(1 + TOKEN_NB + t)] - out[0]) * 50;
-            r.active[size_t(t)] = f_.start[t + 1] - f_.start[t];
-            if (!(net_->cfg.tokens >> t & 1)) continue;
-            for (int k = f_.start[t]; k < f_.start[t + 1]; ++k) {
-                const float* e = net_->w.data() + net_->emb[t] + size_t(f_.idx[k]) * d;
+        }
+        const int d = net_->cfg.d;
+        for (int i = 0; i < f_.slots; ++i) {
+            const float* g = pass_.input_grad(*net_, 0, i);
+            double sum = 0;
+            for (int k = f_.start[i]; k < f_.start[i + 1]; ++k) {
+                const float* e = net_->w.data() + net_->emb[f_.info[k]] + size_t(f_.idx[k]) * d;
                 double c = 0;
-                for (int i = 0; i < d; ++i) c += double(dTok_[size_t(t) * d + i]) * e[i];
-                c *= f_.value(t, k) * 50;
-                r.contrib[size_t(t)] += c;
-                r.items.push_back({t, f_.idx[k], c});
+                for (int x = 0; x < d; ++x) c += double(g[x]) * e[x];
+                c *= f_.value(k) * 50;
+                sum += c;
+                r.contrib[f_.info[k]] += c;
+                ++r.active[f_.info[k]];
+                r.items.push_back({i, k, c});
             }
+            if (bySlot) r.slots.push_back({i, att[size_t(i)], (out[0] - out[size_t(1 + 2 * TOKEN_NB + i)]) * 50.0, sum});
+            else r.attention[size_t(f_.bias[i] - 1)] = att[size_t(i)];
         }
         std::sort(r.items.begin(), r.items.end(), [](const auto& a, const auto& b2) { return std::abs(a.contrib) > std::abs(b2.contrib); });
         return r;
     }
+    const Features& features() const { return f_; }  // 직전 position() 의 특징
 
-    // 토큰 하나씩 없앴을 때의 최선수. base = 원래 최선수
+    // 정보 하나씩 없앴을 때의 최선수. base = 원래 최선수
     std::array<Move, TOKEN_NB> best_without(Position& pos, Move& base) {
         std::array<Move, TOKEN_NB> r{};
         base = MOVE_NONE;
@@ -102,7 +113,7 @@ private:
     Agent agent_;
     Pass pass_;
     Features f_;
-    std::vector<float> grad_, dTok_;
+    std::vector<float> grad_;
 };
 
 inline std::string pad(const std::string& s, int width) {  // 한글(3바이트)은 두 칸으로 세어 맞춘다
@@ -152,13 +163,27 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
         return s.str();
     };
     for (int t : ord)
-        out << "  " << pad(label(t), 28) << pad(num(100 * r.attention[size_t(t)], false) + "%", 9) << pad(num(-r.removal[size_t(t)], true), 9)
+        out << "  " << pad(label(t), 28) << pad(ex.net().cfg.kind == TK_INFO ? num(100 * r.attention[size_t(t)], false) + "%" : "-", 9) << pad(num(-r.removal[size_t(t)], true), 9)
             << pad(num(-r.doubled[size_t(t)], true), 9) << pad(num(-r.contrib[size_t(t)], true), 9) << pad(std::to_string(r.active[size_t(t)]), 9)
             << (alt[size_t(t)] == base ? "그대로" : game::to_san(pos, alt[size_t(t)])) << "\n";
-    out << "\n칸 단위로 크게 기여한 정보\n";
+    const Features& f = ex.features();
+    const int kind = ex.net().cfg.kind;
+    if (kind != TK_INFO) {
+        auto sl = r.slots;
+        std::stable_sort(sl.begin(), sl.end(), [](const auto& a, const auto& c) { return std::abs(a.removal) > std::abs(c.removal); });
+        out << "\n" << (kind == TK_PIECE ? "기물" : "칸") << "별 (제거 = 그 토큰의 정보를 모두 지웠을 때)\n  " << pad("토큰", 22) << pad("주목", 9) << pad("제거", 9) << "기여\n";
+        for (int i = 0; i < topItems && i < int(sl.size()); ++i) {
+            const int q = sl[size_t(i)].slot, pc = f.piece[q];
+            const std::string nm = f.square[q] < 0 ? "공통(상태·캐슬링)"
+                                 : (pc ? std::string(pc < 8 ? "상대 " : "나의 ") : "") + PIECE_NAME[pc & 7] + " " + sq_name(f.square[q]);
+            out << "  " << pad(nm, 22) << pad(num(100 * sl[size_t(i)].attention, false) + "%", 9) << pad(num(-sl[size_t(i)].removal, true), 9)
+                << num(-sl[size_t(i)].contrib, true) << "\n";
+        }
+    }
+    out << "\n크게 기여한 정보 하나하나\n";
     for (int i = 0; i < topItems && i < int(r.items.size()); ++i) {
         const auto& it = r.items[size_t(i)];
-        std::string n = feat_name(it.token, it.feat, b.stm);
+        std::string n = feat_name(f, kind, it.slot, it.k, b.stm);
         if (n.rfind("아군", 0) == 0) n = "상대" + n.substr(std::string("아군").size());
         else if (n.rfind("상대", 0) == 0) n = "나의" + n.substr(std::string("상대").size());
         out << "  " << num(-it.contrib, true) << "  " << n << "\n";
@@ -170,8 +195,11 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
 inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_t seed, int threads, const std::string& csv, std::ostream& out) {
     struct Sum {
         std::array<double, TOKEN_NB> att{}, rem{}, dbl{}, con{}, chg{}, act{};
+        // 기물별·칸별 망: 기물 종류마다 (공통 0, 아군 1~6, 상대 9~14, 빈 칸 8)
+        std::array<double, 16> sAtt{}, sRem{}, sCnt{};
         int n = 0;
         void add(const Sum& o) {
+            for (size_t k = 0; k < 16; ++k) { sAtt[k] += o.sAtt[k]; sRem[k] += o.sRem[k]; sCnt[k] += o.sCnt[k]; }
             for (size_t t = 0; t < TOKEN_NB; ++t) {
                 att[t] += o.att[t]; rem[t] += o.rem[t]; dbl[t] += o.dbl[t]; con[t] += o.con[t]; chg[t] += o.chg[t]; act[t] += o.act[t];
             }
@@ -196,6 +224,13 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
                 if (!pos.set(train::sample_fen(g[rng.uniform(g.size())]), si) || !has_legal_move(pos)) continue;
                 if (taken++ >= positions) break;
                 const TokenReport r = ex.position(board_of(pos));
+                for (const auto& q : r.slots) {
+                    const Features& f = ex.features();
+                    const size_t g = size_t(f.square[q.slot] < 0 ? 0 : f.piece[q.slot] ? f.piece[q.slot] : 8);
+                    s.sAtt[g] += q.attention;
+                    s.sRem[g] += std::abs(q.removal);
+                    ++s.sCnt[g];
+                }
                 Move base;
                 const auto alt = ex.best_without(pos, base);
                 for (size_t t = 0; t < TOKEN_NB; ++t) {
@@ -219,13 +254,13 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
     // 가중치 크기: 특징 임베딩 행의 평균 길이
     std::array<double, TOKEN_NB> norm{};
     for (int t = 0; t < TOKEN_NB; ++t) {
-        for (int f = 0; f < token_feats(t); ++f) {
+        for (int f = 0; f < info_rows(net->cfg.kind, t); ++f) {
             double q = 0;
             for (int i = 0; i < net->cfg.d; ++i) {
                 const double x = net->w[net->emb[t] + size_t(f) * size_t(net->cfg.d) + size_t(i)];
                 q += x * x;
             }
-            norm[size_t(t)] += std::sqrt(q) / token_feats(t);
+            norm[size_t(t)] += std::sqrt(q) / info_rows(net->cfg.kind, t);
         }
     }
     const double n = std::max(1, total.n);
@@ -248,10 +283,18 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
     for (int ti : ord) {
         const size_t t = size_t(ti);
         out << "  " << pad(token_name(ti), 28) << pad(num(100 * total.chg[t] / n, 1) + "%", 10) << pad(num(total.rem[t] / n, 2), 9)
-            << pad(num(total.dbl[t] / n, 2), 9) << pad(num(total.con[t] / n, 2), 9) << pad(num(100 * total.att[t] / n, 1) + "%", 9)
+            << pad(num(total.dbl[t] / n, 2), 9) << pad(num(total.con[t] / n, 2), 9) << pad(net->cfg.kind == TK_INFO ? num(100 * total.att[t] / n, 1) + "%" : "-", 9)
             << pad(num(total.act[t] / n, 1), 10) << num(norm[t], 3) << "\n";
         if (f) f << token_key(ti) << ',' << total.chg[t] / n << ',' << total.rem[t] / n << ',' << total.dbl[t] / n << ',' << total.con[t] / n << ','
                  << total.att[t] / n << ',' << total.act[t] / n << ',' << norm[t] << "\n";
+    }
+    if (net->cfg.kind == TK_INFO) return;
+    out << "\n토큰 종류별 (토큰 하나당 평균)\n  " << pad("토큰", 16) << pad("포지션당 수", 13) << pad("주목", 9) << "제거\n";
+    for (int g = 0; g < 16; ++g) {
+        const double c = total.sCnt[size_t(g)];
+        if (c == 0) continue;
+        const std::string nm = g == 0 ? "공통" : g == 8 ? "빈 칸" : std::string(g < 8 ? "아군 " : "상대 ") + PIECE_NAME[g & 7];
+        out << "  " << pad(nm, 16) << pad(num(c / n, 1), 13) << pad(num(100 * total.sAtt[size_t(g)] / c, 1) + "%", 9) << num(total.sRem[size_t(g)] / c, 2) << "\n";
     }
 }
 

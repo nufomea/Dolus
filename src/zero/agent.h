@@ -42,7 +42,7 @@ public:
     const Net& net() const { return *net_; }
     void set_net(std::shared_ptr<const Net> n) { net_ = std::move(n); }
 
-    // 모든 합법수의 점수. tokenScale: 토큰 배율 TOKEN_NB 개 (해석용, null = 1)
+    // 모든 합법수의 점수. tokenScale: 정보별 배율 TOKEN_NB 개 (해석용, null = 1)
     const std::vector<MoveScore>& evaluate(Position& pos, const float* tokenScale = nullptr) {
         MoveList<LEGAL> list(pos);
         ms_.clear();
@@ -55,7 +55,7 @@ public:
             pos.do_move(e.move, si);
             m.exact = terminal_after(pos, m.score);
             if (!m.exact) {
-                extract(board_of(pos), feats_[slot_.size()]);
+                extract(board_of(pos), feats_[slot_.size()], net_->cfg.kind, net_->cfg.tokens);
                 slot_.push_back(int(ms_.size()));
             }
             pos.undo_move(e.move);
