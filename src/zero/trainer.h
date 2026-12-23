@@ -34,7 +34,7 @@ struct ZeroConfig {
     // 자기대국
     int games_per_gen = 128, max_plies = 200, random_plies_min = 2, random_plies_max = 10;
     double start_mix = 0.5;
-    double temp = 0.10, temp_late = 0.03;  // 처음 temp_plies 수까지 temp, 그 뒤 temp_late (점수 −1 ~ 1 기준 온도)
+    double temp = 0.01, temp_late = 0.003;  // 처음 temp_plies 수까지 temp, 그 뒤 temp_late (점수 −1 ~ 1 기준 온도)
     int temp_plies = 20;
     // 보상
     double gamma = 0.995, lambda = 0.8;  // λ 비교: docs/DOLUS4.md §4
