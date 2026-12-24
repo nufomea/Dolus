@@ -104,16 +104,18 @@ inline float fast_exp(float x) {  // 상대 오차 약 1e-7·수 배, 자동 벡
 }
 
 // ---------------------------------------------------------------- 망
+constexpr int LOOPS_MAX = 32;
 struct NetConfig {
     int d = 128, layers = 4, heads = 4, mlp = 256;
     uint32_t tokens = (1u << TOKEN_NB) - 1;  // 켜진 정보 비트
     int kind = TK_INFO;                      // 토큰화 방식
+    int loops = 1;                           // 층 묶음 전체를 같은 가중치로 반복하는 횟수 (학습 때 값. 쓸 때는 바꿀 수 있다)
     bool operator==(const NetConfig& o) const {
-        return d == o.d && layers == o.layers && heads == o.heads && mlp == o.mlp && tokens == o.tokens && kind == o.kind;
+        return d == o.d && layers == o.layers && heads == o.heads && mlp == o.mlp && tokens == o.tokens && kind == o.kind && loops == o.loops;
     }
     bool valid() const {
         return d >= 16 && d <= 1024 && layers >= 1 && layers <= 24 && heads >= 1 && d % heads == 0 && mlp >= 16 && mlp <= 4096
-            && tokens && tokens < (1u << TOKEN_NB) && kind >= 0 && kind < TOKEN_KIND_NB;
+            && tokens && tokens < (1u << TOKEN_NB) && kind >= 0 && kind < TOKEN_KIND_NB && loops >= 1 && loops <= LOOPS_MAX;
     }
 };
 
@@ -159,7 +161,7 @@ public:
         std::fill(w.begin(), w.end(), 0.0f);
         for (int t = 0; t < TOKEN_NB; ++t) fill(emb[t], size_t(info_rows(cfg.kind, t)) * d, 0.05);
         fill(tokBias, size_t(slot_biases(cfg.kind)) * d, 0.1);
-        const double res = 1.0 / std::sqrt(2.0 * cfg.layers);  // 잔차 출력은 층 수만큼 작게
+        const double res = 1.0 / std::sqrt(2.0 * cfg.layers * cfg.loops);  // 잔차 출력은 통과하는 층 수만큼 작게
         for (const Layer& l : layer) {
             std::fill_n(w.begin() + long(l.ln1), d, 1.0f);
             std::fill_n(w.begin() + long(l.ln2), d, 1.0f);
@@ -175,13 +177,14 @@ public:
     // ---- 파일: "D4ZN" | 버전 | 구조 | 매개변수 | crc32
     void write(util::BinWriter& b) const {
         b.bytes("D4ZN", 4);
-        b.u32(2);  // 1: 정보 토큰만 (토큰화 방식 필드 없음)
+        b.u32(cfg.loops > 1 ? 3 : 2);  // 1: 정보 토큰만 (토큰화 방식 없음), 2: 반복 없음
         b.u32(uint32_t(cfg.d));
         b.u32(uint32_t(cfg.layers));
         b.u32(uint32_t(cfg.heads));
         b.u32(uint32_t(cfg.mlp));
         b.u32(cfg.tokens);
         b.u32(uint32_t(cfg.kind));
+        if (cfg.loops > 1) b.u32(uint32_t(cfg.loops));
         b.u64(w.size());
         b.f32_array(w.data(), w.size());
     }
@@ -193,7 +196,7 @@ public:
         char magic[4] = {};
         r.bytes(magic, 4);
         const uint32_t ver = r.u32();
-        if (!r.ok() || std::memcmp(magic, "D4ZN", 4) || ver < 1 || ver > 2) return fail("Dolus 4 망 파일이 아닙니다");
+        if (!r.ok() || std::memcmp(magic, "D4ZN", 4) || ver < 1 || ver > 3) return fail("Dolus 4 망 파일이 아닙니다");
         NetConfig c;
         c.d = int(r.u32());
         c.layers = int(r.u32());
@@ -201,6 +204,7 @@ public:
         c.mlp = int(r.u32());
         c.tokens = r.u32();
         if (ver >= 2) c.kind = int(r.u32());
+        if (ver >= 3) c.loops = int(r.u32());
         const uint64_t n = r.u64();
         if (!r.ok() || !c.valid()) return fail("망 구조 값이 잘못되었습니다");
         auto net = std::make_shared<Net>(c);
@@ -236,7 +240,9 @@ class Pass {
 public:
     // scale: 포지션마다 TOKEN_NB 개의 정보별 배율 (null = 모두 1). slotOff[b]: 특징을 지울 슬롯 (−1 = 없음). out[i] = 가치
     // 포지션마다 토큰 수가 달라도 채움 없이 이어 붙인다: b 번째 포지션의 행 = [off_[b], off_[b + 1])
-    void forward(const Net& net, const Features* const* f, int B, float* out, const float* scale = nullptr, const int* slotOff = nullptr) {
+    // loops: 층 묶음 반복 횟수 (0 = 망의 값). 반복마다 같은 머리로 답을 내며 out 은 마지막 답, loop_out(k) 는 k 번째 답
+    void forward(const Net& net, const Features* const* f, int B, float* out, const float* scale = nullptr, const int* slotOff = nullptr, int loops = 0) {
+        const int K = K_ = loops > 0 ? loops : net.cfg.loops;
         const int d = net.cfg.d, L = net.cfg.layers, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H;
         const float* w = net.w.data();
         off_.assign(1, 0);
@@ -253,8 +259,8 @@ public:
         const size_t AN = offA_.back() * H;
         const size_t RD = size_t(R) * d;
         fit(x_, RD);
-        fit(xf_, size_t(B) * d);
-        c_.resize(size_t(L));
+        fit(xf_, size_t(K) * B * d);
+        c_.resize(size_t(K) * L);
         for (Cache& c : c_) {
             fit(c.n1, RD);
             fit(c.is1, size_t(R));
@@ -283,8 +289,11 @@ public:
         }
         const float ds = 1.0f / std::sqrt(float(dh));
         fit(kt_, size_t(dh) * NM);
-        for (int l = 0; l < L; ++l) {
-            const Net::Layer& p = net.layer[size_t(l)];
+        fit(cls_, size_t(B) * d);
+        fit(isf_, size_t(K) * B);
+        out_.resize(size_t(K) * B);
+        for (int l = 0; l < K * L; ++l) {
+            const Net::Layer& p = net.layer[size_t(l % L)];
             Cache& c = c_[size_t(l)];
             norm(R, d, x_.data(), w + p.ln1, c.n1.data(), c.is1.data());
             rows(R, 3 * d, w + p.qkvB, c.qkv.data());
@@ -310,22 +319,16 @@ public:
             for (size_t i = 0; i < size_t(R) * m; ++i) c.h[i] = c.h[i] > 0 ? c.h[i] : 0.0f;
             add_rows(R, d, w + p.b2, x_.data());
             gemm(R, m, d, c.h.data(), m, w + p.w2, d, x_.data(), d);
+            if ((l + 1) % L == 0) head(net, l / L);
         }
-        fit(cls_, size_t(B) * d);
-        fit(isf_, size_t(B));
-        out_.resize(size_t(B));
-        for (int b = 0; b < B; ++b) std::memcpy(&cls_[size_t(b) * d], &x_[off_[size_t(b)] * d], size_t(d) * 4);
-        norm(B, d, cls_.data(), w + net.finLN, xf_.data(), isf_.data());
-        for (int b = 0; b < B; ++b) {
-            float s = w[net.headB];
-            for (int i = 0; i < d; ++i) s += xf_[size_t(b) * d + i] * w[net.headW + i];
-            out[b] = out_[size_t(b)] = std::tanh(s);
-        }
+        std::copy_n(&out_[size_t(K - 1) * B], B, out);
     }
+    const float* loop_out(int k) const { return &out_[size_t(k) * B_]; }
 
     // 직전 forward 의 역전파. dOut[b] = ∂손실/∂v_b, grad(매개변수 크기)에 더한다.
+    // allLoops: dOut 이 반복마다의 기울기 (반복 k 의 포지션 b = dOut[k * B + b]). 아니면 마지막 답만
     // 끝난 뒤 input_grad(b, 슬롯) 으로 ∂손실/∂(토큰 입력 행) 을 볼 수 있다 (해석용)
-    void backward(const Net& net, const Features* const* f, const float* dOut, float* grad) {
+    void backward(const Net& net, const Features* const* f, const float* dOut, float* grad, bool allLoops = false) {
         const int d = net.cfg.d, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H, B = B_, R = int(off_.back());
         int NM = 0;
         for (int b = 0; b < B; ++b) NM = std::max(NM, rows_of(b));
@@ -337,24 +340,13 @@ public:
         fit(t2_, size_t(R) * std::max(3 * d, m));
         fit(wt_, std::max(size_t(d) * std::max(3 * d, m), size_t(NM) * NM));
         fit(xt_, size_t(R) * std::max(d, m));
-        // 머리
-        fit(gc_, size_t(B) * d);
-        for (int b = 0; b < B; ++b) {
-            const float ds = dOut[b] * (1.0f - out_[size_t(b)] * out_[size_t(b)]);
-            grad[net.headB] += ds;
-            axpy(d, ds, &xf_[size_t(b) * d], grad + net.headW);
-            for (int i = 0; i < d; ++i) gc_[size_t(b) * d + i] = ds * w[net.headW + i];
-        }
-        fit(gc2_, size_t(B) * d);
-        std::fill_n(gc2_.begin(), size_t(B) * d, 0.0f);
-        norm_back(B, d, xf_.data(), isf_.data(), w + net.finLN, grad + net.finLN, gc_.data(), gc2_.data());
-        for (int b = 0; b < B; ++b) std::memcpy(&g_[off_[size_t(b)] * d], &gc2_[size_t(b) * d], size_t(d) * 4);
-
         fit(kt_, size_t(dh) * NM);
         std::vector<float>& da = da_;
         fit(da, size_t(NM) * NM);
-        for (int l = net.cfg.layers - 1; l >= 0; --l) {
-            const Net::Layer& p = net.layer[size_t(l)];
+        const int L = net.cfg.layers;
+        for (int l = K_ * L - 1; l >= 0; --l) {
+            if ((l + 1) % L == 0 && (allLoops || l == K_ * L - 1)) head_back(net, l / L, allLoops ? dOut + size_t(l / L) * B : dOut, grad);
+            const Net::Layer& p = net.layer[size_t(l % L)];
             Cache& c = c_[size_t(l)];
             // MLP: x += relu(n2·W1 + b1)·W2 + b2
             linear_back(R, m, d, c.h.data(), w + p.w2, grad + p.w2, grad + p.b2, g_.data(), t1_.data());
@@ -429,6 +421,35 @@ private:
     struct Cache {
         std::vector<float> n1, is1, qkv, att, z, n2, is2, h;
     };
+    // 반복 k 가 끝난 CLS 행 → 가치
+    void head(const Net& net, int k) {
+        const int d = net.cfg.d, B = B_;
+        const float* w = net.w.data();
+        float* xf = &xf_[size_t(k) * B * d];
+        for (int b = 0; b < B; ++b) std::memcpy(&cls_[size_t(b) * d], &x_[off_[size_t(b)] * d], size_t(d) * 4);
+        norm(B, d, cls_.data(), w + net.finLN, xf, &isf_[size_t(k) * B]);
+        for (int b = 0; b < B; ++b) {
+            float s = w[net.headB];
+            for (int i = 0; i < d; ++i) s += xf[size_t(b) * d + i] * w[net.headW + i];
+            out_[size_t(k) * B + b] = std::tanh(s);
+        }
+    }
+    // 반복 k 의 답에 대한 기울기를 그 시점의 CLS 행에 더한다
+    void head_back(const Net& net, int k, const float* dOut, float* grad) {
+        const int d = net.cfg.d, B = B_;
+        const float *w = net.w.data(), *xf = &xf_[size_t(k) * B * d], *o = &out_[size_t(k) * B];
+        fit(gc_, size_t(B) * d);
+        for (int b = 0; b < B; ++b) {
+            const float ds = dOut[b] * (1.0f - o[b] * o[b]);
+            grad[net.headB] += ds;
+            axpy(d, ds, xf + size_t(b) * d, grad + net.headW);
+            for (int i = 0; i < d; ++i) gc_[size_t(b) * d + i] = ds * w[net.headW + i];
+        }
+        fit(gc2_, size_t(B) * d);
+        std::fill_n(gc2_.begin(), size_t(B) * d, 0.0f);
+        norm_back(B, d, xf, &isf_[size_t(k) * B], w + net.finLN, grad + net.finLN, gc_.data(), gc2_.data());
+        for (int b = 0; b < B; ++b) axpy(d, 1.0f, &gc2_[size_t(b) * d], &g_[off_[size_t(b)] * d]);
+    }
     static void fit(std::vector<float>& v, size_t n) {
         if (v.size() < n) v.resize(n);
     }
@@ -503,7 +524,7 @@ private:
     }
 
     int rows_of(int b) const { return int(off_[size_t(b) + 1] - off_[size_t(b)]); }
-    int B_ = 0;
+    int B_ = 0, K_ = 1;
     std::vector<size_t> off_, offA_;  // 포지션별 시작 행 / 어텐션 행렬 시작 (머리 하나 기준)
     std::vector<float> x_, xf_, cls_, isf_, out_, kt_, g_, gc_, gc2_, t1_, t2_, wt_, xt_, da_;
     std::vector<Cache> c_;

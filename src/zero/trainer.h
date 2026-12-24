@@ -29,6 +29,7 @@ namespace dolus::zero {
 struct ZeroConfig {
     // 망
     int d_model = 128, layers = 4, heads = 4, mlp = 256;
+    int loops = 1;  // 층 묶음을 같은 가중치로 반복하는 횟수. 2 이상이면 반복마다의 답을 모두 학습
     std::string token_kind = "info";  // 토큰화 방식: info | piece | square
     std::string tokens_off;  // 끌 정보 키를 쉼표로 (예: us_pmate,them_pmate)
     // 자기대국
@@ -49,7 +50,7 @@ struct ZeroConfig {
 
     template <class F>
     void each(F&& f) {
-        f("d_model", d_model); f("layers", layers); f("heads", heads); f("mlp", mlp); f("token_kind", token_kind); f("tokens_off", tokens_off);
+        f("d_model", d_model); f("layers", layers); f("heads", heads); f("mlp", mlp); f("loops", loops); f("token_kind", token_kind); f("tokens_off", tokens_off);
         f("games_per_gen", games_per_gen); f("max_plies", max_plies);
         f("random_plies_min", random_plies_min); f("random_plies_max", random_plies_max);
         f("start_mix", start_mix); f("temp", temp); f("temp_late", temp_late); f("temp_plies", temp_plies);
@@ -66,7 +67,7 @@ struct ZeroConfig {
     }
     static bool parse(const std::string& s, std::string& v) { v = s; return true; }
     static bool structural(const std::string& k) {
-        return k == "d_model" || k == "layers" || k == "heads" || k == "mlp" || k == "token_kind" || k == "tokens_off";
+        return k == "d_model" || k == "layers" || k == "heads" || k == "mlp" || k == "loops" || k == "token_kind" || k == "tokens_off";
     }
     bool set(const std::string& key, const std::string& val) {
         bool ok = false;
@@ -92,7 +93,7 @@ struct ZeroConfig {
         auto bad = [&](const char* m) { if (why) *why = m; return false; };
         NetConfig n;
         if (!net_config(n)) return bad("token_kind 는 info|piece|square, tokens_off 는 zero tokens 의 키만 (모두 끌 수는 없음)");
-        if (!n.valid()) return bad("망 구조 값이 범위를 벗어났습니다 (d_model 은 heads 의 배수, 16~1024)");
+        if (!n.valid()) return bad("망 구조 값이 범위를 벗어났습니다 (d_model 은 heads 의 배수, 16~1024, loops 1~32)");
         if (games_per_gen < 1 || max_plies < 10 || random_plies_min < 0 || random_plies_max < random_plies_min) return bad("자기대국 값 오류");
         if (start_mix < 0 || start_mix > 1 || temp < 0 || temp_late < 0) return bad("start_mix 는 0~1, temp 는 0 이상");
         if (gamma <= 0 || gamma > 1 || lambda < 0 || lambda > 1) return bad("gamma 는 0~1, lambda 는 0~1");
@@ -105,6 +106,7 @@ struct ZeroConfig {
         n.layers = layers;
         n.heads = heads;
         n.mlp = mlp;
+        n.loops = loops;
         n.kind = -1;
         for (int k = 0; k < TOKEN_KIND_NB; ++k)
             if (token_kind == TOKEN_KIND_KEY[k]) n.kind = k;
@@ -274,7 +276,8 @@ public:
             for (int lo = B * k / T, hi = B * (k + 1) / T; lo < hi; lo += CH) {
                 const int n = std::min(CH, hi - lo);
                 const Features* p[CH];
-                float out[CH], dout[CH];
+                float out[CH], dout[CH * LOOPS_MAX];
+                const int K = net.cfg.loops;
                 for (int i = 0; i < n; ++i) {
                     extract(board_of(*batch[size_t(lo + i)]), w.f[size_t(i)], net.cfg.kind, net.cfg.tokens, flip[size_t(lo + i)] != 0);
                     p[i] = &w.f[size_t(i)];
@@ -283,9 +286,10 @@ public:
                 for (int i = 0; i < n; ++i) {
                     const float e = out[i] - float(batch[size_t(lo + i)]->search_score) / 32000.0f;
                     w.loss += double(e) * e;
-                    dout[i] = 2 * e / float(B);
+                    // 반복마다의 답을 같은 비중으로 목표에 맞춘다 (손실 표시는 마지막 답)
+                    for (int k2 = 0; k2 < K; ++k2) dout[k2 * n + i] = 2 * (w.pass.loop_out(k2)[i] - out[i] + e) / float(B * K);
                 }
-                w.pass.backward(net, p, dout, w.g.data());
+                w.pass.backward(net, p, dout, w.g.data(), true);
             }
         };
         for (int k = 1; k < T; ++k) th.emplace_back(job, k);
@@ -476,7 +480,7 @@ public:
     void status(std::ostream& out) const {
         out << dir_ << ": 세대 " << gen << " / " << cfg.max_gens << ", 게임 " << games_ << ", 포지션 " << samples_ << ", 버퍼 " << buf_.size()
             << ", 학습 시간 " << std::fixed << std::setprecision(1) << seconds_ / 3600 << "시간\n  망 d" << net->cfg.d << " 층 " << net->cfg.layers << " 머리 "
-            << net->cfg.heads << " mlp " << net->cfg.mlp << ", 매개변수 " << net->w.size() << "개, 토큰 "
+            << net->cfg.heads << " mlp " << net->cfg.mlp << " 반복 " << net->cfg.loops << ", 매개변수 " << net->w.size() << "개, 토큰 "
             << TOKEN_KIND_KEY[net->cfg.kind] << ", 정보 " << __builtin_popcount(net->cfg.tokens) << "종\n";
     }
 

@@ -6,7 +6,7 @@
 //
 // 포함할 내용:
 //   - struct MoveScore { Move move; float score; bool exact; }   score = 두는 쪽 기준 가치 (−1 ~ 1)
-//   - struct Lookahead : 몇 수 앞을 볼지 ("망@2", "망@2t200" 표기)
+//   - struct Lookahead : 몇 수 앞을 볼지 ("망@2", "망@2t200" 표기), 층 반복 횟수 ("망@1x4")
 //   - class Agent { evaluate(pos), choose(pos, rng, temperature), choose2(pos, 시간 제한), decide(pos, Lookahead) }
 //
 // 끝난 포지션은 망을 쓰지 않는다: 체크메이트 +1, 스테일메이트·50수·3회 동형·기물 불충분 0.
@@ -44,19 +44,26 @@ inline bool terminal_after(const Position& after, float& score) {
 struct Lookahead {
     int plies = 1;    // 1 또는 2
     int time_ms = 0;  // plies 2 의 수당 제한 (0 = 끝까지)
-    // "이름@1", "이름@2", "이름@2t200" 의 뒤쪽을 떼어 읽는다. 표기가 틀리면 false
+    int loops = 0;    // 층 묶음 반복 횟수 (0 = 망을 학습한 값)
+    // "이름@<1|2>[x<반복>][t<ms>]" 의 뒤쪽을 떼어 읽는다 (예: @1x4, @2, @2x3t200). 표기가 틀리면 false
     static bool split(std::string& s, Lookahead& l) {
         l = Lookahead();
         const size_t at = s.rfind('@');
         if (at == std::string::npos) return true;
         const std::string v = s.substr(at + 1);
         s.resize(at);
-        if (v == "1") return true;
-        l.plies = 2;
-        if (v == "2") return true;
-        if (v.size() < 3 || v.size() > 8 || v.compare(0, 2, "2t") || v.find_first_not_of("0123456789", 2) != std::string::npos) return false;
-        l.time_ms = std::stoi(v.substr(2));
-        return l.time_ms > 0;
+        if (v[0] != '1' && v[0] != '2') return false;
+        l.plies = v[0] - '0';
+        size_t i = 1;
+        auto num = [&](char key, int& out) {  // key 뒤의 1~6자리 양수. key 가 없으면 그대로
+            if (i >= v.size() || v[i] != key) return true;
+            const size_t b = ++i;
+            while (i < v.size() && v[i] >= '0' && v[i] <= '9') ++i;
+            if (i == b || i - b > 6) return false;
+            out = std::stoi(v.substr(b, i - b));
+            return out > 0;
+        };
+        return num('x', l.loops) && num('t', l.time_ms) && i == v.size() && l.loops <= LOOPS_MAX && (l.plies == 2 || !l.time_ms);
     }
 };
 
@@ -151,6 +158,7 @@ public:
         return b;
     }
     int decide(Position& pos, const Lookahead& l, float* best = nullptr) {
+        loops_ = l.loops;
         return l.plies == 2 ? choose2(pos, l.time_ms, best) : choose(pos, nullptr, 0, best);
     }
 
@@ -190,7 +198,7 @@ private:
             ptr_.resize(n);
             val_.resize(n);
             for (size_t k = 0; k < n; ++k) ptr_[k] = &feats_[k];
-            pass_.forward(*net_, ptr_.data(), int(n), val_.data());  // 내 차례 = 내 기준 값
+            pass_.forward(*net_, ptr_.data(), int(n), val_.data(), nullptr, nullptr, loops_);  // 내 차례 = 내 기준 값
             for (size_t k = 0; k < n; ++k)
                 if (val_[k] < low) {
                     low = val_[k];
@@ -212,7 +220,7 @@ private:
             for (int i = 0; i < B; ++i) std::copy_n(tokenScale, TOKEN_NB, &sc_[size_t(i) * TOKEN_NB]);
             sc = sc_.data();
         }
-        pass_.forward(*net_, ptr_.data(), B, val_.data(), sc);
+        pass_.forward(*net_, ptr_.data(), B, val_.data(), sc, nullptr, loops_);
         for (int i = 0; i < B; ++i) ms_[size_t(slot_[size_t(i)])].score = -val_[size_t(i)];  // 망은 상대(차례) 기준
     }
 
@@ -227,6 +235,7 @@ private:
     std::vector<int> order_;
     std::vector<std::pair<int, Move>> rep_;
     Move rmv_[16];
+    int loops_ = 0;
 };
 
 }  // namespace dolus::zero

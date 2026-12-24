@@ -2206,9 +2206,11 @@ inline std::vector<TestCase> all_tests() {
     }});
 
     t.push_back({"zero", "ViT 역전파 = 수치 미분, 배치 = 하나씩", [](std::string& msg) {
-        for (int kind = 0; kind < zero::TOKEN_KIND_NB; ++kind) {
+        for (int kase = 0; kase <= zero::TOKEN_KIND_NB; ++kase) {  // 마지막은 층 반복 (모든 답의 역전파)
+        const int kind = kase == zero::TOKEN_KIND_NB ? int(zero::TK_PIECE) : kase;
         zero::NetConfig c;
         c.kind = kind;
+        c.loops = kase == zero::TOKEN_KIND_NB ? 3 : 1;
         c.d = 24;
         c.layers = 2;
         c.heads = 3;
@@ -2234,12 +2236,16 @@ inline std::vector<TestCase> all_tests() {
         auto loss = [&]() {
             ps.forward(net, ptr.data(), B, o.data());
             double s = 0;
-            for (int i = 0; i < B; ++i) s += double(co[i]) * o[size_t(i)];
+            for (int k = 0; k < c.loops; ++k)
+                for (int i = 0; i < B; ++i) s += double(co[i]) * (k + 1) * ps.loop_out(k)[i];
             return s;
         };
         loss();
         const std::vector<float> all = o;
-        ps.backward(net, ptr.data(), co, grad.data());
+        std::vector<float> dk;
+        for (int k = 0; k < c.loops; ++k)
+            for (int i = 0; i < B; ++i) dk.push_back(co[i] * float(k + 1));
+        ps.backward(net, ptr.data(), dk.data(), grad.data(), true);
         for (int i = 0; i < B; ++i) {
             float v;
             ps.forward(net, &ptr[size_t(i)], 1, &v);
@@ -2322,8 +2328,12 @@ inline std::vector<TestCase> all_tests() {
         zero::Lookahead l;
         std::string s = "a@b.d4@2t150";
         DOLUS_CHECK(zero::Lookahead::split(s, l) && s == "a@b.d4" && l.plies == 2 && l.time_ms == 150);
-        s = "x.d4@3";
-        DOLUS_CHECK(!zero::Lookahead::split(s, l));
+        s = "x.d4@1x4";
+        DOLUS_CHECK(zero::Lookahead::split(s, l) && l.plies == 1 && l.loops == 4);
+        for (const char* bad : {"x.d4@3", "x.d4@", "x.d4@2t", "x.d4@1t50", "x.d4@2x0", "x.d4@2x99", "x.d4@2z"}) {
+            s = bad;
+            DOLUS_CHECK_MSG(!zero::Lookahead::split(s, l), bad);
+        }
         return true;
     }});
 

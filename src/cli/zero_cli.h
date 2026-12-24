@@ -29,7 +29,7 @@ inline int zero_usage(std::ostream& out) {
            "  zero tokens                            정보 목록과 키\n"
            "  zero match <A> <B> [games N] [conc N] [seed N] [sprt elo0 elo1]\n"
            "       A, B = random | zero:<망.d4>[@2 | @2t200] | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드)\n"
-           "       zero 의 @2 = 두 수 앞보기, @2t200 = 두 수 앞보기를 수당 200 ms 까지\n"
+           "       zero 의 @2 = 두 수 앞보기, @2t200 = 두 수 앞보기를 수당 200 ms 까지, @1x4 = 층을 4번 반복 (loops 로 학습한 망)\n"
            "  zero play <망>[@2] [white|black] [FEN] 대국 (why: 방금 둔 수 설명, undo, quit)\n"
            "  zero bench [info|piece|square] [threads N]  속도 측정 (무작위 망)\n"
            "  <망> 은 .d4 파일 또는 실행 이름\n";
@@ -222,7 +222,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
     if (c != "eval" && c != "explain" && c != "stats" && c != "tweak" && c != "play") return zero_usage(out);
     std::string name = w[2];
     Lookahead look;
-    if (c == "play" && !Lookahead::split(name, look)) { out << "앞보기는 @1, @2, @2t<ms>\n"; return 1; }
+    if (c == "play" && !Lookahead::split(name, look)) { out << "앞보기는 @<1|2>[x<반복>][t<ms>], t 는 @2 에만\n"; return 1; }
     auto net = load_zero_net(name, out);
     if (!net) return 1;
     if (c == "tweak") {

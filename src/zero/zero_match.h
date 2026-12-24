@@ -3,7 +3,7 @@
 // ======================================================================
 // 책임: Dolus 4 망과 다른 선수(무작위, Dolus 3)의 대국.
 //
-// 선수 표기: random | zero:<망.d4>[@2 | @2t<수당 ms>] | hce<제한> | nnue:<망.nnue><제한>
+// 선수 표기: random | zero:<망.d4>[@<1|2>[x<반복>][t<수당 ms>]] | hce<제한> | nnue:<망.nnue><제한>
 //   zero 는 보통 한 수 앞만 본다. @2 = 두 수 앞, @2t200 = 두 수 앞을 수당 200 ms 까지
 //   제한: @d<깊이> | @t<수당 ms> | @n<노드>   (예: hce@d1, nnue:nets/dolus.nnue@t1500). 없으면 @d1
 //   주의: Dolus 3 은 깊이 1 이어도 정지 탐색(QS)과 체크 연장을 하므로 "한 수 앞만"보다 더 본다.
@@ -41,7 +41,7 @@ inline bool parse_player(const std::string& s, PlayerSpec& p, std::string* err) 
         p.kind = PlayerSpec::ZERO;
         std::string f = s.substr(5);
         if (!Lookahead::split(f, p.look)) {
-            if (err) *err = "앞보기는 @1, @2, @2t<ms>: " + s;
+            if (err) *err = "앞보기는 @<1|2>[x<반복>][t<ms>], t 는 @2 에만: " + s;
             return false;
         }
         p.net = Net::load(f, err);
