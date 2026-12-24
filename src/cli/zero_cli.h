@@ -28,8 +28,9 @@ inline int zero_usage(std::ostream& out) {
            "  zero tweak <망> <토큰> <배율> <새 망>  토큰의 가중치에 배율을 곱한 망 저장 (0 = 그 정보 제거)\n"
            "  zero tokens                            정보 목록과 키\n"
            "  zero match <A> <B> [games N] [conc N] [seed N] [sprt elo0 elo1]\n"
-           "       A, B = random | zero:<망.d4> | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드)\n"
-           "  zero play <망> [white|black] [FEN]     대국 (why: 방금 둔 수 설명, undo, quit)\n"
+           "       A, B = random | zero:<망.d4>[@2 | @2t200] | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드)\n"
+           "       zero 의 @2 = 두 수 앞보기, @2t200 = 두 수 앞보기를 수당 200 ms 까지\n"
+           "  zero play <망>[@2] [white|black] [FEN] 대국 (why: 방금 둔 수 설명, undo, quit)\n"
            "  zero bench [info|piece|square] [threads N]  속도 측정 (무작위 망)\n"
            "  <망> 은 .d4 파일 또는 실행 이름\n";
     return 1;
@@ -61,7 +62,7 @@ inline bool apply_pairs(const std::vector<std::string>& w, size_t i, zero::ZeroC
     return true;
 }
 
-inline void zero_play(std::shared_ptr<zero::Net> net, Color human, const std::string& fen, std::ostream& out) {
+inline void zero_play(std::shared_ptr<zero::Net> net, const zero::Lookahead& look, Color human, const std::string& fen, std::ostream& out) {
     zero::Explainer ex(net);
     game::Game g;
     std::string err;
@@ -70,7 +71,7 @@ inline void zero_play(std::shared_ptr<zero::Net> net, Color human, const std::st
     std::string line;
     while (true) {
         if (!g.over() && g.pos().side_to_move() != human) {
-            const int i = ex.agent().choose(g.pos());
+            const int i = ex.agent().decide(g.pos(), look);
             const zero::MoveScore m = ex.agent().scores()[size_t(i)];
             const std::string san = game::to_san(g.pos(), m.move);
             g.play(m.move);
@@ -208,16 +209,21 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
               << s.elo() << std::noshowpos << " ± " << s.elo_error95();
             return o.str();
         };
+        double ms[2] = {0, 0};
+        m.ms_per_move = ms;
         const game::SprtState s = run_zero_match(m, [&](const game::SprtState& x) {
             if (x.games() % 20 == 0) out << "  " << line(x) << "\n" << std::flush;
         });
         out << w[2] << " 대 " << w[3] << "\n결과: " << line(s);
         if (m.sprt) out << "  LLR " << s.llr() << (s.decide() > 0 ? " → H1 채택" : s.decide() < 0 ? " → H0 채택" : " → 판정 없음");
-        out << "\n";
+        out << std::fixed << std::setprecision(1) << "  수당 " << ms[0] << " / " << ms[1] << " ms\n";
         return 0;
     }
     if (c != "eval" && c != "explain" && c != "stats" && c != "tweak" && c != "play") return zero_usage(out);
-    auto net = load_zero_net(w[2], out);
+    std::string name = w[2];
+    Lookahead look;
+    if (c == "play" && !Lookahead::split(name, look)) { out << "앞보기는 @1, @2, @2t<ms>\n"; return 1; }
+    auto net = load_zero_net(name, out);
     if (!net) return 1;
     if (c == "tweak") {
         if (w.size() < 6) return zero_usage(out);
@@ -237,7 +243,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
     }
     if (c == "play") {
         const bool side = w.size() > 3 && (w[3] == "white" || w[3] == "black");
-        zero_play(net, side && w[3] == "black" ? BLACK : WHITE, join_from(w, side ? 4 : 3), out);
+        zero_play(net, look, side && w[3] == "black" ? BLACK : WHITE, join_from(w, side ? 4 : 3), out);
         return 0;
     }
     Position pos;

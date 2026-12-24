@@ -2272,6 +2272,61 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"zero", "두 수 앞보기 = 모든 응수를 다 본 값", [](std::string& msg) {
+        zero::NetConfig c;
+        c.d = 16;
+        c.layers = 1;
+        c.heads = 2;
+        c.mlp = 16;
+        c.kind = zero::TK_PIECE;
+        auto net = std::make_shared<zero::Net>(c);
+        net->init(5);
+        zero::Agent a(net), one(net);
+        util::Rng rng(9);
+        for (int n = 0; n < 60; ++n) {
+            Position p;
+            StateInfo s0, s1;
+            game::generate_random_position(rng, game::RandomPosConfig(), p, s0);
+            const std::string fen = p.fen();
+            // 기준: 상대가 한 수 앞보기로 고르는 최선 값의 부호를 뒤집은 것
+            float want = -2;
+            std::vector<float> full;
+            const std::vector<zero::MoveScore> root = one.evaluate(p);
+            for (const zero::MoveScore& m : root) {
+                float v = m.score;
+                if (!m.exact) {
+                    float best = 0;
+                    p.do_move(m.move, s1);
+                    one.choose(p, nullptr, 0, &best);
+                    p.undo_move(m.move);
+                    v = -best;
+                }
+                full.push_back(v);
+                want = std::max(want, v);
+            }
+            float got = -2;
+            const int i = a.choose2(p, 0, &got);
+            DOLUS_CHECK_MSG(i >= 0 ? std::abs(got - want) < 1e-5 && std::abs(full[size_t(i)] - want) < 1e-5 : root.empty(), fen);
+            DOLUS_CHECK_MSG(p.fen() == fen, fen);
+            const int j = a.choose2(p, 1);
+            DOLUS_CHECK_MSG((j >= 0) == !root.empty(), fen);
+        }
+        // 한 수 앞만 보면 모르는 것: 상대의 한 수 메이트를 막는다 (Ra1# 위협)
+        Position p;
+        StateInfo s0, s1;
+        p.set("r5k1/8/8/8/8/8/5PPP/6K1 w - - 0 1", s0);
+        const int i = a.choose2(p);
+        DOLUS_CHECK(i >= 0);
+        p.do_move(a.scores()[size_t(i)].move, s1);
+        for (const zero::MoveScore& m : one.evaluate(p)) DOLUS_CHECK(m.score < 1.0f || !m.exact);
+        zero::Lookahead l;
+        std::string s = "a@b.d4@2t150";
+        DOLUS_CHECK(zero::Lookahead::split(s, l) && s == "a@b.d4" && l.plies == 2 && l.time_ms == 150);
+        s = "x.d4@3";
+        DOLUS_CHECK(!zero::Lookahead::split(s, l));
+        return true;
+    }});
+
     t.push_back({"zero", "한 수 메이트 선택, 할인 목표값, 저장·재개", [](std::string& msg) {
         zero::ZeroConfig c;
         for (const char* kind : zero::TOKEN_KIND_KEY) {
