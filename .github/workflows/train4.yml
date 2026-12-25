@@ -1,6 +1,7 @@
-# Dolus 4 예비 학습 (GitHub Actions). 이 파일만 main 에 있고, 코드는 dolus4 브랜치를 받아 쓴다
+# Dolus 4 예비 학습 (GitHub Actions). 코드는 dolus4 브랜치의 실행 시작 커밋으로 고정한다
 #  - Actions → train4 → Run workflow. 같은 실행 이름이면 이어서 학습
-#  - 최대 hours 시간(1~15)을 5시간 이하 단계로 나눠 학습하고, 끝나면 정보 중요도 통계와 Dolus 3 상대 전적을 낸다
+#  - 무작위 대국 사전학습 → 퍼즐 사전학습 → 자기대국. 총 hours 시간(1~15)을 5시간 이하 작업으로 나눈다
+#  - 완료한 사전학습은 재개 시 반복하지 않으며 최고 망과 최신 망을 별도로 저장한다
 #  - 결과: 실행 요약과 릴리스 'zero-net'. 설명은 dolus4 브랜치의 docs/DOLUS4.md
 name: train4
 
@@ -8,13 +9,25 @@ on:
   workflow_dispatch:
     inputs:
       run_name:
-        description: "실행 이름 (영문·숫자·_·-). 이미 있으면 이어서 학습"
+        description: "실행 이름 (영문·숫자·_·-). 같은 새 형식 실행이면 이어서 학습"
         required: true
-        default: "z1"
+        default: "s2"
       hours:
-        description: "학습 시간 (1~15, 5시간씩 단계로 나눔)"
+        description: "이번 실행의 최대 학습 시간 (1~15시간, 5시간 이하 작업으로 분할)"
         required: true
         default: "15"
+      random_minutes:
+        description: "무작위 대국 사전학습 시간 (분, 새 실행에만 적용)"
+        required: true
+        default: "30"
+      puzzle_minutes:
+        description: "퍼즐 사전학습 시간 (분, 새 실행에만 적용)"
+        required: true
+        default: "30"
+      puzzle_asset:
+        description: "zero-data 릴리스의 퍼즐 TSV 파일명 (선택, 새 실행만; 재개 시 비움)"
+        required: false
+        default: ""
       config:
         description: "설정 ('k=v k=v', 비우면 기본. 망 구조는 새 실행에서만)"
         required: false
@@ -40,6 +53,9 @@ env:
   GH_REPO: ${{ github.repository }}
   IN_RUN: ${{ inputs.run_name }}
   IN_CFG: ${{ inputs.config }}
+  IN_RANDOM_MINUTES: ${{ inputs.random_minutes }}
+  IN_PUZZLE_MINUTES: ${{ inputs.puzzle_minutes }}
+  IN_PUZZLE_ASSET: ${{ inputs.puzzle_asset }}
   IN_NET3: ${{ inputs.net3 }}
   IN_GAMES: ${{ inputs.games }}
 
@@ -50,6 +66,7 @@ jobs:
     outputs:
       stages: ${{ steps.plan.outputs.stages }}
       limit: ${{ steps.plan.outputs.limit }}
+      code_sha: ${{ steps.plan.outputs.code_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,14 +75,23 @@ jobs:
         env:
           IN_HOURS: ${{ inputs.hours }}
         run: |
-          [[ "$IN_RUN" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실행 이름은 영문·숫자·_·- 만"; exit 1; }
-          [[ "$IN_HOURS" =~ ^[0-9]+$ && "$IN_HOURS" -ge 1 && "$IN_HOURS" -le 15 ]] || { echo "시간은 1~15"; exit 1; }
+          [[ "$IN_RUN" =~ ^[A-Za-z0-9_-]+$ && "$IN_RUN" != *-best ]] || { echo "실행 이름은 영문·숫자·_·- 만 (-best 접미사 제외)"; exit 1; }
+          [[ "$IN_HOURS" =~ ^([1-9]|1[0-5])$ ]] || { echo "시간은 1~15"; exit 1; }
+          for minutes in "$IN_RANDOM_MINUTES" "$IN_PUZZLE_MINUTES"; do
+            [[ "$minutes" =~ ^(0|[1-9][0-9]{0,3})$ && "$minutes" -le 900 ]] || { echo "사전학습은 0~900분"; exit 1; }
+          done
+          [[ -z "$IN_PUZZLE_ASSET" || "$IN_PUZZLE_ASSET" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*\.tsv$ ]] || { echo "퍼즐 자산 이름 입력 오류"; exit 1; }
+          [[ "$IN_GAMES" =~ ^[1-9][0-9]*$ ]] || { echo "대국 수 입력 오류"; exit 1; }
+          [[ "$IN_NET3" =~ ^[A-Za-z0-9_.-]+\.nnue$ ]] || { echo "Dolus 3 망 이름 입력 오류"; exit 1; }
+          [[ "$(tools/ci_zero.sh protocol)" == "4" ]] || { echo "시간 기반 학습 코드(dolus4)를 먼저 병합하세요"; exit 1; }
+          echo "code_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           stages=$(( (IN_HOURS + 4) / 5 ))
           echo "stages=$stages" >> "$GITHUB_OUTPUT"
           echo "limit=$(( IN_HOURS * 3600 / stages ))" >> "$GITHUB_OUTPUT"
       - run: make -j"$(nproc)"
       - run: ./dolus3 test unit zero
       - run: tools/ci_zero.sh prepare
+      - run: echo "훈련 코드 ${{ steps.plan.outputs.code_sha }}" >> "$GITHUB_STEP_SUMMARY"
 
   stage1:
     needs: [prepare]
@@ -74,11 +100,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dolus4
+          ref: ${{ needs.prepare.outputs.code_sha }}
       - run: make -j"$(nproc)"
       - env:
           LIMIT: ${{ needs.prepare.outputs.limit }}
-        run: tools/ci_zero.sh stage "$IN_RUN" "$IN_CFG" "$LIMIT"
+        run: tools/ci_zero.sh stage "$IN_RUN" "$IN_CFG" "$LIMIT" "$IN_RANDOM_MINUTES" "$IN_PUZZLE_MINUTES" "$IN_PUZZLE_ASSET"
 
   stage2:
     needs: [prepare, stage1]
@@ -88,11 +114,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dolus4
+          ref: ${{ needs.prepare.outputs.code_sha }}
       - run: make -j"$(nproc)"
       - env:
           LIMIT: ${{ needs.prepare.outputs.limit }}
-        run: tools/ci_zero.sh stage "$IN_RUN" "" "$LIMIT"
+        run: tools/ci_zero.sh resume "$IN_RUN" "$LIMIT"
 
   stage3:
     needs: [prepare, stage2]
@@ -102,11 +128,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dolus4
+          ref: ${{ needs.prepare.outputs.code_sha }}
       - run: make -j"$(nproc)"
       - env:
           LIMIT: ${{ needs.prepare.outputs.limit }}
-        run: tools/ci_zero.sh stage "$IN_RUN" "" "$LIMIT"
+        run: tools/ci_zero.sh resume "$IN_RUN" "$LIMIT"
 
   report:
     needs: [prepare, stage1, stage2, stage3]
@@ -116,6 +142,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dolus4
+          ref: ${{ needs.prepare.outputs.code_sha }}
       - run: make -j"$(nproc)"
       - run: tools/ci_zero.sh report "$IN_RUN" "$IN_NET3" "$IN_GAMES" 1500
