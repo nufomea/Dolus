@@ -49,7 +49,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 ## 원격 학습 (GitHub Actions)
 - 저장소를 공개로 바꾸면(Settings → General → Change visibility) Actions를 무료로 씁니다.
 - 시작: Actions → `train` → Run workflow. 입력은 실행 이름, 모드(fast/deep), 목표 세대, 망 타입(128/256), 이어받을 실행(`from_run`, 그 실행의 best로 시작), 추가 설정(`키=값 …`).
-- 작업 한 번은 약 5시간 학습 후 `stop`으로 저장합니다. 예약 실행은 없으니, 더 학습하려면 같은 실행 이름으로 다시 Run workflow 하세요(목표 세대까지 이어서 학습).
+- `hours`(1~12, 기본 12)만큼 학습합니다. 최대 5시간씩 순차 작업으로 나누고 각 작업은 `stop`으로 저장한 뒤 같은 실행의 상태를 이어받습니다(12시간이면 5+5+2시간). 목표 세대에 도달하면 남은 학습을 건너뜁니다. 빌드·저장 시간은 별도입니다. 예약 실행은 없으니, 더 학습하려면 같은 실행 이름으로 다시 Run workflow 하세요.
 - 결과: Releases의 `latest-net`에 `<실행>-best.nnue`, `<실행>-log.csv`, `dolus.nnue`(가장 최근 best)가 올라갑니다. 이어하기 상태는 `train-state` 릴리스에 둡니다.
 - FAST는 기본기를 알려주는 단계로, 최소 600세대(학습률 주기 한 번) 학습 뒤 게이트가 10번 연속 불합격하면(약 100세대 동안 best 정체) 같은 실행에서 DEEP으로 자동 전환합니다(`fast_min_gens`, `fast_patience`, 0 = 끔).
 - 학습률은 600세대 주기로 반복합니다: 120세대 동안 5e-5에서 최고값까지 반코사인으로 천천히 올리고, 남은 480세대 동안 cosine으로 5e-5까지 내립니다. 최고값은 4e-4에서 시작해 주기마다 × 0.7(4e-4, 2.8e-4, …)입니다(`lr_schedule=warmcos`, `lr_cycle_gens`, `lr_warmup_gens`, `lr_cycle_decay`). 목표 세대 기본은 3000입니다.
