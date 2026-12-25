@@ -5,6 +5,7 @@
 # 결과 공개: 릴리스 'latest-net'   — <run>-best.nnue, <run>-log.csv, dolus.nnue (마지막으로 학습한 실행의 best)
 #
 # 사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra "k=v k=v"> <limit_sec>
+#       ci_train.sh resume <run> <limit_sec>    (지정한 실행의 저장 상태가 있어야 이어서 학습)
 #       ci_train.sh continue <limit_sec>          (active-run.txt 의 실행을 이어서. 워크플로 예약 실행은 없앴고 수동용)
 #       ci_train.sh stage <run> <config "k=v k=v"> <limit_sec>   (비교 실험: 없으면 FAST 로 만들고 설정 적용, 있으면 이어서. 활성 실행·dolus.nnue 는 건드리지 않음)
 #       ci_train.sh sprt-part <A> <B> <net_asset> <time_ms> <seed> <stop_sec> <out_file>   (엔진 기법 검사, 러너 하나의 몫)
@@ -141,11 +142,17 @@ start)
     save_state "$run"
     summary "$run"
     ;;
-continue)
-    limit=$2
-    gh release download "$STATE_TAG" -p active-run.txt -O "$WORK/active-run.txt" 2>/dev/null || { echo "진행 중인 실행 없음"; exit 0; }
-    run=$(tr -d '[:space:]' < "$WORK/active-run.txt")
-    [ -n "$run" ] || { echo "진행 중인 실행 없음"; exit 0; }
+continue|resume)
+    if [ "$cmd" = resume ]; then
+        run=$2 limit=$3
+        [[ "$run" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실행 이름 오류: $run"; exit 1; }
+        [[ "$limit" =~ ^[1-9][0-9]*$ ]] || { echo "학습 제한 시간 오류: $limit"; exit 1; }
+    else
+        limit=$2
+        gh release download "$STATE_TAG" -p active-run.txt -O "$WORK/active-run.txt" 2>/dev/null || { echo "진행 중인 실행 없음"; exit 0; }
+        run=$(tr -d '[:space:]' < "$WORK/active-run.txt")
+        [ -n "$run" ] || { echo "진행 중인 실행 없음"; exit 0; }
+    fi
     fetch_state "$run" || { echo "상태 파일 없음: $run"; exit 1; }
     gen=$(current_gen "$run"); target=$(target_gens "$run")
     if [ "${target:-0}" -gt 0 ] && [ "${gen:-0}" -ge "$target" ]; then
@@ -249,7 +256,7 @@ sprt-combine)   # 지금까지의 러너 결과(parts_dir/*.txt)를 합쳐 판�
     fi
     ;;
 *)
-    echo "사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra> <limit_sec> | continue <limit_sec>"
+    echo "사용: ci_train.sh start <run> <fast|deep> <max_gens> <hidden> <from_run> <extra> <limit_sec> | resume <run> <limit_sec> | continue <limit_sec>"
     exit 1
     ;;
 esac

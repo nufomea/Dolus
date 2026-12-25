@@ -1,9 +1,9 @@
 # Dolus 원격 학습 (GitHub Actions)
-#  - 수동 실행(Actions → train → Run workflow): 새 학습 실행을 시작하거나, 같은 이름이면 이어서 학습 (작업 한 번 약 5시간)
+#  - 수동 실행(Actions → train → Run workflow): 새 학습 실행을 시작하거나, 같은 이름이면 이어서 학습 (한 번에 최대 12시간)
 #  - 예약 실행은 없습니다. 더 학습하려면 같은 실행 이름으로 다시 실행하세요
 #  - 학습 규칙: 자기대국은 최신 학습 망, 게이트(10세대마다, SPRT(0, 15)·최대 800판)는 best 갱신에만.
 #    FAST 는 최소 600세대 뒤 게이트 10회 연속 불합격이면 같은 실행에서 DEEP 으로. 학습률은 warmup 120 + cosine, 600세대 주기 반복 (최고값 4e-4, 주기마다 × 0.7)
-#  - 작업 하나: 빌드 → 빠른 단위 테스트 → 릴리스 준비(빈 중복 정리) → 약 5시간 학습 → stop·저장 → 릴리스 'train-state' 에 상태
+#  - 학습 시간을 최대 5시간씩 순차 작업으로 나눈다. 작업마다 stop·저장 후 릴리스 'train-state' 에서 재개.
 #  - 결과 망: 릴리스 'latest-net' (<run>-best.nnue, <run>-log.csv, dolus.nnue)
 name: train
 
@@ -14,6 +14,10 @@ on:
         description: "실행 이름 (영문·숫자·_·-). 이미 있으면 이어서 학습"
         required: true
         default: "run1"
+      hours:
+        description: "학습 시간 (1~12, 5시간 이하씩 순차 실행)"
+        required: true
+        default: "12"
       mode:
         description: "시작 모드 (fast 는 정체되면 자동으로 deep)"
         type: choice
@@ -44,28 +48,82 @@ concurrency:
   group: dolus-train
   cancel-in-progress: false
 
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  IN_RUN: ${{ inputs.run_name }}
+
 jobs:
-  train:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TRAIN_LIMIT_SEC: "18000"  # 5시간 뒤 stop (빌드·상태 저장 여유를 남긴다)
+    timeout-minutes: 30
+    outputs:
+      limit1: ${{ steps.plan.outputs.limit1 }}
+      limit2: ${{ steps.plan.outputs.limit2 }}
+      limit3: ${{ steps.plan.outputs.limit3 }}
     steps:
       - uses: actions/checkout@v4
+      - id: plan
+        env:
+          IN_HOURS: ${{ inputs.hours }}
+        run: |
+          [[ "$IN_RUN" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "실행 이름은 영문·숫자·_·- 만"; exit 1; }
+          [[ "$IN_HOURS" =~ ^([1-9]|1[0-2])$ ]] || { echo "시간은 1~12"; exit 1; }
+          remaining=$(( IN_HOURS * 3600 ))
+          for i in 1 2 3; do
+            limit=$(( remaining > 18000 ? 18000 : remaining ))
+            echo "limit$i=$limit" >> "$GITHUB_OUTPUT"
+            remaining=$(( remaining - limit ))
+          done
       - name: 빌드
         run: make -j"$(nproc)"
       - name: 단위 테스트 (학습 제외 빠른 묶음)
         run: ./dolus3 test unit nnue
       - name: 릴리스 준비
         run: tools/ci_train.sh prepare
+
+  stage1:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: 빌드
+        run: make -j"$(nproc)"
       - name: 학습 시작
         env:
-          IN_RUN: ${{ inputs.run_name }}
           IN_MODE: ${{ inputs.mode }}
           IN_GENS: ${{ inputs.max_gens }}
           IN_HIDDEN: ${{ inputs.hidden }}
           IN_FROM: ${{ inputs.from_run }}
           IN_EXTRA: ${{ inputs.extra }}
-        run: tools/ci_train.sh start "$IN_RUN" "$IN_MODE" "$IN_GENS" "$IN_HIDDEN" "$IN_FROM" "$IN_EXTRA" "$TRAIN_LIMIT_SEC"
+          LIMIT: ${{ needs.prepare.outputs.limit1 }}
+        run: tools/ci_train.sh start "$IN_RUN" "$IN_MODE" "$IN_GENS" "$IN_HIDDEN" "$IN_FROM" "$IN_EXTRA" "$LIMIT"
+
+  stage2:
+    needs: [prepare, stage1]
+    if: ${{ fromJSON(needs.prepare.outputs.limit2) > 0 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: 빌드
+        run: make -j"$(nproc)"
+      - name: 이어서 학습
+        env:
+          LIMIT: ${{ needs.prepare.outputs.limit2 }}
+        run: tools/ci_train.sh resume "$IN_RUN" "$LIMIT"
+
+  stage3:
+    needs: [prepare, stage2]
+    if: ${{ fromJSON(needs.prepare.outputs.limit3) > 0 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: 빌드
+        run: make -j"$(nproc)"
+      - name: 이어서 학습
+        env:
+          LIMIT: ${{ needs.prepare.outputs.limit3 }}
+        run: tools/ci_train.sh resume "$IN_RUN" "$LIMIT"
