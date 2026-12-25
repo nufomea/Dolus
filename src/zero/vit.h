@@ -5,8 +5,8 @@
 //
 // 구조 (docs/DOLUS4.md §3):
 //   토큰 하나의 입력 = 편향 + Σ 배율[정보] · 임베딩[정보][특징]     (배율은 해석용, 평소 1)
-//   [CLS] + 토큰들 (정보별·기물별·칸별, features.h TokenKind. 기물별은 포지션마다 수가 다르다) → L × { x += 어텐션(LN x), x += MLP(LN x) (ReLU) } → LN → CLS → tanh = 가치 v ∈ (−1, 1)
-//   v 는 그 포지션의 차례인 쪽 기준. 승률 표시는 (v + 1) / 2.
+//   [CLS] + 정보별·기물별·칸별 토큰 + 학습 가능한 레지스터 → L × { x += 어텐션(LN x), x += MLP(LN x) (ReLU) } → LN → CLS
+//   CLS 에서 할인 가치(tanh)와 할인하지 않은 승·무·패(softmax)를 따로 출력한다. 둘 다 차례인 쪽 기준이다.
 //
 // 포함할 내용:
 //   - gemm(R, K, M, A, lda, B, ldb, C, ldc) : C += A·B (벡터 확장, AVX2/NEON 공통)
@@ -104,16 +104,21 @@ inline float fast_exp(float x) {  // 상대 오차 약 1e-7·수 배, 자동 벡
 }
 
 // ---------------------------------------------------------------- 망
+enum WDLClass { WDL_WIN = 0, WDL_DRAW = 1, WDL_LOSS = 2, WDL_NB = 3 };
+
 struct NetConfig {
     int d = 128, layers = 4, heads = 4, mlp = 256;
     uint32_t tokens = (1u << TOKEN_NB) - 1;  // 켜진 정보 비트
     int kind = TK_INFO;                      // 토큰화 방식
+    int registers = 4;                      // 위치 정보가 없는 학습 가능 토큰 수
+    bool wdl = true;                         // CLS 에서 실제 결과 예측
     bool operator==(const NetConfig& o) const {
-        return d == o.d && layers == o.layers && heads == o.heads && mlp == o.mlp && tokens == o.tokens && kind == o.kind;
+        return d == o.d && layers == o.layers && heads == o.heads && mlp == o.mlp && tokens == o.tokens && kind == o.kind
+            && registers == o.registers && wdl == o.wdl;
     }
     bool valid() const {
         return d >= 16 && d <= 1024 && layers >= 1 && layers <= 24 && heads >= 1 && d % heads == 0 && mlp >= 16 && mlp <= 4096
-            && tokens && tokens < (1u << TOKEN_NB) && kind >= 0 && kind < TOKEN_KIND_NB;
+            && tokens && tokens < (1u << TOKEN_NB) && kind >= 0 && kind < TOKEN_KIND_NB && registers >= 0 && registers <= 32;
     }
 };
 
@@ -124,6 +129,7 @@ public:
 
     // 매개변수 위치
     size_t emb[TOKEN_NB] = {}, tokBias = 0, finLN = 0, headW = 0, headB = 0;
+    size_t registerW = 0, wdlW = 0, wdlB = 0;  // 레지스터와 WDL 은 기존 매개변수 뒤에 배치
     struct Layer {
         size_t ln1, qkv, qkvB, out, outB, ln2, w1, b1, w2, b2;  // ln: 이득 d, 편향 d
     };
@@ -144,6 +150,9 @@ public:
         finLN = take(2 * d);
         headW = take(d);
         headB = take(1);
+        registerW = take(size_t(c.registers) * d);
+        wdlW = take(c.wdl ? size_t(WDL_NB) * d : 0);  // 클래스별 d 개
+        wdlB = take(c.wdl ? WDL_NB : 0);
         w.assign(n, 0.0f);
     }
 
@@ -170,18 +179,22 @@ public:
         }
         std::fill_n(w.begin() + long(finLN), d, 1.0f);
         fill(headW, d, 0.01);
+        fill(registerW, size_t(cfg.registers) * d, 0.1);
+        if (cfg.wdl) fill(wdlW, size_t(WDL_NB) * d, 0.01);
     }
 
     // ---- 파일: "D4ZN" | 버전 | 구조 | 매개변수 | crc32
     void write(util::BinWriter& b) const {
         b.bytes("D4ZN", 4);
-        b.u32(2);  // 1: 정보 토큰만 (토큰화 방식 필드 없음)
+        b.u32(3);  // 1: 정보 토큰만, 2: 토큰화 방식, 3: 레지스터·WDL
         b.u32(uint32_t(cfg.d));
         b.u32(uint32_t(cfg.layers));
         b.u32(uint32_t(cfg.heads));
         b.u32(uint32_t(cfg.mlp));
         b.u32(cfg.tokens);
         b.u32(uint32_t(cfg.kind));
+        b.u32(uint32_t(cfg.registers));
+        b.u32(cfg.wdl ? 1 : 0);
         b.u64(w.size());
         b.f32_array(w.data(), w.size());
     }
@@ -193,7 +206,7 @@ public:
         char magic[4] = {};
         r.bytes(magic, 4);
         const uint32_t ver = r.u32();
-        if (!r.ok() || std::memcmp(magic, "D4ZN", 4) || ver < 1 || ver > 2) return fail("Dolus 4 망 파일이 아닙니다");
+        if (!r.ok() || std::memcmp(magic, "D4ZN", 4) || ver < 1 || ver > 3) return fail("Dolus 4 망 파일이 아닙니다");
         NetConfig c;
         c.d = int(r.u32());
         c.layers = int(r.u32());
@@ -201,6 +214,15 @@ public:
         c.mlp = int(r.u32());
         c.tokens = r.u32();
         if (ver >= 2) c.kind = int(r.u32());
+        if (ver >= 3) {
+            c.registers = int(r.u32());
+            const uint32_t wdl = r.u32();
+            if (wdl > 1) return fail("WDL 구조 값이 잘못되었습니다");
+            c.wdl = wdl != 0;
+        } else {
+            c.registers = 0;
+            c.wdl = false;  // 예전 망은 실제 확률을 예측하지 않았다
+        }
         const uint64_t n = r.u64();
         if (!r.ok() || !c.valid()) return fail("망 구조 값이 잘못되었습니다");
         auto net = std::make_shared<Net>(c);
@@ -234,16 +256,17 @@ public:
 // ---------------------------------------------------------------- 배치 순전파·역전파 (쓰레드마다 하나)
 class Pass {
 public:
-    // scale: 포지션마다 TOKEN_NB 개의 정보별 배율 (null = 모두 1). slotOff[b]: 특징을 지울 슬롯 (−1 = 없음). out[i] = 가치
+    // scale: 포지션마다 TOKEN_NB 개의 정보별 배율 (null = 모두 1). slotOff[b]: 특징을 지울 슬롯 (−1 = 없음). out[i] = 할인 가치
+    // wdlOut: 포지션마다 W,D,L 확률 세 개 (선택 사항). WDL 없는 망이면 쓰지 않는다.
     // 포지션마다 토큰 수가 달라도 채움 없이 이어 붙인다: b 번째 포지션의 행 = [off_[b], off_[b + 1])
-    void forward(const Net& net, const Features* const* f, int B, float* out, const float* scale = nullptr, const int* slotOff = nullptr) {
+    void forward(const Net& net, const Features* const* f, int B, float* out, const float* scale = nullptr, const int* slotOff = nullptr, float* wdlOut = nullptr) {
         const int d = net.cfg.d, L = net.cfg.layers, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H;
         const float* w = net.w.data();
         off_.assign(1, 0);
         offA_.assign(1, 0);
         int NM = 0;
         for (int b = 0; b < B; ++b) {
-            const int n = f[b]->slots + 1;
+            const int n = f[b]->slots + 1 + net.cfg.registers;
             off_.push_back(off_.back() + size_t(n));
             offA_.push_back(offA_.back() + size_t(n) * n);
             NM = std::max(NM, n);
@@ -280,6 +303,9 @@ public:
                     axpy(d, s * F.value(k), w + net.emb[t] + size_t(F.idx[k]) * d, r);
                 }
             }
+            // 보드 슬롯 번호를 바꾸지 않도록 레지스터는 맨 뒤에 놓는다.
+            for (int i = 0; i < net.cfg.registers; ++i)
+                std::memcpy(x + size_t(F.slots + 1 + i) * d, w + net.registerW + size_t(i) * d, size_t(d) * 4);
         }
         const float ds = 1.0f / std::sqrt(float(dh));
         fit(kt_, size_t(dh) * NM);
@@ -314,18 +340,46 @@ public:
         fit(cls_, size_t(B) * d);
         fit(isf_, size_t(B));
         out_.resize(size_t(B));
+        wdl_.resize(net.cfg.wdl ? size_t(B) * WDL_NB : 0);
+        wdlLog_.resize(wdl_.size());
         for (int b = 0; b < B; ++b) std::memcpy(&cls_[size_t(b) * d], &x_[off_[size_t(b)] * d], size_t(d) * 4);
         norm(B, d, cls_.data(), w + net.finLN, xf_.data(), isf_.data());
         for (int b = 0; b < B; ++b) {
             float s = w[net.headB];
             for (int i = 0; i < d; ++i) s += xf_[size_t(b) * d + i] * w[net.headW + i];
-            out[b] = out_[size_t(b)] = std::tanh(s);
+            out_[size_t(b)] = std::tanh(s);
+            if (out) out[b] = out_[size_t(b)];
+            if (net.cfg.wdl) {
+                float logits[WDL_NB];
+                for (int k = 0; k < WDL_NB; ++k) {
+                    logits[k] = w[net.wdlB + k];
+                    for (int i = 0; i < d; ++i)
+                        logits[k] += xf_[size_t(b) * d + i] * w[net.wdlW + size_t(k) * d + i];
+                }
+                const float mx = *std::max_element(logits, logits + WDL_NB);
+                // log-softmax 를 함께 계산해 CE 에서 log(0) 을 피한다.
+                double sum = 0;
+                for (float q : logits) sum += std::exp(double(q) - mx);
+                const double logSum = std::log(sum);
+                for (int k = 0; k < WDL_NB; ++k) {
+                    const size_t j = size_t(b) * WDL_NB + k;
+                    const double logp = double(logits[k]) - mx - logSum;
+                    wdlLog_[j] = float(logp);
+                    wdl_[j] = float(std::exp(logp));
+                    if (wdlOut) wdlOut[j] = wdl_[j];
+                }
+            }
         }
     }
 
-    // 직전 forward 의 역전파. dOut[b] = ∂손실/∂v_b, grad(매개변수 크기)에 더한다.
+    // 직전 forward 의 WDL 결과. WDL 머리가 없는 망은 nullptr 을 반환한다.
+    const float* wdl_prob(int b) const { return wdl_.empty() ? nullptr : &wdl_[size_t(b) * WDL_NB]; }
+    float wdl_nll(int b, int label) const { return -wdlLog_[size_t(b) * WDL_NB + label]; }
+
+    // 직전 forward 의 역전파. dOut[b] = ∂손실/∂v_b, dWdlLogits[b*3+k] = ∂손실/∂logit_bk
+    // (교차 엔트로피라면 확률 − 정답). nullptr 은 해당 손실을 쓰지 않는다는 뜻. grad(매개변수 크기)에 더한다.
     // 끝난 뒤 input_grad(b, 슬롯) 으로 ∂손실/∂(토큰 입력 행) 을 볼 수 있다 (해석용)
-    void backward(const Net& net, const Features* const* f, const float* dOut, float* grad) {
+    void backward(const Net& net, const Features* const* f, const float* dOut, float* grad, const float* dWdlLogits = nullptr) {
         const int d = net.cfg.d, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H, B = B_, R = int(off_.back());
         int NM = 0;
         for (int b = 0; b < B; ++b) NM = std::max(NM, rows_of(b));
@@ -340,10 +394,19 @@ public:
         // 머리
         fit(gc_, size_t(B) * d);
         for (int b = 0; b < B; ++b) {
-            const float ds = dOut[b] * (1.0f - out_[size_t(b)] * out_[size_t(b)]);
+            const float ds = dOut ? dOut[b] * (1.0f - out_[size_t(b)] * out_[size_t(b)]) : 0.0f;
             grad[net.headB] += ds;
             axpy(d, ds, &xf_[size_t(b) * d], grad + net.headW);
-            for (int i = 0; i < d; ++i) gc_[size_t(b) * d + i] = ds * w[net.headW + i];
+            float* gc = &gc_[size_t(b) * d];
+            for (int i = 0; i < d; ++i) gc[i] = ds * w[net.headW + i];
+            if (net.cfg.wdl && dWdlLogits)
+                for (int k = 0; k < WDL_NB; ++k) {
+                    const float dl = dWdlLogits[size_t(b) * WDL_NB + k];
+                    const size_t o = net.wdlW + size_t(k) * d;
+                    grad[net.wdlB + k] += dl;
+                    axpy(d, dl, &xf_[size_t(b) * d], grad + o);
+                    axpy(d, dl, w + o, gc);
+                }
         }
         fit(gc2_, size_t(B) * d);
         std::fill_n(gc2_.begin(), size_t(B) * d, 0.0f);
@@ -403,12 +466,14 @@ public:
                 for (int k = F.start[i]; k < F.start[i + 1]; ++k)
                     axpy(d, F.value(k), r, grad + net.emb[F.info[k]] + size_t(F.idx[k]) * d);
             }
+            for (int i = 0; i < net.cfg.registers; ++i)
+                axpy(d, 1.0f, &g_[(off_[size_t(b)] + size_t(F.slots + 1 + i)) * d], grad + net.registerW + size_t(i) * d);
         }
     }
     // 직전 backward 의 b 번째 포지션, 슬롯 i 입력에 대한 기울기 (d 개)
     const float* input_grad(const Net& net, int b, int i) const { return &g_[(off_[size_t(b)] + size_t(i + 1)) * size_t(net.cfg.d)]; }
 
-    // 직전 forward 의 CLS 어텐션: 층·머리 평균. 슬롯별 비율 (CLS 자신은 뺀다)
+    // 직전 forward 의 CLS 어텐션: 층·머리 평균. 보드 슬롯, 레지스터 순 (CLS 자신은 뺀다)
     std::vector<double> cls_attention(const Net& net, int b) const {
         const int N = rows_of(b);
         std::vector<double> out(size_t(N - 1), 0.0);
@@ -505,7 +570,7 @@ private:
     int rows_of(int b) const { return int(off_[size_t(b) + 1] - off_[size_t(b)]); }
     int B_ = 0;
     std::vector<size_t> off_, offA_;  // 포지션별 시작 행 / 어텐션 행렬 시작 (머리 하나 기준)
-    std::vector<float> x_, xf_, cls_, isf_, out_, kt_, g_, gc_, gc2_, t1_, t2_, wt_, xt_, da_;
+    std::vector<float> x_, xf_, cls_, isf_, out_, wdl_, wdlLog_, kt_, g_, gc_, gc2_, t1_, t2_, wt_, xt_, da_;
     std::vector<Cache> c_;
 };
 

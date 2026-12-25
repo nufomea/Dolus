@@ -2230,20 +2230,38 @@ inline std::vector<TestCase> all_tests() {
         const int B = int(ptr.size());
         const float co[5] = {1.0f, -0.7f, 0.4f, 1.3f, -1.1f};
         zero::Pass ps;
-        std::vector<float> o(ptr.size()), grad(net.w.size(), 0.0f);
+        std::vector<float> o(ptr.size()), grad(net.w.size(), 0.0f), prob(ptr.size() * zero::WDL_NB);
         auto loss = [&]() {
-            ps.forward(net, ptr.data(), B, o.data());
+            ps.forward(net, ptr.data(), B, o.data(), nullptr, nullptr, prob.data());
             double s = 0;
-            for (int i = 0; i < B; ++i) s += double(co[i]) * o[size_t(i)];
+            for (int i = 0; i < B; ++i)
+                s += double(co[i]) * o[size_t(i)] + 0.4 * ps.wdl_nll(i, i % zero::WDL_NB);
             return s;
         };
         loss();
-        const std::vector<float> all = o;
-        ps.backward(net, ptr.data(), co, grad.data());
+        const std::vector<float> all = o, allProb = prob;
         for (int i = 0; i < B; ++i) {
-            float v;
-            ps.forward(net, &ptr[size_t(i)], 1, &v);
+            float sum = 0;
+            for (int k = 0; k < zero::WDL_NB; ++k) {
+                float& p = prob[size_t(i) * zero::WDL_NB + k];
+                DOLUS_CHECK(p >= 0 && p <= 1);
+                sum += p;
+                p = 0.4f * (p - (k == i % zero::WDL_NB ? 1.0f : 0.0f));
+            }
+            DOLUS_CHECK(std::abs(sum - 1) < 1e-6);
+            const auto att = ps.cls_attention(net, i);
+            DOLUS_CHECK(att.size() == size_t(f[size_t(i)].slots + c.registers));
+            double attSum = 0;
+            for (double a : att) attSum += a;
+            DOLUS_CHECK(std::abs(attSum - 1) < 1e-6);
+        }
+        ps.backward(net, ptr.data(), co, grad.data(), prob.data());
+        for (int i = 0; i < B; ++i) {
+            float v, p[zero::WDL_NB];
+            ps.forward(net, &ptr[size_t(i)], 1, &v, nullptr, nullptr, p);
             DOLUS_CHECK(std::abs(v - all[size_t(i)]) < 1e-5);
+            for (int k = 0; k < zero::WDL_NB; ++k)
+                DOLUS_CHECK(std::abs(p[k] - allProb[size_t(i) * zero::WDL_NB + k]) < 1e-5);
         }
         // 매개변수 묶음마다 무작위 방향의 방향 미분을 비교
         util::Rng rng(9);
@@ -2253,7 +2271,10 @@ inline std::vector<TestCase> all_tests() {
                            {l.w1, l.b1}, {l.b1, l.w2}, {l.w2, l.b2}, {l.b2, l.b2 + 24}})
                 group.push_back(r);
         group.push_back({net.finLN, net.headW});
-        group.push_back({net.headW, net.w.size()});
+        group.push_back({net.headW, net.registerW});
+        group.push_back({net.registerW, net.wdlW});
+        group.push_back({net.wdlW, net.wdlB});
+        group.push_back({net.wdlB, net.w.size()});
         for (const auto& [lo, hi] : group) {
             double nrm = 0, want = 0;  // 기울기 방향으로 움직인다: 방향 미분 = |g|
             for (size_t i = lo; i < hi; ++i) nrm += double(grad[i]) * grad[i];
@@ -2272,6 +2293,153 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"zero", "ViT v1·v2 호환, v3 WDL·레지스터 저장, 관점 전환", [](std::string& msg) {
+        zero::NetConfig c;
+        c.d = c.mlp = 16;
+        c.layers = 1;
+        c.heads = 2;
+        StateInfo si;
+        Position pos;
+        DOLUS_CHECK(pos.set("6k1/5ppp/8/8/8/8/8/3R2K1 w - - 0 1", si));
+        zero::Features f;
+        const zero::Features* ptr = &f;
+        zero::Pass ps;
+        for (int ver : {1, 2, 3}) {
+            c.kind = ver == 1 ? zero::TK_INFO : zero::TK_SQUARE;
+            c.registers = ver == 3 ? 4 : 0;
+            c.wdl = ver == 3;
+            zero::Net net(c);
+            net.init(55);
+            util::BinWriter b;
+            if (ver == 3) net.write(b);
+            else {  // 실제 예전 구조 그대로 생성
+                b.bytes("D4ZN", 4);
+                b.u32(ver);
+                b.u32(c.d); b.u32(c.layers); b.u32(c.heads); b.u32(c.mlp); b.u32(c.tokens);
+                if (ver == 2) b.u32(c.kind);
+                b.u64(net.w.size());
+                b.f32_array(net.w.data(), net.w.size());
+            }
+            util::BinReader r(b.data());
+            auto restored = zero::Net::read(r, &msg);
+            DOLUS_CHECK(restored && restored->cfg == c && restored->w == net.w);
+            zero::extract(zero::board_of(pos), f, c.kind, c.tokens);
+            float a, v;
+            ps.forward(net, &ptr, 1, &a);
+            ps.forward(*restored, &ptr, 1, &v);
+            DOLUS_CHECK(a == v && (ps.wdl_prob(0) != nullptr) == c.wdl);
+            zero::Agent agent(restored);
+            for (const zero::MoveScore& m : agent.evaluate(pos)) {
+                DOLUS_CHECK(m.hasWDL == (m.exact || c.wdl));
+                if (m.exact) {
+                    DOLUS_CHECK(m.wdl[zero::WDL_WIN] == 1 && m.wdl[zero::WDL_DRAW] == 0 && m.wdl[zero::WDL_LOSS] == 0);
+                } else if (c.wdl) {
+                    StateInfo child;
+                    pos.do_move(m.move, child);
+                    zero::extract(zero::board_of(pos), f, c.kind, c.tokens);
+                    pos.undo_move(m.move);
+                    ps.forward(*restored, &ptr, 1, &v);
+                    const float* w = ps.wdl_prob(0);
+                    DOLUS_CHECK(std::abs(m.score + v) < 1e-5);
+                    DOLUS_CHECK(std::abs(m.wdl[zero::WDL_WIN] - w[zero::WDL_LOSS]) < 1e-6);
+                    DOLUS_CHECK(std::abs(m.wdl[zero::WDL_DRAW] - w[zero::WDL_DRAW]) < 1e-6);
+                    DOLUS_CHECK(std::abs(m.wdl[zero::WDL_LOSS] - w[zero::WDL_WIN]) < 1e-6);
+                }
+            }
+            if (c.wdl) {
+                // 극단적 로짓에서 확률이 0 에 가깝더라도 CE 가 유한하다.
+                std::fill_n(net.w.begin() + long(net.wdlW), zero::WDL_NB * c.d, 0.0f);
+                net.w[net.wdlB + zero::WDL_WIN] = -1000;
+                net.w[net.wdlB + zero::WDL_LOSS] = 1000;
+                ps.forward(net, &ptr, 1, &v);
+                DOLUS_CHECK(ps.wdl_prob(0)[zero::WDL_LOSS] == 1.0f);
+                DOLUS_CHECK(std::abs(ps.wdl_nll(0, zero::WDL_WIN) - 2000) < 1e-3);
+            }
+        }
+        return true;
+    }});
+
+    t.push_back({"zero", "규칙 기반 지도학습 데이터의 정확한 증명", [](std::string& msg) {
+        std::ostringstream out;
+        const bool ok = zero::proof_tests(out);
+        if (!ok) msg = out.str();
+        return ok;
+    }});
+
+    t.push_back({"zero", "optimizer step 순환 학습률, WDL 미확정 마스킹", [](std::string& msg) {
+        zero::ZeroConfig c;
+        c.lr_cycle_steps = 10;
+        c.warmup_steps = 2;
+        c.lr_cycle_decay = 0.5;
+        DOLUS_CHECK(c.valid(&msg));
+        DOLUS_CHECK(zero::zero_lr(c, 0, 0) == c.lr_min);
+        DOLUS_CHECK(std::abs(zero::zero_lr(c, 2, 0) - c.lr) < 1e-12);
+        DOLUS_CHECK(std::abs(zero::zero_lr(c, 9, 1) - c.lr_min) < 1e-12);
+        DOLUS_CHECK(zero::zero_lr(c, 10, 1) == c.lr_min);
+        DOLUS_CHECK(zero::zero_lr(c, 12, 0) < c.lr && zero::zero_lr(c, 12, 0) > c.lr_min);
+        const double lr = zero::zero_lr(c, 23, 12);
+        c.max_gens *= 10;
+        DOLUS_CHECK(zero::zero_lr(c, 23, 555) == lr);
+        DOLUS_CHECK(zero::zero_lr(c, 1000002, 0) > c.lr_min);
+        c.d_model = c.mlp = 16; c.layers = 1; c.heads = 2;
+        zero::NetConfig nc;
+        DOLUS_CHECK(c.net_config(nc));
+        zero::Net net(nc);
+        net.init(1);
+        Position pos;
+        StateInfo si;
+        DOLUS_CHECK(pos.set(StartFEN, si));
+        auto x = train::pack(pos);
+        x.result = 2;
+        zero::GradWorker gw;
+        std::vector<float> grad;
+        std::vector<const train::PackedSample*> b = {&x};
+        gw.run(net, b, {0}, 1, grad);
+        DOLUS_CHECK(gw.known == 0 && gw.wdl_loss == 0 && gw.correct == 0);
+        for (size_t i = net.wdlW; i < net.w.size(); ++i) DOLUS_CHECK(grad[i] == 0);
+        x.result = 1;
+        gw.run(net, b, {0}, 1, grad);
+        DOLUS_CHECK(gw.known == 1 && gw.wdl_loss > 0 && grad[net.wdlB] < 0);
+        return true;
+    }});
+
+    t.push_back({"zero", "규칙 증명 사전학습과 자기대국 전환·재개", [](std::string& msg) {
+        // run 이름은 테스트 전용. phase 완료 행에서 stop 을 걸어 재개 후 건너뛰는지 확인한다.
+        struct StopAfterProof : std::stringbuf {
+            std::atomic<bool>& stop;
+            explicit StopAfterProof(std::atomic<bool>& s) : stop(s) {}
+            int sync() override {
+                if (str().find("사전학습 완료") != std::string::npos) stop = true;
+                return 0;
+            }
+        };
+        const int rc = std::system("rm -rf runs/.zeroprooftest runs/.zeroprooffull");
+        (void)rc;
+        zero::ZeroConfig c;
+        c.d_model = c.mlp = 16; c.layers = 1; c.heads = 2;
+        c.token_kind = "piece";
+        c.pretrain_steps = 3; c.pretrain_samples = 24; c.pretrain_mate = 1;
+        c.games_per_gen = 2; c.max_plies = 10; c.batch = 8; c.max_gens = 1;
+        c.eval_every = 0;
+        std::atomic<bool> stop{false};
+        StopAfterProof sb(stop);
+        std::ostream sink(&sb);
+        zero::ZeroRun r(".zeroprooftest");
+        DOLUS_CHECK_MSG(r.create(c, &msg) && r.train(1, 0, sink, &stop, &msg), msg);
+        DOLUS_CHECK(r.gen == 0 && !r.pretraining_pending() && stop);
+        zero::ZeroRun q(".zeroprooftest");
+        std::ostringstream out;
+        DOLUS_CHECK_MSG(q.open(&msg) && !q.pretraining_pending() && q.train(1, 0, out, nullptr, &msg), msg);
+        DOLUS_CHECK(q.gen == 1 && out.str().find("사전학습 완료") == std::string::npos);
+        DOLUS_CHECK(util::file_exists(q.dir() + "/pretrain.csv") && util::file_exists(q.dir() + "/wdl.csv"));
+        zero::ZeroRun full(".zeroprooffull");
+        DOLUS_CHECK_MSG(full.create(c, &msg) && full.train(1, 0, out, nullptr, &msg), msg);
+        DOLUS_CHECK(full.gen == 1 && q.net->w == full.net->w);
+        const int rc2 = std::system("rm -rf runs/.zeroprooftest runs/.zeroprooffull");
+        (void)rc2;
+        return true;
+    }});
+
     t.push_back({"zero", "한 수 메이트 선택, 할인 목표값, 저장·재개", [](std::string& msg) {
         zero::ZeroConfig c;
         for (const char* kind : zero::TOKEN_KIND_KEY) {
@@ -2284,6 +2452,7 @@ inline std::vector<TestCase> all_tests() {
         c.batch = 16;
         c.max_gens = 2;
         c.eval_every = 0;
+        c.pretrain_steps = 0;
         c.lambda = 1;
         zero::NetConfig nc;
         DOLUS_CHECK(c.net_config(nc));

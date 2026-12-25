@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dolus 4 예비 — GitHub Actions 학습 (main 의 .github/workflows/train4.yml 이 dolus4 브랜치를 받아 부른다)
 #
-# 릴리스 'zero-net': <run>-state.tar.gz (이어하기 상태), <run>.d4 (최신 망), <run>-log.csv, <run>-eval.csv, <run>-stats.txt/.csv (토큰 중요도)
+# 릴리스 'zero-net': <run>-state.tar.gz (이어하기 상태), <run>.d4 (최신 망), <run>-log.csv, <run>-eval.csv, <run>-pretrain.csv, <run>-wdl.csv, <run>-stats.txt/.csv (토큰 중요도)
 # 사용: ci_zero.sh prepare
 #       ci_zero.sh stage <run> <"k=v k=v"> <limit_sec>    (없으면 새로 만들고, 있으면 이어서. 이어할 때 설정은 바꿀 수 있는 키만)
 #       ci_zero.sh report <run> <nnue_asset> <games> <time_ms>   (중요도 통계 + Dolus 3 과 대국)
@@ -39,7 +39,7 @@ stage)
     tar -czf "$WORK/$run-state.tar.gz" -C runs --exclude='nets/*' "$run"
     cp "runs/$run/net.d4" "$WORK/$run.d4"
     files=("$WORK/$run-state.tar.gz" "$WORK/$run.d4")
-    for k in log eval; do
+    for k in log eval pretrain wdl; do
         if [ -e "runs/$run/$k.csv" ]; then cp "runs/$run/$k.csv" "$WORK/$run-$k.csv"; files+=("$WORK/$run-$k.csv"); fi
     done
     gh release upload "$TAG" "${files[@]}" --clobber

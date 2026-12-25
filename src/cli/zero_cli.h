@@ -22,7 +22,7 @@ inline int zero_usage(std::ostream& out) {
            "  zero train <실행> [sec N] [threads N]  학습 시작/이어하기. 실행 중 stop: 그 세대를 마치고 저장\n"
            "  zero config <실행> [키=값 ...]         설정 보기 / 바꾸기 (망 구조는 바꿀 수 없음)\n"
            "  zero status <실행>\n"
-           "  zero eval <망> [FEN]                   모든 수의 승률\n"
+           "  zero eval <망> [FEN]                   모든 수의 할인 가치와 WDL\n"
            "  zero explain <망> [FEN]                토큰별·칸별로 무엇을 보고 판단했는지\n"
            "  zero stats <망> [포지션 수] [csv 파일] 여러 포지션 평균 중요도\n"
            "  zero tweak <망> <토큰> <배율> <새 망>  토큰의 가중치에 배율을 곱한 망 저장 (0 = 그 정보 제거)\n"
@@ -74,7 +74,10 @@ inline void zero_play(std::shared_ptr<zero::Net> net, Color human, const std::st
             const zero::MoveScore m = ex.agent().scores()[size_t(i)];
             const std::string san = game::to_san(g.pos(), m.move);
             g.play(m.move);
-            out << "Dolus 4: " << san << "  (승률 " << std::fixed << std::setprecision(1) << zero::win_percent(m.score) << "%)\n";
+            out << "Dolus 4: " << san << "  (할인 가치 " << std::fixed << std::setprecision(3) << m.score;
+            if (m.hasWDL) out << ", W/D/L " << std::setprecision(1) << 100 * m.wdl[0] << "/"
+                              << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%";
+            out << ")\n";
         }
         print_board(out, g.pos(), human == BLACK, g.last_move());
         if (g.over()) out << g.result_string() << " (" << game::termination_name(g.termination()) << ")\n";
@@ -167,6 +170,13 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         if (!r.open(&err)) { out << "실패: " << err << "\n"; return 1; }
         if (c == "config") {
             if (w.size() > 3) {
+                if (r.pretraining_pending()) for (size_t i = 3; i < w.size(); ++i) {
+                    const std::string key = w[i].substr(0, w[i].find('='));
+                    if (key == "seed" || key == "gamma") {
+                        out << "사전학습 동안 seed 와 gamma 는 바꿀 수 없습니다\n";
+                        return 1;
+                    }
+                }
                 if (!apply_pairs(w, 3, r.cfg, true, out) || !r.cfg.save(r.dir() + "/config.cfg")) return 1;
             }
             r.cfg.each([&](const char* k, auto& v) { out << "  " << pad(k, 18) << v << "\n"; });
@@ -249,9 +259,12 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
     else {
         std::vector<MoveScore> ms = ex.agent().evaluate(pos);
         std::stable_sort(ms.begin(), ms.end(), [](const MoveScore& a, const MoveScore& b) { return a.score > b.score; });
-        for (const MoveScore& m : ms)
-            out << "  " << pad(game::to_san(pos, m.move), 9) << std::fixed << std::setprecision(1) << win_percent(m.score) << "%"
-                << (m.exact ? "  (규칙으로 확정)" : "") << "\n";
+        for (const MoveScore& m : ms) {
+            out << "  " << pad(game::to_san(pos, m.move), 9) << std::fixed << std::setprecision(3) << m.score;
+            if (m.hasWDL) out << "  W/D/L " << std::setprecision(1) << 100 * m.wdl[0] << "/"
+                              << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%";
+            out << (m.exact ? "  (규칙으로 확정)" : "") << "\n";
+        }
     }
     return 0;
 }

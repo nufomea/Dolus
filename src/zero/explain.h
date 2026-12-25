@@ -5,7 +5,7 @@
 //
 // 정보별 지표 (docs/DOLUS4.md §5). 기물별·칸별 망에서는 슬롯(기물·칸)마다의 표도 함께 낸다:
 //   주목     CLS 토큰이 그 토큰에 준 어텐션 비율 (층·머리 평균). "보았다"는 뜻일 뿐 결과를 바꿨다는 뜻은 아니다
-//   제거     그 토큰의 가중치를 0 으로 했을 때 승률이 얼마나 달라지나 (원래 − 제거, %p). 가장 믿을 만한 지표
+//   제거     그 토큰의 가중치를 0 으로 했을 때 할인 가치의 표시 점수가 얼마나 달라지나 (원래 − 제거, %p). 가장 믿을 만한 지표
 //   2배      가중치를 2배로 했을 때 (2배 − 원래, %p)
 //   기여     입력 × 기울기의 합 (1차 근사, %p). 칸 단위로 쪼갤 수 있다
 //   수 변경  그 토큰을 없애면 최선수가 바뀌는 비율
@@ -26,6 +26,9 @@ namespace dolus::zero {
 
 struct TokenReport {
     double value = 0;  // 망 평가 (차례 기준 −1 ~ 1)
+    std::array<float, WDL_NB> wdl{};
+    bool hasWDL = false;
+    std::vector<double> registerAttention;  // 보드 슬롯과 같은 분모의 CLS 주목
     std::array<double, TOKEN_NB> attention{}, removal{}, doubled{}, contrib{};
     std::array<int, TOKEN_NB> active{};  // 켜진 특징 수
     struct Slot { int slot; double attention, removal, contrib; };
@@ -59,6 +62,9 @@ public:
         float v1;
         pass_.forward(*net_, p.data(), 1, &v1);
         const std::vector<double> att = pass_.cls_attention(*net_, 0);
+        r.hasWDL = net_->cfg.wdl;
+        if (r.hasWDL) std::copy_n(pass_.wdl_prob(0), WDL_NB, r.wdl.begin());
+        r.registerAttention.assign(att.begin() + f_.slots, att.end());
         grad_.assign(net_->w.size(), 0.0f);
         const float one = 1;
         pass_.backward(*net_, p.data(), &one, grad_.data());
@@ -134,10 +140,13 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
     if (base == MOVE_NONE) { out << "합법수가 없습니다\n"; return; }
     std::vector<MoveScore> ms = ex.agent().evaluate(pos);
     std::stable_sort(ms.begin(), ms.end(), [](const MoveScore& a, const MoveScore& b) { return a.score > b.score; });
-    out << std::fixed << std::setprecision(1) << "후보 수 (두는 쪽 승률)\n";
-    for (int i = 0; i < topMoves && i < int(ms.size()); ++i)
-        out << "  " << (i + 1) << ". " << pad(game::to_san(pos, ms[size_t(i)].move), 9) << win_percent(ms[size_t(i)].score) << "%"
-            << (ms[size_t(i)].exact ? "  (규칙으로 확정)" : "") << "\n";
+    out << std::fixed << std::setprecision(1) << "후보 수 (두는 쪽 할인 점수 및 승/무/패)\n";
+    for (int i = 0; i < topMoves && i < int(ms.size()); ++i) {
+        const MoveScore& m = ms[size_t(i)];
+        out << "  " << (i + 1) << ". " << pad(game::to_san(pos, m.move), 9) << win_percent(m.score) << "%";
+        if (m.hasWDL) out << "  WDL " << 100 * m.wdl[WDL_WIN] << "/" << 100 * m.wdl[WDL_DRAW] << "/" << 100 * m.wdl[WDL_LOSS] << "%";
+        out << (m.exact ? "  (규칙으로 확정)" : "") << "\n";
+    }
     const std::string san = game::to_san(pos, ms[0].move);
     if (ms[0].exact) { out << san << ": 규칙으로 끝나는 수라 망을 쓰지 않았습니다\n"; return; }
     const Color me = pos.side_to_move();
@@ -151,7 +160,9 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
         if (t >= TOK_CASTLE) return token_name(t);
         return std::string(t < INFO_NB ? "상대 " : "나의 ") + INFO_NAME[t % INFO_NB];
     };
-    out << "\n" << san << " 를 둔 뒤의 평가: 승률 " << win_percent(-r.value) << "%  (아래 +는 두는 쪽에 유리, 단위 %p)\n"
+    out << "\n" << san << " 를 둔 뒤의 평가: 할인 점수 " << win_percent(-r.value) << "%";
+    if (r.hasWDL) out << "  WDL " << 100 * r.wdl[WDL_LOSS] << "/" << 100 * r.wdl[WDL_DRAW] << "/" << 100 * r.wdl[WDL_WIN] << "%";
+    out << "  (아래 +는 두는 쪽에 유리, 할인 점수 변화 %p)\n"
         << "  " << pad("정보 토큰", 28) << pad("주목", 9) << pad("제거", 9) << pad("2배", 9) << pad("기여", 9) << pad("켜진 수", 9) << "없으면 두는 수\n";
     std::vector<int> ord;
     for (int t = 0; t < TOKEN_NB; ++t)
@@ -166,6 +177,12 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
         out << "  " << pad(label(t), 28) << pad(ex.net().cfg.kind == TK_INFO ? num(100 * r.attention[size_t(t)], false) + "%" : "-", 9) << pad(num(-r.removal[size_t(t)], true), 9)
             << pad(num(-r.doubled[size_t(t)], true), 9) << pad(num(-r.contrib[size_t(t)], true), 9) << pad(std::to_string(r.active[size_t(t)]), 9)
             << (alt[size_t(t)] == base ? "그대로" : game::to_san(pos, alt[size_t(t)])) << "\n";
+    if (!r.registerAttention.empty()) {
+        out << "\n레지스터 주목:";
+        for (size_t i = 0; i < r.registerAttention.size(); ++i)
+            out << "  R" << i + 1 << " " << 100 * r.registerAttention[i] << "%";
+        out << "\n";
+    }
     const Features& f = ex.features();
     const int kind = ex.net().cfg.kind;
     if (kind != TK_INFO) {
@@ -197,8 +214,10 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
         std::array<double, TOKEN_NB> att{}, rem{}, dbl{}, con{}, chg{}, act{};
         // 기물별·칸별 망: 기물 종류마다 (공통 0, 아군 1~6, 상대 9~14, 빈 칸 8)
         std::array<double, 16> sAtt{}, sRem{}, sCnt{};
+        std::array<double, 32> regAtt{};  // NetConfig 의 최대 레지스터 수
         int n = 0;
         void add(const Sum& o) {
+            for (size_t k = 0; k < regAtt.size(); ++k) regAtt[k] += o.regAtt[k];
             for (size_t k = 0; k < 16; ++k) { sAtt[k] += o.sAtt[k]; sRem[k] += o.sRem[k]; sCnt[k] += o.sCnt[k]; }
             for (size_t t = 0; t < TOKEN_NB; ++t) {
                 att[t] += o.att[t]; rem[t] += o.rem[t]; dbl[t] += o.dbl[t]; con[t] += o.con[t]; chg[t] += o.chg[t]; act[t] += o.act[t];
@@ -224,6 +243,7 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
                 if (!pos.set(train::sample_fen(g[rng.uniform(g.size())]), si) || !has_legal_move(pos)) continue;
                 if (taken++ >= positions) break;
                 const TokenReport r = ex.position(board_of(pos));
+                for (size_t k = 0; k < r.registerAttention.size(); ++k) s.regAtt[k] += r.registerAttention[k];
                 for (const auto& q : r.slots) {
                     const Features& f = ex.features();
                     const size_t g = size_t(f.square[q.slot] < 0 ? 0 : f.piece[q.slot] ? f.piece[q.slot] : 8);
@@ -287,6 +307,11 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
             << pad(num(total.act[t] / n, 1), 10) << num(norm[t], 3) << "\n";
         if (f) f << token_key(ti) << ',' << total.chg[t] / n << ',' << total.rem[t] / n << ',' << total.dbl[t] / n << ',' << total.con[t] / n << ','
                  << total.att[t] / n << ',' << total.act[t] / n << ',' << norm[t] << "\n";
+    }
+    if (net->cfg.registers) {
+        out << "\n레지스터 평균 주목:" << std::fixed << std::setprecision(1);
+        for (int i = 0; i < net->cfg.registers; ++i) out << "  R" << i + 1 << " " << 100 * total.regAtt[size_t(i)] / n << "%";
+        out << "\n";
     }
     if (net->cfg.kind == TK_INFO) return;
     out << "\n토큰 종류별 (토큰 하나당 평균)\n  " << pad("토큰", 16) << pad("포지션당 수", 13) << pad("주목", 9) << "제거\n";
