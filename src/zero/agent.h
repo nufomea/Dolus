@@ -12,6 +12,7 @@
 // ======================================================================
 #pragma once
 
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -20,12 +21,16 @@
 
 namespace dolus::zero {
 
+// 효용의 표시 척도. 실제 승률이 아닌 점수이다.
 inline double win_percent(double v) { return 50.0 * (v + 1.0); }
 
 struct MoveScore {
     Move move = MOVE_NONE;
     float score = 0;
     bool exact = false;  // 규칙으로 끝난 포지션 (망 평가가 아님)
+    std::array<float, WDL_NB> wdl{};  // 두는 쪽 기준 승·무·패
+    std::array<float, WDL_NB> progress{};  // 같은 관점의 결과별 조건부 진척도
+    bool hasWDL = true;  // 새 형식은 항상 WDL 을 예측한다
 };
 
 // 수를 둔 뒤의 포지션이 규칙으로 끝났으면 true, 두는 쪽 기준 점수를 준다
@@ -57,6 +62,9 @@ public:
             if (!m.exact) {
                 extract(board_of(pos), feats_[slot_.size()], net_->cfg.kind, net_->cfg.tokens);
                 slot_.push_back(int(ms_.size()));
+            } else {
+                m.progress.fill(1.f);  // 이미 끝난 포지션. 실제 결과는 아래 one-hot 에 담는다.
+                m.wdl[m.score > 0 ? WDL_WIN : m.score < 0 ? WDL_LOSS : WDL_DRAW] = 1;
             }
             pos.undo_move(e.move);
             ms_.push_back(m);
@@ -108,7 +116,14 @@ private:
             sc = sc_.data();
         }
         pass_.forward(*net_, ptr_.data(), B, val_.data(), sc);
-        for (int i = 0; i < B; ++i) ms_[size_t(slot_[size_t(i)])].score = -val_[size_t(i)];  // 망은 상대(차례) 기준
+        for (int i = 0; i < B; ++i) {
+            MoveScore& m = ms_[size_t(slot_[size_t(i)])];
+            m.score = -val_[size_t(i)];  // 망은 상대(차례) 기준
+            const float* p = pass_.wdl_prob(i);
+            const float* t = pass_.progress_prob(i);
+            m.wdl = {p[WDL_LOSS], p[WDL_DRAW], p[WDL_WIN]};
+            m.progress = {t[WDL_LOSS], t[WDL_DRAW], t[WDL_WIN]};
+        }
     }
 
     std::shared_ptr<const Net> net_;

@@ -40,6 +40,7 @@
 #include "bench.h"
 #include "../game/match.h"
 #include "../zero/explain.h"
+#include "zero_progress_tests.h"
 
 namespace dolus::test {
 
@@ -2205,119 +2206,87 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
-    t.push_back({"zero", "ViT 역전파 = 수치 미분, 배치 = 하나씩", [](std::string& msg) {
-        for (int kind = 0; kind < zero::TOKEN_KIND_NB; ++kind) {
-        zero::NetConfig c;
-        c.kind = kind;
-        c.d = 24;
-        c.layers = 2;
-        c.heads = 3;
-        c.mlp = 40;
-        c.tokens &= ~(1u << 5);  // 토큰 하나를 끈 상태도 함께 확인
-        zero::Net net(c);
-        net.init(3);
-        std::vector<zero::Features> f;
-        for (const std::string& fen : sample_fens()) {
-            if (f.size() == 5) break;
-            StateInfo si;
-            Position p;
-            p.set(fen, si);
-            f.emplace_back();
-            zero::extract(zero::board_of(p), f.back(), c.kind, c.tokens);
-        }
-        std::vector<const zero::Features*> ptr;
-        for (const auto& x : f) ptr.push_back(&x);
-        const int B = int(ptr.size());
-        const float co[5] = {1.0f, -0.7f, 0.4f, 1.3f, -1.1f};
-        zero::Pass ps;
-        std::vector<float> o(ptr.size()), grad(net.w.size(), 0.0f);
-        auto loss = [&]() {
-            ps.forward(net, ptr.data(), B, o.data());
-            double s = 0;
-            for (int i = 0; i < B; ++i) s += double(co[i]) * o[size_t(i)];
-            return s;
-        };
-        loss();
-        const std::vector<float> all = o;
-        ps.backward(net, ptr.data(), co, grad.data());
-        for (int i = 0; i < B; ++i) {
-            float v;
-            ps.forward(net, &ptr[size_t(i)], 1, &v);
-            DOLUS_CHECK(std::abs(v - all[size_t(i)]) < 1e-5);
-        }
-        // 매개변수 묶음마다 무작위 방향의 방향 미분을 비교
-        util::Rng rng(9);
-        std::vector<std::pair<size_t, size_t>> group = {{net.emb[0], net.emb[3]}, {net.emb[zero::TOK_CASTLE], net.tokBias}, {net.tokBias, net.layer[0].ln1}};
-        for (const zero::Net::Layer& l : net.layer)
-            for (auto r : {std::pair<size_t, size_t>{l.ln1, l.qkv}, {l.qkv, l.qkvB}, {l.qkvB, l.out}, {l.out, l.outB}, {l.outB, l.ln2}, {l.ln2, l.w1},
-                           {l.w1, l.b1}, {l.b1, l.w2}, {l.w2, l.b2}, {l.b2, l.b2 + 24}})
-                group.push_back(r);
-        group.push_back({net.finLN, net.headW});
-        group.push_back({net.headW, net.w.size()});
-        for (const auto& [lo, hi] : group) {
-            double nrm = 0, want = 0;  // 기울기 방향으로 움직인다: 방향 미분 = |g|
-            for (size_t i = lo; i < hi; ++i) nrm += double(grad[i]) * grad[i];
-            nrm = std::sqrt(nrm);
-            DOLUS_CHECK_MSG(nrm > 1e-7, std::to_string(lo));
-            const std::vector<float> keep = net.w;
-            const double eps = 3e-4;  // 더 크면 ReLU 꺾임·곡률 오차가 보인다
-            for (size_t i = lo; i < hi; ++i) net.w[i] = float(keep[i] + eps * grad[i] / nrm);
-            want = loss();
-            for (size_t i = lo; i < hi; ++i) net.w[i] = float(keep[i] - eps * grad[i] / nrm);
-            want = (want - loss()) / (2 * eps);
-            net.w = keep;
-            DOLUS_CHECK_MSG(std::abs(want - nrm) < 0.01 * nrm + 1e-3, std::to_string(lo) + " 수치 " + std::to_string(want) + " 역전파 " + std::to_string(nrm));
-        }
-        }
+    t.push_back({"zero", "WDL·조건부 진척도·v4 망 검증", zero_progress_tests});
+    t.push_back({"zero", "규칙 증명 및 두 사전학습 데이터 파일", [](std::string& msg) {
+        std::ostringstream out;
+        const bool ok = zero::proof_tests(out) && zero::pretrain_data_tests(out);
+        if (!ok) msg = out.str();
+        return ok;
+    }});
+
+    t.push_back({"zero", "시간 기반 LR, 정답 마스킹, 종국 진척도", [](std::string& msg) {
+        zero::ZeroConfig c;
+        c.lr_cycle_minutes = 10;
+        c.warmup_minutes = 2;
+        c.lr_cycle_decay = 0.5;
+        DOLUS_CHECK(c.valid(&msg));
+        DOLUS_CHECK(zero::zero_lr(c, 0) == c.lr_min);
+        DOLUS_CHECK(std::abs(zero::zero_lr(c, 120) - c.lr) < 1e-12);
+        DOLUS_CHECK(zero::zero_lr(c, 599) < c.lr_min + 1e-8);
+        DOLUS_CHECK(zero::zero_lr(c, 600) == c.lr_min);
+        DOLUS_CHECK(zero::zero_lr(c, 720) < c.lr && zero::zero_lr(c, 720) > c.lr_min);
+        const double lr = zero::zero_lr(c, 1400);
+        c.train_minutes *= 10;
+        DOLUS_CHECK(zero::zero_lr(c, 1400) == lr);
+        DOLUS_CHECK(zero::progress_target(0, c.progress_tau) == 1.f);
+        DOLUS_CHECK(zero::progress_target(10, c.progress_tau) > zero::progress_target(100, c.progress_tau));
+        c.d_model = c.mlp = 16; c.layers = 1; c.heads = 2;
+        zero::NetConfig nc; DOLUS_CHECK(c.net_config(nc));
+        zero::Net net(nc); net.init(1);
+        Position pos; StateInfo si; DOLUS_CHECK(pos.set(StartFEN, si));
+        auto x = train::pack(pos);
+        zero::GradWorker gw; std::vector<float> grad;
+        std::vector<const train::PackedSample*> b = {&x};
+        x.result = 2; x.plies_to_end = UINT16_MAX;
+        gw.run(net, b, {0}, 1, grad);
+        DOLUS_CHECK(gw.known == 0 && gw.distance_known == 0);
+        for (float g : grad) DOLUS_CHECK(g == 0);
+        x.result = 1;
+        gw.run(net, b, {0}, 1, grad);
+        DOLUS_CHECK(gw.known == 1 && gw.distance_known == 0 && grad[net.wdlB] < 0);
+        for (int j = 0; j < 3; ++j) DOLUS_CHECK(grad[net.progressB + j] == 0);
+        x.plies_to_end = 1;
+        gw.run(net, b, {0}, 1, grad);
+        DOLUS_CHECK(gw.distance_known == 1 && grad[net.progressB] != 0 && grad[net.progressB + 1] == 0 && grad[net.progressB + 2] == 0);
         return true;
     }});
 
-    t.push_back({"zero", "한 수 메이트 선택, 할인 목표값, 저장·재개", [](std::string& msg) {
-        zero::ZeroConfig c;
-        for (const char* kind : zero::TOKEN_KIND_KEY) {
-        c.token_kind = kind;
-        c.d_model = 16;
-        c.layers = 1;
-        c.heads = 2;
-        c.mlp = 16;
-        c.games_per_gen = 4;
-        c.batch = 16;
-        c.max_gens = 2;
-        c.eval_every = 0;
-        c.lambda = 1;
-        zero::NetConfig nc;
-        DOLUS_CHECK(c.net_config(nc));
-        auto net = std::make_shared<zero::Net>(nc);
-        net->init(1);
-        zero::Agent a(net);
-        StateInfo si;
-        Position p;
-        p.set("6k1/5ppp/8/8/8/8/8/3R2K1 w - - 0 1", si);
-        DOLUS_CHECK(game::to_uci(a.evaluate(p)[size_t(a.pick())].move) == "d1d8");
-        // λ = 1: 목표값 = ±γ^(남은 수), 결과 부호와 일치
-        int decisive = 0;
-        for (uint64_t s = 0; s < 40; ++s) {
-            std::vector<train::PackedSample> g;
-            const zero::GameStats gs = zero::play_selfplay_game(a, c, s, g);
-            decisive += gs.mate;
-            for (const train::PackedSample& x : g) {
-                const double want = gs.result ? x.result * std::pow(c.gamma, double(x.plies_to_end)) : 0.0;
-                DOLUS_CHECK_MSG(std::abs(x.search_score / 32000.0 - want) < 1e-3, std::to_string(x.search_score) + " " + std::to_string(want * 32000));
+    t.push_back({"zero", "시간 제한 사전학습 2단계·저장·재개·자가 대국", [](std::string& msg) {
+        struct StopAfterRandom : std::stringbuf {
+            std::atomic<bool>& stop;
+            explicit StopAfterRandom(std::atomic<bool>& s) : stop(s) {}
+            int sync() override {
+                if (str().find("random 사전학습 완료") != std::string::npos) stop = true;
+                return 0;
             }
-        }
-        DOLUS_CHECK(decisive > 0);
-        const int rc = std::system("rm -rf runs/.zerotest");
+        };
+        const int rc = std::system("rm -rf runs/.zerothreephase");
         (void)rc;
-        std::string err;
-        std::ostringstream sink;
-        zero::ZeroRun r(".zerotest");
-        DOLUS_CHECK_MSG(r.create(c, &err) && r.train(2, 0, sink, nullptr, &err), err);
-        zero::ZeroRun q(".zerotest");
-        DOLUS_CHECK_MSG(q.open(&err), err);
-        DOLUS_CHECK(q.gen == 2 && q.net->w == r.net->w && zero::Net::load(q.net_path())->w == r.net->w);
-        const int rc2 = std::system("rm -rf runs/.zerotest");
-        (void)rc2;
-        }
+        zero::ZeroConfig c;
+        c.d_model = c.mlp = 16; c.layers = 1; c.heads = 2; c.token_kind = "piece";
+        c.random_pretrain_minutes = c.puzzle_pretrain_minutes = 0.00005;
+        c.random_samples = c.puzzle_samples = 24; c.validation_samples = 12; c.pretrain_mate = 1;
+        c.games_per_gen = 2; c.max_plies = 20; c.batch = 8;
+        c.eval_minutes = 0; c.keep_minutes = 0;
+        std::atomic<bool> stop{false};
+        StopAfterRandom sb(stop); std::ostream sink(&sb);
+        zero::ZeroRun r(".zerothreephase");
+        DOLUS_CHECK_MSG(r.create(c, &msg) && r.train(1, 5, sink, &stop, &msg), msg);
+        DOLUS_CHECK(r.phase() == 1 && r.optimizer_steps() > 0 && stop);
+        DOLUS_CHECK(util::file_exists(r.dir() + "/random.d4data") && !util::file_exists(r.dir() + "/puzzle.d4data"));
+        zero::ZeroRun q(".zerothreephase");
+        DOLUS_CHECK_MSG(q.open(&msg), msg);
+        DOLUS_CHECK(q.phase() == 1 && q.net->w == r.net->w && q.optimizer_steps() == r.optimizer_steps());
+        std::ostringstream out;
+        DOLUS_CHECK_MSG(q.train(1, 1, out, nullptr, &msg), msg);
+        DOLUS_CHECK(q.phase() == 2 && q.gen > 0);
+        DOLUS_CHECK(util::file_exists(q.dir() + "/puzzle.d4data") && util::file_exists(q.best_path()) && util::file_exists(q.net_path()));
+        zero::ZeroRun again(".zerothreephase");
+        DOLUS_CHECK_MSG(again.open(&msg), msg);
+        DOLUS_CHECK(again.phase() == 2 && again.net->w == q.net->w && again.gen == q.gen);
+        DOLUS_CHECK_MSG(again.train(1, .1, out, nullptr, &msg), msg);
+        DOLUS_CHECK(again.phase() == 2 && again.gen >= q.gen);
+        const int rc2 = std::system("rm -rf runs/.zerothreephase"); (void)rc2;
         return true;
     }});
 
