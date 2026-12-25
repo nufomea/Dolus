@@ -108,7 +108,8 @@ struct ZeroMatchConfig {
 };
 
 // A 대 B: 같은 무작위 오프닝을 색을 바꿔 두 판씩. 결과는 A 기준
-inline game::SprtState run_zero_match(const ZeroMatchConfig& cfg, const std::function<void(const game::SprtState&)>& onGame = {}) {
+inline game::SprtState run_zero_match(const ZeroMatchConfig& cfg, const std::function<void(const game::SprtState&)>& onGame = {},
+                                      const std::function<bool()>& stop = {}) {
     const int pairs = (cfg.games + 1) / 2;
     std::atomic<int> next{0};
     std::atomic<bool> done{false};
@@ -117,15 +118,15 @@ inline game::SprtState run_zero_match(const ZeroMatchConfig& cfg, const std::fun
     st.w = st.d = st.l = 0;
     auto worker = [&]() {
         Player a(cfg.a), b(cfg.b);
-        for (int p; !done && (p = next++) < pairs;) {
+        for (int p; !done && !(stop && stop()) && (p = next++) < pairs;) {
             const game::Opening op = game::pair_opening(cfg.seed, p, cfg.opening_plies, false);
-            for (int side = 0; side < 2 && !done; ++side) {
+            for (int side = 0; side < 2 && !done && !(stop && stop()); ++side) {
                 util::Rng rng(cfg.seed * 7919 + uint64_t(p) * 2 + uint64_t(side));
                 game::Game g;
                 for (Move m : op.moves) g.play(m);
                 a.new_game();
                 b.new_game();
-                while (!g.over()) {
+                while (!g.over() && !(stop && stop())) {
                     if (int(g.ply_count()) >= cfg.max_plies) {
                         g.adjudicate(game::GameResult::DRAW, game::Termination::MAX_PLIES);
                         break;
@@ -135,7 +136,7 @@ inline game::SprtState run_zero_match(const ZeroMatchConfig& cfg, const std::fun
                     if (!g.play(pl.move(g, rng))) g.adjudicate(white ? game::GameResult::BLACK_WIN : game::GameResult::WHITE_WIN);
                 }
                 std::lock_guard<std::mutex> lk(mtx);
-                if (done) break;
+                if (done || !g.over()) break;
                 if (g.result() == game::GameResult::DRAW) ++st.d;
                 else ++((g.result() == game::GameResult::WHITE_WIN) == (side == 0) ? st.w : st.l);
                 if (onGame) onGame(st);

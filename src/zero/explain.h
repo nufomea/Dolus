@@ -5,7 +5,7 @@
 //
 // 정보별 지표 (docs/DOLUS4.md §5). 기물별·칸별 망에서는 슬롯(기물·칸)마다의 표도 함께 낸다:
 //   주목     CLS 토큰이 그 토큰에 준 어텐션 비율 (층·머리 평균). "보았다"는 뜻일 뿐 결과를 바꿨다는 뜻은 아니다
-//   제거     그 토큰의 가중치를 0 으로 했을 때 할인 가치의 표시 점수가 얼마나 달라지나 (원래 − 제거, %p). 가장 믿을 만한 지표
+//   제거     그 토큰의 가중치를 0 으로 했을 때 효용의 표시 점수가 얼마나 달라지나 (원래 − 제거, %p). 가장 믿을 만한 지표
 //   2배      가중치를 2배로 했을 때 (2배 − 원래, %p)
 //   기여     입력 × 기울기의 합 (1차 근사, %p). 칸 단위로 쪼갤 수 있다
 //   수 변경  그 토큰을 없애면 최선수가 바뀌는 비율
@@ -27,7 +27,8 @@ namespace dolus::zero {
 struct TokenReport {
     double value = 0;  // 망 평가 (차례 기준 −1 ~ 1)
     std::array<float, WDL_NB> wdl{};
-    bool hasWDL = false;
+    std::array<float, WDL_NB> progress{};
+    bool hasWDL = true;
     std::vector<double> registerAttention;  // 보드 슬롯과 같은 분모의 CLS 주목
     std::array<double, TOKEN_NB> attention{}, removal{}, doubled{}, contrib{};
     std::array<int, TOKEN_NB> active{};  // 켜진 특징 수
@@ -62,8 +63,8 @@ public:
         float v1;
         pass_.forward(*net_, p.data(), 1, &v1);
         const std::vector<double> att = pass_.cls_attention(*net_, 0);
-        r.hasWDL = net_->cfg.wdl;
-        if (r.hasWDL) std::copy_n(pass_.wdl_prob(0), WDL_NB, r.wdl.begin());
+        std::copy_n(pass_.wdl_prob(0), WDL_NB, r.wdl.begin());
+        std::copy_n(pass_.progress_prob(0), WDL_NB, r.progress.begin());
         r.registerAttention.assign(att.begin() + f_.slots, att.end());
         grad_.assign(net_->w.size(), 0.0f);
         const float one = 1;
@@ -140,11 +141,12 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
     if (base == MOVE_NONE) { out << "합법수가 없습니다\n"; return; }
     std::vector<MoveScore> ms = ex.agent().evaluate(pos);
     std::stable_sort(ms.begin(), ms.end(), [](const MoveScore& a, const MoveScore& b) { return a.score > b.score; });
-    out << std::fixed << std::setprecision(1) << "후보 수 (두는 쪽 할인 점수 및 승/무/패)\n";
+    out << std::fixed << std::setprecision(1) << "후보 수 (두는 쪽 효용 점수 및 승/무/패)\n";
     for (int i = 0; i < topMoves && i < int(ms.size()); ++i) {
         const MoveScore& m = ms[size_t(i)];
         out << "  " << (i + 1) << ". " << pad(game::to_san(pos, m.move), 9) << win_percent(m.score) << "%";
         if (m.hasWDL) out << "  WDL " << 100 * m.wdl[WDL_WIN] << "/" << 100 * m.wdl[WDL_DRAW] << "/" << 100 * m.wdl[WDL_LOSS] << "%";
+        out << "  t " << std::setprecision(3) << m.progress[WDL_WIN] << "/" << m.progress[WDL_DRAW] << "/" << m.progress[WDL_LOSS] << std::setprecision(1);
         out << (m.exact ? "  (규칙으로 확정)" : "") << "\n";
     }
     const std::string san = game::to_san(pos, ms[0].move);
@@ -160,9 +162,10 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
         if (t >= TOK_CASTLE) return token_name(t);
         return std::string(t < INFO_NB ? "상대 " : "나의 ") + INFO_NAME[t % INFO_NB];
     };
-    out << "\n" << san << " 를 둔 뒤의 평가: 할인 점수 " << win_percent(-r.value) << "%";
+    out << "\n" << san << " 를 둔 뒤의 평가: 효용 점수 " << win_percent(-r.value) << "%";
     if (r.hasWDL) out << "  WDL " << 100 * r.wdl[WDL_LOSS] << "/" << 100 * r.wdl[WDL_DRAW] << "/" << 100 * r.wdl[WDL_WIN] << "%";
-    out << "  (아래 +는 두는 쪽에 유리, 할인 점수 변화 %p)\n"
+    out << "  t " << std::setprecision(3) << r.progress[WDL_LOSS] << "/" << r.progress[WDL_DRAW] << "/" << r.progress[WDL_WIN] << std::setprecision(1);
+    out << "  (아래 +는 두는 쪽에 유리, 효용 점수 변화 %p)\n"
         << "  " << pad("정보 토큰", 28) << pad("주목", 9) << pad("제거", 9) << pad("2배", 9) << pad("기여", 9) << pad("켜진 수", 9) << "없으면 두는 수\n";
     std::vector<int> ord;
     for (int t = 0; t < TOKEN_NB; ++t)
@@ -235,7 +238,8 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
             std::vector<train::PackedSample> g;
             Agent a(net);
             const uint64_t id = uint64_t(game++);
-            play_selfplay_game(a, c, seed * 1000003 + id, g);
+            play_selfplay_game(a, c, seed * 1000003 + id, g, -1, {}, true);
+            if (g.empty()) continue;  // 시작 포지션을 생성하지 못한 경우
             util::Rng rng(seed ^ (id * 7919 + 13));
             for (int k = 0; k < 4 && taken < positions; ++k) {  // 한 게임에서 4 포지션만 (비슷한 포지션 중복 방지)
                 Position pos;

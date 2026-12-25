@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <functional>
 #include <limits>
 #include <string>
 #include <unordered_set>
@@ -157,7 +158,7 @@ inline bool make_position(util::Rng& rng, bool draw, Position& pos, StateInfo& s
 // 외부 테스트/검증에서도 사용할 수 있는 제한된 정확 증명. 노드 예산 소진은 미증명으로 반환된다.
 inline ProofResult prove_position(Position& pos, int max_plies, int max_nodes = 20000) {
     bool exhausted = false;
-    if (max_plies < 0 || max_plies > 6 || max_nodes <= 0) return {};
+    if (max_plies < 0 || max_plies > 16 || max_nodes <= 0) return {};
     return proof_detail::solve(pos, max_plies, max_nodes, exhausted);
 }
 
@@ -200,7 +201,7 @@ struct ProofStats {
 // 실패 시 원래 out 은 그대로 남는다.
 inline bool generate_proof_batch(uint64_t seed, int count, int max_mate, double gamma,
                                  std::vector<train::PackedSample>& out, ProofStats* stats = nullptr,
-                                 const ProofKeys* exclude = nullptr) {
+                                 const ProofKeys* exclude = nullptr, const std::function<bool()>& stop = {}) {
     if (count < 1 || count > 100000 || max_mate < 1 || max_mate > 3 || !std::isfinite(gamma) || gamma <= 0 || gamma > 1)
         return false;
     util::Rng rng(seed);
@@ -232,6 +233,7 @@ inline bool generate_proof_batch(uint64_t seed, int count, int max_mate, double 
     // 한 후보 수당 독립 예산: 어려운 정답 한 개 때문에 전체 사전학습이 멈추지 않게 한다.
     constexpr int childBudget = 8000;
     while (int(got.size()) < count && local.attempts < maxAttempts) {
+        if (stop && stop()) return false;
         ++local.attempts;
         const bool wantDraw = local.wdl[1] < goal[1]
             && ((local.wdl[0] >= goal[0] && local.wdl[2] >= goal[2]) || rng.uniform(3) == 0);

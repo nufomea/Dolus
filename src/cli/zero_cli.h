@@ -19,10 +19,10 @@ namespace dolus::cli {
 inline int zero_usage(std::ostream& out) {
     out << "Dolus 4 예비 버전: 한 수 앞만 보는 ViT (docs/DOLUS4.md)\n"
            "  zero new <실행> [키=값 ...]            새 학습 실행 만들기 (키는 zero config <실행>)\n"
-           "  zero train <실행> [sec N] [threads N]  학습 시작/이어하기. 실행 중 stop: 그 세대를 마치고 저장\n"
+           "  zero train <실행> [sec N] [threads N]  시간 기반 학습 시작/이어하기. 실행 중 stop: 안전하게 저장\n"
            "  zero config <실행> [키=값 ...]         설정 보기 / 바꾸기 (망 구조는 바꿀 수 없음)\n"
            "  zero status <실행>\n"
-           "  zero eval <망> [FEN]                   모든 수의 할인 가치와 WDL\n"
+           "  zero eval <망> [FEN]                   모든 수의 WDL·조건부 진척도·선택 점수\n"
            "  zero explain <망> [FEN]                토큰별·칸별로 무엇을 보고 판단했는지\n"
            "  zero stats <망> [포지션 수] [csv 파일] 여러 포지션 평균 중요도\n"
            "  zero tweak <망> <토큰> <배율> <새 망>  토큰의 가중치에 배율을 곱한 망 저장 (0 = 그 정보 제거)\n"
@@ -53,8 +53,17 @@ inline bool apply_pairs(const std::vector<std::string>& w, size_t i, zero::ZeroC
     for (; i < w.size(); ++i) {
         const size_t eq = w[i].find('=');
         const std::string k = w[i].substr(0, eq);
-        if (eq == std::string::npos || !c.set(k, w[i].substr(eq + 1))) { out << "잘못된 설정: " << w[i] << "\n"; return false; }
-        if (existing && zero::ZeroConfig::structural(k)) { out << k << " 은 새 실행에서만 정할 수 있습니다\n"; return false; }
+        zero::ZeroConfig proposed = c;
+        if (eq == std::string::npos || !proposed.set(k, w[i].substr(eq + 1))) { out << "잘못된 설정: " << w[i] << "\n"; return false; }
+        if (existing && zero::ZeroConfig::structural(k)) {
+            auto get = [&](zero::ZeroConfig& z) {
+                std::ostringstream value;
+                z.each([&](const char* key, auto& v) { if (k == key) value << std::setprecision(17) << v; });
+                return value.str();
+            };
+            if (get(c) != get(proposed)) { out << k << " 은 새 실행에서만 정할 수 있습니다\n"; return false; }
+        }
+        c = proposed;
     }
     std::string why;
     if (!c.valid(&why)) { out << "설정 오류: " << why << "\n"; return false; }
@@ -74,9 +83,10 @@ inline void zero_play(std::shared_ptr<zero::Net> net, Color human, const std::st
             const zero::MoveScore m = ex.agent().scores()[size_t(i)];
             const std::string san = game::to_san(g.pos(), m.move);
             g.play(m.move);
-            out << "Dolus 4: " << san << "  (할인 가치 " << std::fixed << std::setprecision(3) << m.score;
+            out << "Dolus 4: " << san << "  (선택 점수 " << std::fixed << std::setprecision(3) << m.score;
             if (m.hasWDL) out << ", W/D/L " << std::setprecision(1) << 100 * m.wdl[0] << "/"
-                              << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%";
+                              << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%"
+                              << ", t(W/D/L) " << std::setprecision(3) << m.progress[0] << "/" << m.progress[1] << "/" << m.progress[2];
             out << ")\n";
         }
         print_board(out, g.pos(), human == BLACK, g.last_move());
@@ -170,13 +180,6 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         if (!r.open(&err)) { out << "실패: " << err << "\n"; return 1; }
         if (c == "config") {
             if (w.size() > 3) {
-                if (r.pretraining_pending()) for (size_t i = 3; i < w.size(); ++i) {
-                    const std::string key = w[i].substr(0, w[i].find('='));
-                    if (key == "seed" || key == "gamma") {
-                        out << "사전학습 동안 seed 와 gamma 는 바꿀 수 없습니다\n";
-                        return 1;
-                    }
-                }
                 if (!apply_pairs(w, 3, r.cfg, true, out) || !r.cfg.save(r.dir() + "/config.cfg")) return 1;
             }
             r.cfg.each([&](const char* k, auto& v) { out << "  " << pad(k, 18) << v << "\n"; });
@@ -190,7 +193,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
             std::string line;
             while (!end) {
                 while (util::AsyncInput::instance().try_pop(line))
-                    if (line == "stop") { stop = true; out << "이 세대를 마치고 저장합니다\n" << std::flush; }
+                    if (line == "stop") { stop = true; out << "진행 중인 작업을 안전하게 마치고 저장합니다\n" << std::flush; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
         });
@@ -262,7 +265,8 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         for (const MoveScore& m : ms) {
             out << "  " << pad(game::to_san(pos, m.move), 9) << std::fixed << std::setprecision(3) << m.score;
             if (m.hasWDL) out << "  W/D/L " << std::setprecision(1) << 100 * m.wdl[0] << "/"
-                              << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%";
+                              << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%"
+                              << ", t(W/D/L) " << std::setprecision(3) << m.progress[0] << "/" << m.progress[1] << "/" << m.progress[2];
             out << (m.exact ? "  (규칙으로 확정)" : "") << "\n";
         }
     }
