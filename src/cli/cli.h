@@ -4,7 +4,7 @@
 // 책임: 메인 메뉴 REPL.
 //
 // 포함할 내용:
-//   - int run_cli(int argc, char** argv) : 'uci' 입력(또는 ./dolus3 uci)이면 UCI 모드, 터미널이 아니면 배너·프롬프트 생략, 메뉴: play, analyze, train, test, bench, uci, set/show/save, help, quit
+//   - int run_cli(int argc, char** argv) : 'uci' 입력(또는 ./dolus3 uci)이면 UCI 모드, 터미널이 아니면 배너·프롬프트 생략, 메뉴: play, analyze, review, train, test, bench, uci, set/show/save, help, quit
 //
 // 사용처: main.cpp
 // 구현 규칙: 헤더 구현(inline 함수/변수), namespace dolus::cli, 상대 경로 include.
@@ -23,6 +23,7 @@
 #include "settings.h"
 #include "../util/version.h"
 #include "play_session.h"
+#include "review_cli.h"
 #include "train_cli.h"
 #include "uci.h"
 #include "../test/test_runner.h"
@@ -34,6 +35,7 @@ inline void print_help() {
                  "  play                 대국 세션 (기본: 엔진이 흑)\n"
                  "  analyze              분석 전용 세션\n"
                  "  play|analyze fen <FEN>  지정 국면에서 시작\n"
+                 "  review <기보.pgn> [depth N] ...  기보 평가 (review 만 입력하면 도움말)\n"
                  "  set <키> <값>        설정 변경 (show 로 키 목록)\n"
                  "  show                 현재 설정\n"
                  "  save                 설정을 dolus.cfg 에 저장\n"
@@ -101,6 +103,7 @@ inline bool execute(CliState& st, const std::vector<std::string>& w, int& status
         if (w.size() > 1) a.push_back(w[1]);
         test::run_test_command(a);
     } else if (c == "train") status = run_train_command(w);
+    else if (c == "review") status = run_review_command(w, st.settings);
     else if (c == "uci") {
         util::AsyncInput::instance().start();
         status = uci_loop(st.settings, st.engine);
