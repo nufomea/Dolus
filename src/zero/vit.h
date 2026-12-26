@@ -1,12 +1,12 @@
 // ======================================================================
 // Dolus 4 (예비) — src/zero/vit.h
 // ======================================================================
-// 책임: 승·무·패 및 조건부 진척도 ViT 의 순전파·역전파·저장 (외부 라이브러리 없음, float32).
+// 책임: Policy·승무패·조건부 진척도 ViT 의 순전파·역전파·저장 (외부 라이브러리 없음, float32).
 //
 // 구조 (docs/DOLUS4.md §3):
 //   토큰 하나의 입력 = 편향 + Σ 배율[정보] · 임베딩[정보][특징]     (배율은 해석용, 평소 1)
-//   [CLS] + 정보별·기물별·칸별 토큰 + 학습 가능한 레지스터 → L × { x += 어텐션(LN x), x += MLP(LN x) (ReLU) } → LN → CLS
-//   CLS 에서 승·무·패 확률(softmax)와 각 결과의 조건부 진척도(sigmoid)를 출력한다. 모두 차례인 쪽 기준이다.
+//   [CLS] + 정보별·기물별·칸별 토큰 + 학습 가능한 레지스터 → L × { x += 어텐션(RMSNorm x), x += SwiGLU(RMSNorm x) } → RMSNorm → CLS
+//   CLS 에서 합법수 Policy, 승·무·패 확률(softmax)과 각 결과의 조건부 진척도(sigmoid)를 출력한다. 모두 차례인 쪽 기준이다.
 //   효용 = P(승)·t승 − P(패)·t패 는 빠른 승리와 늦은 패배에 유리한 수 선택용 척도이다.
 //
 // 포함할 내용:
@@ -17,6 +17,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -24,6 +26,7 @@
 #include <vector>
 
 #include "features.h"
+#include "policy.h"
 #include "../util/fileio.h"
 #include "../util/rng.h"
 
@@ -108,17 +111,17 @@ inline float fast_exp(float x) {  // 상대 오차 약 1e-7·수 배, 자동 벡
 enum WDLClass { WDL_WIN = 0, WDL_DRAW = 1, WDL_LOSS = 2, WDL_NB = 3 };
 
 struct NetConfig {
-    int d = 128, layers = 4, heads = 4, mlp = 256;
-    uint32_t tokens = (1u << TOKEN_NB) - 1;  // 켜진 정보 비트
-    int kind = TK_INFO;                      // 토큰화 방식
-    int registers = 4;                      // 위치 정보가 없는 학습 가능 토큰 수
+    int d = 64, layers = 3, heads = 4, mlp = 96;
+    uint32_t tokens = FEATURE_MASK;  // 켜진 정보 비트
+    int kind = TK_PIECE;                      // 토큰화 방식
+    int registers = 2;                      // 위치 정보가 없는 학습 가능 토큰 수
     bool operator==(const NetConfig& o) const {
         return d == o.d && layers == o.layers && heads == o.heads && mlp == o.mlp && tokens == o.tokens && kind == o.kind
             && registers == o.registers;
     }
     bool valid() const {
         return d >= 16 && d <= 1024 && layers >= 1 && layers <= 24 && heads >= 1 && d % heads == 0 && mlp >= 16 && mlp <= 4096
-            && tokens && tokens < (1u << TOKEN_NB) && kind >= 0 && kind < TOKEN_KIND_NB && registers >= 0 && registers <= 32;
+            && tokens && !(tokens & ~FEATURE_MASK) && (kind == TK_PIECE || kind == TK_SQUARE) && registers >= 0 && registers <= 32;
     }
 };
 
@@ -129,9 +132,9 @@ public:
 
     // 매개변수 위치
     size_t emb[TOKEN_NB] = {}, tokBias = 0, finLN = 0;
-    size_t registerW = 0, wdlW = 0, wdlB = 0, progressW = 0, progressB = 0;
+    size_t registerW = 0, wdlW = 0, wdlB = 0, progressW = 0, progressB = 0, policyW = 0, policyB = 0;
     struct Layer {
-        size_t ln1, qkv, qkvB, out, outB, ln2, w1, b1, w2, b2;  // ln: 이득 d, 편향 d
+        size_t ln1, qkv, qkvB, out, outB, ln2, w1, b1, w2, b2;  // RMSNorm: 이득 d. w1/b1 은 [gate, up] 두 투영.
     };
     std::vector<Layer> layer;
 
@@ -146,13 +149,15 @@ public:
         for (int t = 0; t < TOKEN_NB; ++t) emb[t] = take(size_t(info_rows(c.kind, t)) * d);
         tokBias = take(size_t(slot_biases(c.kind)) * d);  // [0] = CLS (features.h slot_biases)
         for (int l = 0; l < c.layers; ++l)
-            layer.push_back({take(2 * d), take(3 * d * d), take(3 * d), take(d * d), take(d), take(2 * d), take(d * m), take(m), take(m * d), take(d)});
-        finLN = take(2 * d);
+            layer.push_back({take(d), take(3 * d * d), take(3 * d), take(d * d), take(d), take(d), take(2 * d * m), take(2 * m), take(m * d), take(d)});
+        finLN = take(d);
         registerW = take(size_t(c.registers) * d);
         wdlW = take(size_t(WDL_NB) * d);  // 클래스별 d 개
         wdlB = take(WDL_NB);
         progressW = take(size_t(WDL_NB) * d);
         progressB = take(WDL_NB);
+        policyW = take(size_t(POLICY_NB) * d);
+        policyB = take(POLICY_NB);
         w.assign(n, 0.0f);
     }
 
@@ -174,19 +179,20 @@ public:
             std::fill_n(w.begin() + long(l.ln2), d, 1.0f);
             fill(l.qkv, 3 * d * d, 1.0 / std::sqrt(double(d)));
             fill(l.out, d * d, res / std::sqrt(double(d)));
-            fill(l.w1, d * m, std::sqrt(2.0 / double(d)));
+            fill(l.w1, 2 * d * m, 1.0 / std::sqrt(double(d)));
             fill(l.w2, m * d, res / std::sqrt(double(m)));
         }
         std::fill_n(w.begin() + long(finLN), d, 1.0f);
         fill(registerW, size_t(cfg.registers) * d, 0.1);
         fill(wdlW, size_t(WDL_NB) * d, 0.01);
         fill(progressW, size_t(WDL_NB) * d, 0.01);
+        fill(policyW, size_t(POLICY_NB) * d, 0.01);
     }
 
     // ---- 파일: "D4ZN" | 버전 | 구조 | 매개변수 | crc32
     void write(util::BinWriter& b) const {
         b.bytes("D4ZN", 4);
-        b.u32(4);  // WDL·조건부 진척도, 이전 할인 가치 망과 호환되지 않는다.
+        b.u32(5);  // Policy·SwiGLU·RMSNorm, 이전 망과 호환되지 않는다.
         b.u32(uint32_t(cfg.d));
         b.u32(uint32_t(cfg.layers));
         b.u32(uint32_t(cfg.heads));
@@ -206,7 +212,7 @@ public:
         r.bytes(magic, 4);
         const uint32_t ver = r.u32();
         if (!r.ok() || std::memcmp(magic, "D4ZN", 4)) return fail("Dolus 4 망 파일이 아닙니다");
-        if (ver != 4) return fail("망 버전이 다릅니다 (WDL·진척도 v4 필요). 새 실행을 만드세요");
+        if (ver != 5) return fail("망 버전이 다릅니다 (Policy·SwiGLU v5 필요). 새 실행을 만드세요");
         NetConfig c;
         c.d = int(r.u32());
         c.layers = int(r.u32());
@@ -245,13 +251,38 @@ public:
     }
 };
 
+// ---------------------------------------------------------------- 첫 레이어 추론 캐시
+// 토큰 자체가 같다면 RMSNorm 과 첫 QKV 는 다른 토큰에 의존하지 않는다.
+// 키는 절대 칸(기물/칸), 정보 또는 고정 토큰 번호. 해시 충돌에 의존하지 않고
+// 희소 특징과 값 전체를 비교한다. 가중치 갱신 시 호출자가 반드시 clear() 한다.
+struct FirstLayerCache {
+    struct Row {
+        bool valid = false;
+        uint8_t bias = 0;
+        int8_t piece = 0, square = -1;
+        std::vector<uint32_t> features;
+        std::vector<float> values, input, normalized, unit, qkv;
+        float inv = 0;
+    };
+    const Net* owner = nullptr;
+    std::array<Row, 256> rows{};
+    uint64_t hits = 0, misses = 0;
+    std::vector<float> packedQKV;  // 첫 QKV 가중치는 망당 한 번만 16열 단위로 패킹한다.
+    void clear() {
+        owner = nullptr;
+        for (Row& row : rows) row.valid = false;
+        hits = misses = 0;
+        packedQKV.clear();
+    }
+};
+
 // ---------------------------------------------------------------- 배치 순전파·역전파 (쓰레드마다 하나)
 class Pass {
 public:
     // scale: 포지션마다 TOKEN_NB 개의 정보별 배율 (null = 모두 1). slotOff[b]: 특징을 지울 슬롯 (−1 = 없음). out[i] = P(승)·t승 − P(패)·t패
     // wdlOut, progressOut: 포지션마다 W,D,L 확률·조건부 진척도 세 개씩 (각각 선택 사항).
     // 포지션마다 토큰 수가 달라도 채움 없이 이어 붙인다: b 번째 포지션의 행 = [off_[b], off_[b + 1])
-    void forward(const Net& net, const Features* const* f, int B, float* out, const float* scale = nullptr, const int* slotOff = nullptr, float* wdlOut = nullptr, float* progressOut = nullptr) {
+    void forward(const Net& net, const Features* const* f, int B, float* out, const float* scale = nullptr, const int* slotOff = nullptr, float* wdlOut = nullptr, float* progressOut = nullptr, const std::vector<Move>* legal = nullptr, FirstLayerCache* cache = nullptr) {
         const int d = net.cfg.d, L = net.cfg.layers, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H;
         const float* w = net.w.data();
         off_.assign(1, 0);
@@ -272,16 +303,25 @@ public:
         c_.resize(size_t(L));
         for (Cache& c : c_) {
             fit(c.n1, RD);
+            fit(c.u1, RD);
             fit(c.is1, size_t(R));
             fit(c.qkv, 3 * RD);
             fit(c.att, AN);
             fit(c.z, RD);
             fit(c.n2, RD);
+            fit(c.u2, RD);
             fit(c.is2, size_t(R));
             fit(c.h, size_t(R) * m);
+            fit(c.pre, size_t(R) * 2 * m);
+        }
+        // 증분 캐시는 추론 전용이고 해석 배율이 적용된 경우에는 건너뛴다.
+        const bool cached = cache && B == 1 && !scale && !slotOff;
+        if (cached) {
+            if (cache->owner != &net) { cache->clear(); cache->owner = &net; }
+            first_cached(net, *f[0], *cache);
         }
         // 임베딩
-        for (int b = 0; b < B; ++b) {
+        if (!cached) for (int b = 0; b < B; ++b) {
             const Features& F = *f[b];
             float* x = &x_[off_[size_t(b)] * d];
             std::memcpy(x, w + net.tokBias, size_t(d) * 4);
@@ -304,9 +344,11 @@ public:
         for (int l = 0; l < L; ++l) {
             const Net::Layer& p = net.layer[size_t(l)];
             Cache& c = c_[size_t(l)];
-            norm(R, d, x_.data(), w + p.ln1, c.n1.data(), c.is1.data());
-            rows(R, 3 * d, w + p.qkvB, c.qkv.data());
-            gemm(R, d, 3 * d, c.n1.data(), d, w + p.qkv, 3 * d, c.qkv.data(), 3 * d);
+            if (!(cached && l == 0)) {
+                norm(R, d, x_.data(), w + p.ln1, c.n1.data(), c.u1.data(), c.is1.data());
+                rows(R, 3 * d, w + p.qkvB, c.qkv.data());
+                gemm(R, d, 3 * d, c.n1.data(), d, w + p.qkv, 3 * d, c.qkv.data(), 3 * d);
+            }
             std::fill_n(c.z.begin(), RD, 0.0f);
             std::fill_n(c.att.begin(), AN, 0.0f);
             for (int b = 0; b < B; ++b)
@@ -322,10 +364,14 @@ public:
             add_rows(R, d, w + p.outB, x_.data());
             gemm(R, d, d, c.z.data(), d, w + p.out, d, x_.data(), d);
 
-            norm(R, d, x_.data(), w + p.ln2, c.n2.data(), c.is2.data());
-            rows(R, m, w + p.b1, c.h.data());
-            gemm(R, d, m, c.n2.data(), d, w + p.w1, m, c.h.data(), m);
-            for (size_t i = 0; i < size_t(R) * m; ++i) c.h[i] = c.h[i] > 0 ? c.h[i] : 0.0f;
+            norm(R, d, x_.data(), w + p.ln2, c.n2.data(), c.u2.data(), c.is2.data());
+            rows(R, 2 * m, w + p.b1, c.pre.data());
+            gemm(R, d, 2 * m, c.n2.data(), d, w + p.w1, 2 * m, c.pre.data(), 2 * m);
+            for (int r = 0; r < R; ++r)
+                for (int i = 0; i < m; ++i) {
+                    const float* pre = &c.pre[size_t(r) * 2 * m];
+                    c.h[size_t(r) * m + i] = pre[i] * sigmoid(pre[i]) * pre[m + i];
+                }
             add_rows(R, d, w + p.b2, x_.data());
             gemm(R, m, d, c.h.data(), m, w + p.w2, d, x_.data(), d);
         }
@@ -336,7 +382,14 @@ public:
         wdlLog_.resize(wdl_.size());
         progress_.resize(wdl_.size());
         for (int b = 0; b < B; ++b) std::memcpy(&cls_[size_t(b) * d], &x_[off_[size_t(b)] * d], size_t(d) * 4);
-        norm(B, d, cls_.data(), w + net.finLN, xf_.data(), isf_.data());
+        fit(uf_, size_t(B) * d);
+        norm(B, d, cls_.data(), w + net.finLN, xf_.data(), uf_.data(), isf_.data());
+        policy_.resize(size_t(B));
+        policyLog_.resize(size_t(B));
+        policyIds_.resize(size_t(B));
+        for (int b = 0; b < B; ++b) {
+            policy_[size_t(b)].clear(); policyLog_[size_t(b)].clear(); policyIds_[size_t(b)].clear();
+        }
         for (int b = 0; b < B; ++b) {
             float logits[WDL_NB];
             for (int k = 0; k < WDL_NB; ++k) {
@@ -368,8 +421,34 @@ public:
             const size_t o = size_t(b) * WDL_NB;
             out_[size_t(b)] = wdl_[o + WDL_WIN] * progress_[o + WDL_WIN] - wdl_[o + WDL_LOSS] * progress_[o + WDL_LOSS];
             if (out) out[b] = out_[size_t(b)];
+            // 합법수만 CLS 의 선형 Policy 헤드에서 계산하고 그 안에서 정규화한다.
+            if (legal && !legal[b].empty()) {
+                auto& ids = policyIds_[size_t(b)];
+                auto& prob = policy_[size_t(b)];
+                auto& logp = policyLog_[size_t(b)];
+                ids.resize(legal[b].size());
+                prob.resize(ids.size()); logp.resize(ids.size());
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    const int id = policy_index(legal[b][j]);
+                    assert(id >= 0 && id < POLICY_NB);
+                    ids[j] = id;
+                    logp[j] = w[net.policyB + size_t(id)]
+                        + dot8(&xf_[size_t(b) * d], w + net.policyW + size_t(id) * d, d);
+                }
+                const float policyMax = *std::max_element(logp.begin(), logp.end());
+                double total = 0;
+                for (float z : logp) total += std::exp(double(z) - policyMax);
+                const double logTotal = std::log(total);
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    logp[j] = float(double(logp[j]) - policyMax - logTotal);
+                    prob[j] = float(std::exp(logp[j]));
+                }
+            }
         }
     }
+
+    const std::vector<float>& policy_prob(int b) const { return policy_[size_t(b)]; }
+    float policy_nll(int b, int j) const { return -policyLog_[size_t(b)][size_t(j)]; }
 
     // 직전 forward 의 WDL / 조건부 진척도 결과.
     const float* wdl_prob(int b) const { return &wdl_[size_t(b) * WDL_NB]; }
@@ -380,7 +459,7 @@ public:
     // (교차 엔트로피라면 확률 − 정답), dProgress[b*3+k] = ∂손실/∂t_bk (sigmoid 이후).
     // nullptr 은 해당 손실을 쓰지 않는다는 뜻. grad(매개변수 크기)에 더한다.
     // 끝난 뒤 input_grad(b, 슬롯) 으로 ∂손실/∂(토큰 입력 행) 을 볼 수 있다 (해석용)
-    void backward(const Net& net, const Features* const* f, const float* dOut, float* grad, const float* dWdlLogits = nullptr, const float* dProgress = nullptr) {
+    void backward(const Net& net, const Features* const* f, const float* dOut, float* grad, const float* dWdlLogits = nullptr, const float* dProgress = nullptr, const std::vector<float>* dPolicy = nullptr) {
         const int d = net.cfg.d, H = net.cfg.heads, m = net.cfg.mlp, dh = d / H, B = B_, R = int(off_.back());
         int NM = 0;
         for (int b = 0; b < B; ++b) NM = std::max(NM, rows_of(b));
@@ -388,9 +467,9 @@ public:
         const float* w = net.w.data();
         fit(g_, RD);
         std::fill_n(g_.begin(), RD, 0.0f);
-        fit(t1_, size_t(R) * std::max(3 * d, m));
-        fit(t2_, size_t(R) * std::max(3 * d, m));
-        fit(wt_, std::max(size_t(d) * std::max(3 * d, m), size_t(NM) * NM));
+        fit(t1_, size_t(R) * std::max(3 * d, 2 * m));
+        fit(t2_, size_t(R) * std::max(3 * d, 2 * m));
+        fit(wt_, std::max(size_t(d) * std::max(3 * d, 2 * m), size_t(NM) * NM));
         fit(xt_, size_t(R) * std::max(d, m));
         // 머리
         fit(gc_, size_t(B) * d);
@@ -416,10 +495,21 @@ public:
                 axpy(d, dl, w + ow, gc);
                 axpy(d, dz, w + ot, gc);
             }
+            if (dPolicy && !dPolicy[b].empty()) {
+                const auto& ids = policyIds_[size_t(b)];
+                assert(dPolicy[b].size() == ids.size());
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    const float g = dPolicy[b][k];
+                    const size_t id = size_t(ids[k]), o = net.policyW + id * d;
+                    grad[net.policyB + id] += g;
+                    axpy(d, g, &xf_[size_t(b) * d], grad + o);
+                    axpy(d, g, w + o, gc);
+                }
+            }
         }
         fit(gc2_, size_t(B) * d);
         std::fill_n(gc2_.begin(), size_t(B) * d, 0.0f);
-        norm_back(B, d, xf_.data(), isf_.data(), w + net.finLN, grad + net.finLN, gc_.data(), gc2_.data());
+        norm_back(B, d, uf_.data(), isf_.data(), w + net.finLN, grad + net.finLN, gc_.data(), gc2_.data());
         for (int b = 0; b < B; ++b) std::memcpy(&g_[off_[size_t(b)] * d], &gc2_[size_t(b) * d], size_t(d) * 4);
 
         fit(kt_, size_t(dh) * NM);
@@ -428,11 +518,17 @@ public:
         for (int l = net.cfg.layers - 1; l >= 0; --l) {
             const Net::Layer& p = net.layer[size_t(l)];
             Cache& c = c_[size_t(l)];
-            // MLP: x += relu(n2·W1 + b1)·W2 + b2
+            // MLP: x += (SiLU(gate) ⊙ up)·W2 + b2
             linear_back(R, m, d, c.h.data(), w + p.w2, grad + p.w2, grad + p.b2, g_.data(), t1_.data());
-            for (size_t i = 0; i < size_t(R) * m; ++i) t1_[i] = c.h[i] > 0 ? t1_[i] : 0.0f;
-            linear_back(R, d, m, c.n2.data(), w + p.w1, grad + p.w1, grad + p.b1, t1_.data(), t2_.data());
-            norm_back(R, d, c.n2.data(), c.is2.data(), w + p.ln2, grad + p.ln2, t2_.data(), g_.data());
+            for (int r = 0; r < R; ++r)
+                for (int i = 0; i < m; ++i) {
+                    const float* pre = &c.pre[size_t(r) * 2 * m];
+                    const float q = sigmoid(pre[i]), g = t1_[size_t(r) * m + i];
+                    t2_[size_t(r) * 2 * m + i] = g * pre[m + i] * q * (1 + pre[i] * (1 - q));
+                    t2_[size_t(r) * 2 * m + m + i] = g * pre[i] * q;
+                }
+            linear_back(R, d, 2 * m, c.n2.data(), w + p.w1, grad + p.w1, grad + p.b1, t2_.data(), t1_.data());
+            norm_back(R, d, c.u2.data(), c.is2.data(), w + p.ln2, grad + p.ln2, t1_.data(), g_.data());
             // 어텐션
             linear_back(R, d, d, c.z.data(), w + p.out, grad + p.out, grad + p.outB, g_.data(), t1_.data());  // t1 = dz
             std::fill_n(t2_.begin(), 3 * RD, 0.0f);  // d(qkv)
@@ -464,7 +560,7 @@ public:
                     gemm(N, N, dh, wt_.data(), N, q, 3 * d, dq + d, 3 * d);
                 }
             linear_back(R, d, 3 * d, c.n1.data(), w + p.qkv, grad + p.qkv, grad + p.qkvB, t2_.data(), t1_.data());
-            norm_back(R, d, c.n1.data(), c.is1.data(), w + p.ln1, grad + p.ln1, t1_.data(), g_.data());
+            norm_back(R, d, c.u1.data(), c.is1.data(), w + p.ln1, grad + p.ln1, t1_.data(), g_.data());
         }
         for (int b = 0; b < B; ++b) {
             const Features& F = *f[b];
@@ -501,7 +597,7 @@ public:
 
 private:
     struct Cache {
-        std::vector<float> n1, is1, qkv, att, z, n2, is2, h;
+        std::vector<float> n1, u1, is1, qkv, att, z, n2, u2, is2, h, pre;
     };
     static void fit(std::vector<float>& v, size_t n) {
         if (v.size() < n) v.resize(n);
@@ -538,34 +634,135 @@ private:
         const float inv = 1.0f / sum8(a, n);
         for (int i = 0; i < n; ++i) a[i] *= inv;
     }
-    // LayerNorm: y = g ⊙ (x − 평균)·is + b,  is = 1/√(분산 + ε)
-    static void norm(int R, int d, const float* x, const float* gb, float* y, float* is) {
-        const float *g = gb, *b = gb + d;
-        for (int r = 0; r < R; ++r, x += d, y += d) {
-            const float mean = sum8(x, d) / float(d);
-            for (int i = 0; i < d; ++i) y[i] = x[i] - mean;
-            const float s = 1.0f / std::sqrt(dot8(y, y, d) / float(d) + 1e-5f);
-            is[r] = s;
-            for (int i = 0; i < d; ++i) y[i] = y[i] * s * g[i] + b[i];
-        }
-    }
-    // dy(덮어씀) → dx 에 더함. 정규화 값 u = (y − b)/g 는 g 가 0 에 가까우면 불안정하므로 y 대신 다시 구하지 않고
-    // g ≥ 1e-3 을 학습에서 보장한다 (trainer.h)
-    static void norm_back(int R, int d, const float* y, const float* is, const float* gb, float* ggb, float* dy, float* dx) {
-        const float *g = gb, *b = gb + d;
-        float u[1024];
-        for (int r = 0; r < R; ++r, y += d, dy += d, dx += d) {
-            for (int i = 0; i < d; ++i) u[i] = (y[i] - b[i]) / g[i];
+    // RMSNorm: u=x/√(평균(x²)+ε), y=g⊙u. 평균 빼기 및 편향은 없다.
+    static void norm(int R, int d, const float* x, const float* gain, float* y, float* unit, float* inv) {
+        for (int r = 0; r < R; ++r, x += d, y += d, unit += d) {
+            const float s = inv[r] = 1.0f / std::sqrt(dot8(x, x, d) / float(d) + 1e-5f);
             for (int i = 0; i < d; ++i) {
-                ggb[i] += dy[i] * u[i];
-                ggb[d + i] += dy[i];
-                dy[i] *= g[i];
+                unit[i] = x[i] * s;
+                y[i] = unit[i] * gain[i];
             }
-            const float md = sum8(dy, d) / float(d), mu = dot8(dy, u, d) / float(d);
-            const float s = is[r];
-            for (int i = 0; i < d; ++i) dx[i] += s * (dy[i] - md - u[i] * mu);
         }
     }
+    // 편미분에 필요한 u 를 순전파에서 보존하므로 이득이 0이어도 안전하다.
+    static void norm_back(int R, int d, const float* unit, const float* inv, const float* gain, float* dg, float* dy, float* dx) {
+        for (int r = 0; r < R; ++r, unit += d, dy += d, dx += d) {
+            for (int i = 0; i < d; ++i) {
+                dg[i] += dy[i] * unit[i];
+                dy[i] *= gain[i];
+            }
+            const float mu = dot8(dy, unit, d) / float(d);
+            for (int i = 0; i < d; ++i) dx[i] += inv[r] * (dy[i] - unit[i] * mu);
+        }
+    }
+    static float sigmoid(float x) {
+        const float a = fast_exp(-std::abs(x));
+        return x >= 0 ? 1.0f / (1.0f + a) : a / (1.0f + a);
+    }
+
+    // 바뀐 행만 모아 첫 QKV 를 행렬 곱으로 계산하고, 전체 토큰의 어텐션은 정상 계산한다.
+    void first_cached(const Net& net, const Features& f, FirstLayerCache& cache) {
+        auto& c = c_[0];
+        const int d = net.cfg.d, N = rows_of(0);
+        const auto& layer = net.layer[0];
+        const float* w = net.w.data();
+        dirty_.clear(); dirtyKeys_.clear();
+        for (int r = 0; r < N; ++r) {
+            const bool board = r > 0 && r <= f.slots;
+            const int i = r - 1;
+            const int reg = r - f.slots - 1;
+            const int key = r == 0 ? 0 : !board ? 192 + reg : f.square[i] >= 0 ? 2 + f.square[i] : 96 + f.bias[i];
+            auto& row = cache.rows[size_t(key)];
+            const int count = board ? f.start[i + 1] - f.start[i] : 0;
+            bool same = row.valid && row.features.size() == size_t(count) && row.input.size() == size_t(d)
+                && (!board || (row.bias == f.bias[i] && row.piece == f.piece[i] && row.square == f.square[i]));
+            for (int k = 0; same && k < count; ++k) {
+                const int index = f.start[i] + k;
+                same = row.features[size_t(k)] == (uint32_t(f.info[index]) << 16 | f.idx[index])
+                    && row.values[size_t(k)] == f.value(index);
+            }
+            float* x = &x_[size_t(r) * d];
+            if (same) {
+                ++cache.hits;
+                std::copy_n(row.input.data(), d, x);
+                std::copy_n(row.normalized.data(), d, &c.n1[size_t(r) * d]);
+                std::copy_n(row.unit.data(), d, &c.u1[size_t(r) * d]);
+                std::copy_n(row.qkv.data(), 3 * d, &c.qkv[size_t(r) * 3 * d]);
+                c.is1[size_t(r)] = row.inv;
+            } else {
+                ++cache.misses;
+                row.valid = true;
+                row.features.resize(size_t(count));
+                row.values.resize(size_t(count));
+                row.input.resize(size_t(d)); row.normalized.resize(size_t(d)); row.unit.resize(size_t(d));
+                row.qkv.resize(size_t(3 * d));
+                const size_t base = r == 0 ? net.tokBias : !board ? net.registerW + size_t(reg) * d
+                    : net.tokBias + size_t(f.bias[i]) * d;
+                std::copy_n(w + base, d, row.input.data());
+                if (board) {
+                    row.bias = f.bias[i]; row.piece = f.piece[i]; row.square = f.square[i];
+                    for (int k = 0; k < count; ++k) {
+                        const int index = f.start[i] + k;
+                        const int t = f.info[index], j = f.idx[index];
+                        row.features[size_t(k)] = uint32_t(t) << 16 | uint32_t(j);
+                        row.values[size_t(k)] = f.value(index);
+                        axpy(d, row.values[size_t(k)], w + net.emb[t] + size_t(j) * d, row.input.data());
+                    }
+                }
+                std::copy_n(row.input.data(), d, x);
+                norm(1, d, x, w + layer.ln1, row.normalized.data(), row.unit.data(), &row.inv);
+                std::copy_n(row.normalized.data(), d, &c.n1[size_t(r) * d]);
+                std::copy_n(row.unit.data(), d, &c.u1[size_t(r) * d]);
+                c.is1[size_t(r)] = row.inv;
+                dirty_.push_back(r); dirtyKeys_.push_back(key);
+            }
+        }
+        const int M = int(dirty_.size());
+        if (!M) return;
+        fit(firstInput_, size_t(M) * d); fit(firstQKV_, size_t(M) * 3 * d);
+        for (int i = 0; i < M; ++i)
+            std::copy_n(&c.n1[size_t(dirty_[size_t(i)]) * d], d, &firstInput_[size_t(i) * d]);
+        rows(M, 3 * d, w + layer.qkvB, firstQKV_.data());
+        first_gemm(cache, M, d, w + layer.qkv);
+        for (int i = 0; i < M; ++i) {
+            const float* qkv = &firstQKV_[size_t(i) * 3 * d];
+            std::copy_n(qkv, 3 * d, cache.rows[size_t(dirtyKeys_[size_t(i)])].qkv.data());
+            std::copy_n(qkv, 3 * d, &c.qkv[size_t(dirty_[size_t(i)]) * 3 * d]);
+        }
+    }
+    // gemm 의 행렬 곱과 같은 순서로 계산하지만 변하지 않는 첫 QKV 행렬은
+    // 재사용한다. 갱신 행이 적을수록 가중치 재패킹 비용이 더 두드러진다.
+    void first_gemm(FirstLayerCache& cache, int R, int d, const float* weight) {
+        const int K = d, M = 3 * d;
+        if (cache.packedQKV.empty()) {
+            cache.packedQKV.resize(size_t((M + 15) / 16) * K * 16);
+            for (int j = 0; j < M; j += 16) {
+                float* packed = &cache.packedQKV[size_t(j / 16) * K * 16];
+                const int width = std::min(16, M - j);
+                for (int k = 0; k < K; ++k) {
+                    std::copy_n(weight + size_t(k) * M + j, width, packed + size_t(k) * 16);
+                    std::fill(packed + size_t(k) * 16 + width, packed + size_t(k + 1) * 16, 0.f);
+                }
+            }
+        }
+        for (int j = 0; j < M; j += 16) {
+            const float* packed = &cache.packedQKV[size_t(j / 16) * K * 16];
+            const int width = std::min(16, M - j);
+            for (int i = 0; i < R; i += 6) {
+                const int mr = std::min(6, R - i);
+                const float* a = &firstInput_[size_t(i) * K];
+                float* dst = &firstQKV_[size_t(i) * M + j];
+                if (width == 16) detail::kernel_n(mr, K, a, K, packed, dst, M);
+                else {
+                    float tmp[6 * 16] = {};
+                    detail::kernel_n(mr, K, a, K, packed, tmp, 16);
+                    for (int r = 0; r < mr; ++r)
+                        for (int x = 0; x < width; ++x) dst[size_t(r) * M + x] += tmp[r * 16 + x];
+                }
+            }
+        }
+    }
+
     // y = x·W + b (x: R×K, W: K×M). gW += xᵀ·dy, gb += Σ dy, dx = dy·Wᵀ (덮어씀)
     void linear_back(int R, int K, int M, const float* x, const float* W, float* gW, float* gb, const float* dy, float* dx) {
         transpose(R, K, x, K, xt_.data());
@@ -579,8 +776,13 @@ private:
     int rows_of(int b) const { return int(off_[size_t(b) + 1] - off_[size_t(b)]); }
     int B_ = 0;
     std::vector<size_t> off_, offA_;  // 포지션별 시작 행 / 어텐션 행렬 시작 (머리 하나 기준)
-    std::vector<float> x_, xf_, cls_, isf_, out_, wdl_, wdlLog_, progress_, kt_, g_, gc_, gc2_, t1_, t2_, wt_, xt_, da_;
+    std::vector<float> x_, xf_, uf_, cls_, isf_, out_, wdl_, wdlLog_, progress_, kt_, g_, gc_, gc2_, t1_, t2_, wt_, xt_, da_;
     std::vector<Cache> c_;
+    std::vector<std::vector<float>> policy_, policyLog_;
+    std::vector<std::vector<int>> policyIds_;
+    std::vector<int> dirty_, dirtyKeys_;
+    std::vector<float> firstInput_, firstQKV_;
+
 };
 
 }  // namespace dolus::zero

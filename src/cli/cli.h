@@ -43,7 +43,7 @@ inline void print_help() {
                  "  net [file]           NNUE 망 불러오기 / 현재 망 보기\n"
                  "  help, quit\n"
                  "  train ...            NNUE 학습 (train 만 입력하면 도움말)\n"
-                 "  zero ...             Dolus 4 예비: 한 수 앞만 보는 ViT (zero 만 입력하면 도움말)\n"
+                 "  zero ...             Dolus 4 예비: 소형 ViT + MCTS (zero 만 입력하면 도움말)\n"
                  "  uci                  UCI 모드 (GUI 연결; ./dolus3 uci 로도 시작)\n";
 }
 

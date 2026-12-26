@@ -45,7 +45,7 @@ public:
     // 포지션 하나를 망이 평가한 값의 분해 (그 포지션의 차례인 쪽 기준)
     TokenReport position(const Board& b) {
         TokenReport r;
-        const bool bySlot = net_->cfg.kind != TK_INFO;
+        const bool bySlot = true;
         extract(b, f_, net_->cfg.kind, net_->cfg.tokens);
         const int S = bySlot ? f_.slots : 0, B = 1 + 2 * TOKEN_NB + S;
         std::vector<const Features*> p(size_t(B), &f_);
@@ -104,9 +104,10 @@ public:
         base = agent_.scores()[size_t(i)].move;
         float sc[TOKEN_NB];
         for (int t = 0; t < TOKEN_NB; ++t) {
+            if (!(net_->cfg.tokens >> t & 1)) { r[size_t(t)] = base; continue; }
             std::fill_n(sc, TOKEN_NB, 1.0f);
             sc[t] = 0;
-            agent_.rescore(sc);
+            agent_.rescore(pos, sc);
             r[size_t(t)] = agent_.scores()[size_t(agent_.pick())].move;
         }
         return r;
@@ -141,27 +142,26 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
     if (base == MOVE_NONE) { out << "합법수가 없습니다\n"; return; }
     std::vector<MoveScore> ms = ex.agent().evaluate(pos);
     std::stable_sort(ms.begin(), ms.end(), [](const MoveScore& a, const MoveScore& b) { return a.score > b.score; });
-    out << std::fixed << std::setprecision(1) << "후보 수 (두는 쪽 효용 점수 및 승/무/패)\n";
+    out << std::fixed << std::setprecision(1) << "후보 수 (두는 쪽 신뢰도 보정 점수 S 및 승/무/패)\n";
     for (int i = 0; i < topMoves && i < int(ms.size()); ++i) {
         const MoveScore& m = ms[size_t(i)];
-        out << "  " << (i + 1) << ". " << pad(game::to_san(pos, m.move), 9) << win_percent(m.score) << "%";
+        out << "  " << (i + 1) << ". " << pad(game::to_san(pos, m.move), 9) << std::setprecision(3) << m.score;
         if (m.hasWDL) out << "  WDL " << 100 * m.wdl[WDL_WIN] << "/" << 100 * m.wdl[WDL_DRAW] << "/" << 100 * m.wdl[WDL_LOSS] << "%";
         out << "  t " << std::setprecision(3) << m.progress[WDL_WIN] << "/" << m.progress[WDL_DRAW] << "/" << m.progress[WDL_LOSS] << std::setprecision(1);
-        out << (m.exact ? "  (규칙으로 확정)" : "") << "\n";
+        out << "  N=" << m.visits << " Q=" << m.q << " R=" << m.r << (m.exact ? "  (규칙으로 확정)" : "") << "\n";
     }
-    const std::string san = game::to_san(pos, ms[0].move);
-    if (ms[0].exact) { out << san << ": 규칙으로 끝나는 수라 망을 쓰지 않았습니다\n"; return; }
-    const Color me = pos.side_to_move();
+    const auto selected = std::find_if(ms.begin(), ms.end(), [&](const MoveScore& m) { return m.move == base; });
+    if (selected == ms.end()) return;
+    const std::string san = game::to_san(pos, selected->move);
+    if (selected->exact) { out << san << ": 규칙으로 끝나는 수라 망을 쓰지 않았습니다\n"; return; }
+
     StateInfo si;
-    pos.do_move(ms[0].move, si);
+    pos.do_move(selected->move, si);
     const Board b = board_of(pos);
-    pos.undo_move(ms[0].move);
+    pos.undo_move(selected->move);
     TokenReport r = ex.position(b);
     // 망은 수를 둔 뒤 상대 차례의 포지션을 본다: 망의 '아군' = 상대. 읽기 쉽게 나/상대로 바꾸고 부호를 뒤집는다
-    auto label = [](int t) {
-        if (t >= TOK_CASTLE) return token_name(t);
-        return std::string(t < INFO_NB ? "상대 " : "나의 ") + INFO_NAME[t % INFO_NB];
-    };
+    auto label = [](int t) { return token_name(t); };
     out << "\n" << san << " 를 둔 뒤의 평가: 효용 점수 " << win_percent(-r.value) << "%";
     if (r.hasWDL) out << "  WDL " << 100 * r.wdl[WDL_LOSS] << "/" << 100 * r.wdl[WDL_DRAW] << "/" << 100 * r.wdl[WDL_WIN] << "%";
     out << "  t " << std::setprecision(3) << r.progress[WDL_LOSS] << "/" << r.progress[WDL_DRAW] << "/" << r.progress[WDL_WIN] << std::setprecision(1);
@@ -177,7 +177,7 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
         return s.str();
     };
     for (int t : ord)
-        out << "  " << pad(label(t), 28) << pad(ex.net().cfg.kind == TK_INFO ? num(100 * r.attention[size_t(t)], false) + "%" : "-", 9) << pad(num(-r.removal[size_t(t)], true), 9)
+        out << "  " << pad(label(t), 28) << pad("-", 9) << pad(num(-r.removal[size_t(t)], true), 9)
             << pad(num(-r.doubled[size_t(t)], true), 9) << pad(num(-r.contrib[size_t(t)], true), 9) << pad(std::to_string(r.active[size_t(t)]), 9)
             << (alt[size_t(t)] == base ? "그대로" : game::to_san(pos, alt[size_t(t)])) << "\n";
     if (!r.registerAttention.empty()) {
@@ -188,14 +188,14 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
     }
     const Features& f = ex.features();
     const int kind = ex.net().cfg.kind;
-    if (kind != TK_INFO) {
+    {
         auto sl = r.slots;
         std::stable_sort(sl.begin(), sl.end(), [](const auto& a, const auto& c) { return std::abs(a.removal) > std::abs(c.removal); });
         out << "\n" << (kind == TK_PIECE ? "기물" : "칸") << "별 (제거 = 그 토큰의 정보를 모두 지웠을 때)\n  " << pad("토큰", 22) << pad("주목", 9) << pad("제거", 9) << "기여\n";
         for (int i = 0; i < topItems && i < int(sl.size()); ++i) {
             const int q = sl[size_t(i)].slot, pc = f.piece[q];
             const std::string nm = f.square[q] < 0 ? "공통(상태·캐슬링)"
-                                 : (pc ? std::string(pc < 8 ? "상대 " : "나의 ") : "") + PIECE_NAME[pc & 7] + " " + sq_name(f.square[q]);
+                                 : (pc ? std::string(pc < 8 ? "백 " : "흑 ") : "") + PIECE_NAME[pc & 7] + " " + sq_name(f.square[q]);
             out << "  " << pad(nm, 22) << pad(num(100 * sl[size_t(i)].attention, false) + "%", 9) << pad(num(-sl[size_t(i)].removal, true), 9)
                 << num(-sl[size_t(i)].contrib, true) << "\n";
         }
@@ -204,11 +204,9 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
     for (int i = 0; i < topItems && i < int(r.items.size()); ++i) {
         const auto& it = r.items[size_t(i)];
         std::string n = feat_name(f, kind, it.slot, it.k, b.stm);
-        if (n.rfind("아군", 0) == 0) n = "상대" + n.substr(std::string("아군").size());
-        else if (n.rfind("상대", 0) == 0) n = "나의" + n.substr(std::string("상대").size());
         out << "  " << num(-it.contrib, true) << "  " << n << "\n";
     }
-    (void)me;
+
 }
 
 // 여러 포지션 평균. 포지션은 망끼리의 자기대국에서 뽑는다. csv 가 비어 있지 않으면 표를 파일로도 쓴다
@@ -292,7 +290,7 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
     for (int t = 0; t < TOKEN_NB; ++t)
         if (net->cfg.tokens >> t & 1) ord.push_back(t);
     std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return total.chg[size_t(a)] > total.chg[size_t(b)]; });
-    out << "포지션 " << total.n << "개 평균 (아군 = 차례인 쪽, 변화는 절댓값 %p, '수 변경' 순)\n  " << pad("정보 토큰", 28) << pad("수 변경", 10)
+    out << "포지션 " << total.n << "개 평균 (절대 색상, 변화는 절댓값 %p, '수 변경' 순)\n  " << pad("정보 토큰", 28) << pad("수 변경", 10)
         << pad("제거", 9) << pad("2배", 9) << pad("기여", 9) << pad("주목", 9) << pad("켜진 수", 10) << "가중치 크기\n";
     std::ofstream f;
     if (!csv.empty()) {
@@ -307,7 +305,7 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
     for (int ti : ord) {
         const size_t t = size_t(ti);
         out << "  " << pad(token_name(ti), 28) << pad(num(100 * total.chg[t] / n, 1) + "%", 10) << pad(num(total.rem[t] / n, 2), 9)
-            << pad(num(total.dbl[t] / n, 2), 9) << pad(num(total.con[t] / n, 2), 9) << pad(net->cfg.kind == TK_INFO ? num(100 * total.att[t] / n, 1) + "%" : "-", 9)
+            << pad(num(total.dbl[t] / n, 2), 9) << pad(num(total.con[t] / n, 2), 9) << pad("-", 9)
             << pad(num(total.act[t] / n, 1), 10) << num(norm[t], 3) << "\n";
         if (f) f << token_key(ti) << ',' << total.chg[t] / n << ',' << total.rem[t] / n << ',' << total.dbl[t] / n << ',' << total.con[t] / n << ','
                  << total.att[t] / n << ',' << total.act[t] / n << ',' << norm[t] << "\n";
@@ -317,12 +315,11 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
         for (int i = 0; i < net->cfg.registers; ++i) out << "  R" << i + 1 << " " << 100 * total.regAtt[size_t(i)] / n << "%";
         out << "\n";
     }
-    if (net->cfg.kind == TK_INFO) return;
     out << "\n토큰 종류별 (토큰 하나당 평균)\n  " << pad("토큰", 16) << pad("포지션당 수", 13) << pad("주목", 9) << "제거\n";
     for (int g = 0; g < 16; ++g) {
         const double c = total.sCnt[size_t(g)];
         if (c == 0) continue;
-        const std::string nm = g == 0 ? "공통" : g == 8 ? "빈 칸" : std::string(g < 8 ? "아군 " : "상대 ") + PIECE_NAME[g & 7];
+        const std::string nm = g == 0 ? "공통" : g == 8 ? "빈 칸" : std::string(g < 8 ? "백 " : "흑 ") + PIECE_NAME[g & 7];
         out << "  " << pad(nm, 16) << pad(num(c / n, 1), 13) << pad(num(100 * total.sAtt[size_t(g)] / c, 1) + "%", 9) << num(total.sRem[size_t(g)] / c, 2) << "\n";
     }
 }

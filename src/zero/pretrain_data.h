@@ -1,8 +1,8 @@
 // ======================================================================
 // Dolus 4 — src/zero/pretrain_data.h
 // ======================================================================
-// 책임: 무작위 대국과 규칙 기반 퍼즐의 사전학습 자료를 독립 파일로 생성·검증·저장.
-//   - PretrainData: train/validation 분리, 생성 통계, WDL 및 정확한 남은 반수
+// 책임: 규칙 기반 퍼즐의 사전학습 자료를 파일로 생성·검증·저장.
+//   - PretrainData: train/validation 분리, 가져온 자료 수, WDL 및 정확한 남은 반수
 //   - generate_pretrain_data(): 동일 시드에서 쓰레드 수와 무관하게 재현되는 자료.
 //   - save/load_pretrain_data(): 자체 헤더, CRC32, 정확한 레코드 크기, 원자적 저장.
 //   - pretrain_start_position(): 자기대국과 공유하는 표준 시작/무작위 기물 시작.
@@ -27,12 +27,11 @@
 namespace dolus::zero {
 
 inline constexpr uint16_t PRETRAIN_UNKNOWN_PLIES = std::numeric_limits<uint16_t>::max();
-enum class PretrainKind : uint32_t { RANDOM = 1, PUZZLE = 2 };
+enum class PretrainKind : uint32_t { PUZZLE = 2 };
 
 struct PretrainConfig {
     uint64_t seed = 1;
-    int samples = 100000, validation = 1000;
-    int max_plies = 500, random_plies_min = 2, random_plies_max = 10;
+    int samples = 16384, validation = 192;
     int max_mate = 2, threads = 1;
     // 선택: 외부 테이블베이스로 검증한 TSV 또는 미검증 메이트 후보 TSV.
     std::string puzzle_import;
@@ -41,7 +40,6 @@ struct PretrainConfig {
 struct PretrainData {
     std::vector<train::PackedSample> train, validation;
     uint64_t seed = 0;
-    uint64_t games = 0, capped = 0, random_starts = 0, opening_starts = 0;
     uint64_t imported = 0;
 };
 
@@ -78,98 +76,6 @@ namespace pretrain_detail {
 inline bool fail(std::string* err, const std::string& message) {
     if (err) *err = message;
     return false;
-}
-
-// 무작위 정책의 실제 결과. 제한에 도달한 대국은 아직 종국이 아니므로 통째로 폐기한다.
-// 한 대국에서 뽑은 샘플의 관점은 매 반수 그 차례인 쪽이고, 거리에는 실제 종국까지 반수를 넣는다.
-inline std::vector<train::PackedSample> random_game(uint64_t seed, bool random_material,
-                                                 const PretrainConfig& c, bool& capped) {
-    util::Rng rng(seed);
-    Position pos;
-    std::deque<StateInfo> states;
-    std::vector<train::PackedSample> rows;
-    capped = false;
-    if (!pretrain_start_position(rng, pos, states, random_material, c.random_plies_min, c.random_plies_max)) return rows;
-    rows.reserve(size_t(c.max_plies));
-    int white_result = 0;
-    for (int ply = 0;; ++ply) {
-        const ProofResult p = proof_terminal(pos);
-        if (p.known()) {
-            white_result = pos.side_to_move() == WHITE ? p.result : -p.result;
-            break;
-        }
-        if (ply >= c.max_plies) {
-            capped = true;
-            return {};
-        }
-        const MoveList<LEGAL> moves(pos);
-        auto s = train::pack(pos);
-        s.ply = uint16_t(pos.game_ply());
-        s.trap = pos.state()->repetition != 0;
-        rows.push_back(s);
-        const Move m = moves.begin()[rng.uniform(moves.size())].move;
-        states.emplace_back();
-        pos.do_move(m, states.back());
-    }
-    for (size_t i = 0; i < rows.size(); ++i) {
-        rows[i].result = int8_t(rows[i].stm() == WHITE ? white_result : -white_result);
-        rows[i].plies_to_end = uint16_t(rows.size() - i);
-    }
-    // 긴 대국이 자료 전체를 차지하지 않도록 최대 64 포지션을 무작위 비복원 추출.
-    // 서로 다른 대국의 같은 보드는 정책의 통계적 승률 학습에 필요한 독립 관측이므로 유지한다.
-    for (size_t i = rows.size(); i > 1; --i) std::swap(rows[i - 1], rows[size_t(rng.uniform(i))]);
-    if (rows.size() > 64) rows.resize(64);
-    return rows;
-}
-
-inline bool random_split(const PretrainConfig& c, uint64_t seed, size_t wanted,
-                         const ProofKeys* exclude, PretrainData& data,
-                         std::vector<train::PackedSample>& out, const std::function<bool()>& stop) {
-    constexpr size_t CH = 64;  // 쓰레드 수에 무관한 고정 청크, 합치는 순서는 항상 게임 번호순.
-    const size_t attempts = std::max<size_t>(4096, wanted * 20);
-    const size_t quota[2] = {(wanted + 1) / 2, wanted / 2};
-    size_t got[2] = {};
-    for (size_t lo = 0; lo < attempts && out.size() < wanted; lo += CH) {
-        if (stop && stop()) return false;
-        std::array<std::vector<train::PackedSample>, CH> games;
-        std::array<bool, CH> capped{};
-        const size_t n = std::min(CH, attempts - lo);
-        auto work = [&](int id) {
-            for (size_t i = size_t(id); i < n; i += size_t(std::min<int>(c.threads, int(n)))) {
-                const size_t idx = lo + i;
-                const bool material = (idx & 1) != 0;
-                if (got[material] >= quota[material]) continue;
-                if (stop && stop()) break;
-                games[i] = random_game(seed + uint64_t(idx) * 0x9E3779B97F4A7C15ULL, material, c, capped[i]);
-            }
-        };
-        const int nt = std::min<int>(c.threads, int(n));
-        std::vector<std::thread> workers;
-        for (int i = 1; i < nt; ++i) workers.emplace_back(work, i);
-        work(0);
-        for (auto& t : workers) t.join();
-        if (stop && stop()) return false;
-        for (size_t i = 0; i < n && out.size() < wanted; ++i) {
-            const bool material = ((lo + i) & 1) != 0;
-            if (got[material] >= quota[material]) continue;
-            if (capped[i]) { ++data.capped; continue; }
-            if (games[i].empty()) continue;
-            size_t before = out.size();
-            ProofKeys seen;
-            for (const auto& s : games[i]) {
-                auto key = proof_board_key(s);
-                if ((exclude && exclude->count(key)) || !seen.insert(std::move(key)).second) continue;
-                out.push_back(s);
-                if (++got[material] == quota[material]) break;
-            }
-            if (out.size() != before) {
-                ++data.games;
-                if (material) ++data.random_starts;
-                else ++data.opening_starts;
-            }
-        }
-    }
-    return out.size() == wanted;
 }
 
 // import 형식:
@@ -262,7 +168,7 @@ inline bool puzzle_split(const PretrainConfig& c, uint64_t seed, int wanted,
 inline bool valid_sample(const train::PackedSample& s, PretrainKind kind) {
     const int count = popcount(s.occupancy);
     if (count < 2 || count > 32 || s.result < -1 || s.result > 1 || s.rule50 >= 100 || s.has_hce()
-        || s.plies_to_end == 0 || (kind == PretrainKind::RANDOM && s.plies_to_end == PRETRAIN_UNKNOWN_PLIES)
+        || s.plies_to_end == 0 || kind != PretrainKind::PUZZLE
         || s.ep_file > 7 || s.trap < 0 || s.trap > 1) return false;
     int kings[2] = {};
     for (int i = 0; i < count; ++i) {
@@ -278,28 +184,23 @@ inline bool valid_sample(const train::PackedSample& s, PretrainKind kind) {
 inline bool generate_pretrain_data(PretrainKind kind, const PretrainConfig& c, PretrainData& out,
                                    std::string* err = nullptr, const std::function<bool()>& stop = {}) {
     using namespace pretrain_detail;
-    if (kind != PretrainKind::RANDOM && kind != PretrainKind::PUZZLE) return fail(err, "사전학습 자료 유형 오류");
-    if (c.samples < 1 || c.samples > (kind == PretrainKind::PUZZLE ? 100000 : 2000000)
-        || c.validation < 1 || c.validation > 100000 || c.max_plies < 10 || c.max_plies > 60000
-        || c.random_plies_min < 0 || c.random_plies_max < c.random_plies_min || c.random_plies_max > 1000
+    if (kind != PretrainKind::PUZZLE) return fail(err, "사전학습 자료 유형 오류");
+    if (c.samples < 1 || c.samples > 100000
+        || c.validation < 1 || c.validation > 100000
         || c.max_mate < 1 || c.max_mate > 3 || c.threads < 1 || c.threads > 256)
         return fail(err, "사전학습 자료 설정 범위 오류");
     PretrainData result;
     result.seed = c.seed;
     if (stop && stop()) return fail(err, "사전학습 자료 생성 중단");
     std::vector<train::PackedSample> imported;
-    if (kind == PretrainKind::PUZZLE) {
-        if (!read_import(c.puzzle_import, imported, stop, err)) return false;
-        util::Rng shuffle(c.seed ^ 0x140014ULL);
-        for (size_t i = imported.size(); i > 1; --i) std::swap(imported[i - 1], imported[size_t(shuffle.uniform(i))]);
-    }
+    if (!read_import(c.puzzle_import, imported, stop, err)) return false;
+    util::Rng shuffle(c.seed ^ 0x140014ULL);
+    for (size_t i = imported.size(); i > 1; --i) std::swap(imported[i - 1], imported[size_t(shuffle.uniform(i))]);
     auto generate = [&](bool validation, const ProofKeys* exclude) {
         auto& rows = validation ? result.validation : result.train;
         const int wanted = validation ? c.validation : c.samples;
         const uint64_t seed = c.seed ^ (validation ? 0x70E5A17D39284AB1ULL : 0xC924129E56AF03B5ULL);
-        return kind == PretrainKind::RANDOM
-            ? random_split(c, seed, size_t(wanted), exclude, result, rows, stop)
-            : puzzle_split(c, seed, wanted, imported, exclude, result, rows, stop);
+        return puzzle_split(c, seed, wanted, imported, exclude, result, rows, stop);
     };
     if (!generate(true, nullptr)) return fail(err, stop && stop() ? "사전학습 자료 생성 중단" : "검증 자료 생성 한도 초과");
     ProofKeys exclude;
@@ -309,7 +210,7 @@ inline bool generate_pretrain_data(PretrainKind kind, const PretrainConfig& c, P
     return true;
 }
 
-// 파일: D4PD, ver=1, kind, seed, 통계 5개, train/val count, 40바이트 레코드, CRC32.
+// 파일: D4PD, ver=2, kind, seed, 가져온 퍼즐 수, train/val count, 40바이트 레코드, CRC32.
 // 게임 분할 및 시드가 파일에 고정되므로 시간 기반 학습의 중단·재개에서 다시 생성하지 않는다.
 inline bool save_pretrain_data(const std::string& path, PretrainKind kind, const PretrainData& data,
                                std::string* err = nullptr) {
@@ -317,10 +218,10 @@ inline bool save_pretrain_data(const std::string& path, PretrainKind kind, const
     if (data.train.empty() || data.validation.empty()) return fail(err, "빈 사전학습 자료 저장 불가");
     util::BinWriter b;
     b.bytes("D4PD", 4);
-    b.u32(1);
+    b.u32(2);
     b.u32(uint32_t(kind));
     b.u64(data.seed);
-    b.u64(data.games); b.u64(data.capped); b.u64(data.random_starts); b.u64(data.opening_starts); b.u64(data.imported);
+    b.u64(data.imported);
     b.u64(data.train.size()); b.u64(data.validation.size());
     for (const auto* rows : {&data.train, &data.validation}) {
         for (const auto& s : *rows) {
@@ -338,8 +239,8 @@ inline bool load_pretrain_data(const std::string& path, PretrainKind kind, Pretr
                                std::string* err = nullptr) {
     using namespace pretrain_detail;
     const int64_t size = util::file_size(path);
-    constexpr int64_t header = 4 + 4 + 4 + 8 + 5 * 8 + 2 * 8 + 4;
-    if (size < header || size > header + int64_t(2100000) * int64_t(train::PackedSample::BYTES))
+    constexpr int64_t header = 4 + 4 + 4 + 8 + 8 + 2 * 8 + 4;
+    if (size < header || size > header + int64_t(200000) * int64_t(train::PackedSample::BYTES))
         return fail(err, "사전학습 파일 크기 오류: " + path);
     std::vector<uint8_t> bytes;
     if (!util::read_file(path, bytes) || int64_t(bytes.size()) != size)
@@ -350,13 +251,13 @@ inline bool load_pretrain_data(const std::string& path, PretrainKind kind, Pretr
     util::BinReader r(bytes.data(), bytes.size() - 4);
     char magic[4];
     r.bytes(magic, 4);
-    if (std::memcmp(magic, "D4PD", 4) || r.u32() != 1 || r.u32() != uint32_t(kind))
+    if (std::memcmp(magic, "D4PD", 4) || r.u32() != 2 || r.u32() != uint32_t(kind))
         return fail(err, "사전학습 파일 버전/유형 불일치: " + path);
     PretrainData data;
     data.seed = r.u64();
-    data.games = r.u64(); data.capped = r.u64(); data.random_starts = r.u64(); data.opening_starts = r.u64(); data.imported = r.u64();
+    data.imported = r.u64();
     const uint64_t counts[2] = {r.u64(), r.u64()};
-    if (!r.ok() || !counts[0] || counts[0] > 2000000 || !counts[1] || counts[1] > 100000
+    if (!r.ok() || !counts[0] || counts[0] > 100000 || !counts[1] || counts[1] > 100000
         || (counts[0] + counts[1]) * train::PackedSample::BYTES != r.remaining())
         return fail(err, "사전학습 파일 레코드 수 오류: " + path);
     int i = 0;
@@ -382,15 +283,13 @@ inline bool pretrain_data_tests(std::ostream& out) {
     };
     PretrainConfig cfg;
     cfg.samples = 256; cfg.validation = 32; cfg.max_mate = 1;
-    PretrainData a, b, puzzle;
+    PretrainData a, b;
     std::string err;
-    require(generate_pretrain_data(PretrainKind::RANDOM, cfg, a, &err), "random generation");
+    require(generate_pretrain_data(PretrainKind::PUZZLE, cfg, a, &err), "puzzle generation");
     cfg.threads = 3;
-    require(generate_pretrain_data(PretrainKind::RANDOM, cfg, b, &err), "parallel random generation");
-    require(a.train == b.train && a.validation == b.validation && a.games == b.games, "deterministic threads");
-    require(a.random_starts != 0 && a.opening_starts != 0, "both start types");
-    require(generate_pretrain_data(PretrainKind::PUZZLE, cfg, puzzle, &err), "puzzle generation");
-    for (const auto* data : {&a, &puzzle}) {
+    require(generate_pretrain_data(PretrainKind::PUZZLE, cfg, b, &err), "parallel puzzle generation");
+    require(a.train == b.train && a.validation == b.validation && a.imported == b.imported, "deterministic threads");
+    for (const auto* data : {&a}) {
         ProofKeys keys;
         for (const auto& row : data->validation) keys.insert(proof_board_key(row));
         for (const auto& row : data->train) {
@@ -400,8 +299,7 @@ inline bool pretrain_data_tests(std::ostream& out) {
             require(train::unpack(row, p, si), "unpack");
             require(!proof_terminal(p).known(), "no terminal leakage");
             require(row.result >= -1 && row.result <= 1, "WDL range");
-            if (data == &a) require(row.plies_to_end > 0 && row.plies_to_end < PRETRAIN_UNKNOWN_PLIES, "random actual distance");
-            else if (row.result == 0) require(row.plies_to_end == PRETRAIN_UNKNOWN_PLIES, "puzzle draw distance unknown");
+            if (row.result == 0) require(row.plies_to_end == PRETRAIN_UNKNOWN_PLIES, "puzzle draw distance unknown");
         }
     }
     // TSV에서 메이트 후보는 다시 증명, 테이블베이스 WDL-only는 거리를 추측하지 않는다.
@@ -418,19 +316,19 @@ inline bool pretrain_data_tests(std::ostream& out) {
     }
     std::remove(tsv.c_str());
     PretrainData aborted = a;
-    require(!generate_pretrain_data(PretrainKind::RANDOM, cfg, aborted, &err, [] { return true; })
+    require(!generate_pretrain_data(PretrainKind::PUZZLE, cfg, aborted, &err, [] { return true; })
         && aborted.train == a.train, "cancel preserves output");
     const std::string file = "runs/.zero_pretrain_data_test.bin";
-    require(save_pretrain_data(file, PretrainKind::RANDOM, a, &err), "save");
+    require(save_pretrain_data(file, PretrainKind::PUZZLE, a, &err), "save");
     b = {};
-    require(load_pretrain_data(file, PretrainKind::RANDOM, b, &err) && a.train == b.train && a.validation == b.validation
-        && a.seed == b.seed && a.games == b.games, "load roundtrip");
-    require(!load_pretrain_data(file, PretrainKind::PUZZLE, b, &err), "kind mismatch");
+    require(load_pretrain_data(file, PretrainKind::PUZZLE, b, &err) && a.train == b.train && a.validation == b.validation
+        && a.seed == b.seed && a.imported == b.imported, "load roundtrip");
+    require(!load_pretrain_data(file, PretrainKind(1), b, &err), "kind mismatch");
     std::vector<uint8_t> bytes;
     if (util::read_file(file, bytes) && bytes.size() > 10) {
         bytes[10] ^= 1;
         require(util::atomic_save(file, bytes, false), "corrupt fixture");
-        require(!load_pretrain_data(file, PretrainKind::RANDOM, b, &err), "CRC rejects");
+        require(!load_pretrain_data(file, PretrainKind::PUZZLE, b, &err), "CRC rejects");
     }
     std::remove(file.c_str());
     if (ok) out << "  pretrain datasets OK\n";

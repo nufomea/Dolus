@@ -1,22 +1,26 @@
 // ======================================================================
 // Dolus 4 (예비) — src/zero/agent.h
 // ======================================================================
-// 책임: 한 수 앞만 보는 수 선택. 합법수마다 "둔 뒤의 포지션"을 망으로 평가해 가장 좋은 수를 고른다 (탐색 없음).
-//
-// 포함할 내용:
-//   - struct MoveScore { Move move; float score; bool exact; }   score = 두는 쪽 기준 가치 (−1 ~ 1)
-//   - class Agent { evaluate(pos), choose(pos, rng, temperature) }
-//
-// 끝난 포지션은 망을 쓰지 않는다: 체크메이트 +1, 스테일메이트·50수·3회 동형·기물 불충분 0.
+// 책임: ViT 의 Policy·WDL·Progress 를 PUCT 탐색과 확률적인 수 선택에 연결한다.
+//   - 간선 통계는 수를 두는 쪽 관점. WDL 의 승·패를 바꾸고, 결과별
+//     진척도 가중합을 매 반수 exp(-1/τ) 로 할인해 역전파한다.
+//   - 증명은 실제 규칙의 종국 및 자식 증명으로만 전파한다. 신경망은 증명하지 않는다.
+//   - 탐색 중에는 PUCT 보너스, 최종 수 선택에는 방문 수 신뢰도 감점을 사용한다.
+// 정확한 종국과 탐색으로 알아낸 승패를 구별한다. 실제 대국은 종국까지 계속한다.
 // 구현 규칙: 헤더 구현, namespace dolus::zero, 상대 경로 include.
 // ======================================================================
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "vit.h"
+#include "policy.h"
 #include "../core/movegen.h"
 
 namespace dolus::zero {
@@ -24,16 +28,36 @@ namespace dolus::zero {
 // 효용의 표시 척도. 실제 승률이 아닌 점수이다.
 inline double win_percent(double v) { return 50.0 * (v + 1.0); }
 
-struct MoveScore {
-    Move move = MOVE_NONE;
-    float score = 0;
-    bool exact = false;  // 규칙으로 끝난 포지션 (망 평가가 아님)
-    std::array<float, WDL_NB> wdl{};  // 두는 쪽 기준 승·무·패
-    std::array<float, WDL_NB> progress{};  // 같은 관점의 결과별 조건부 진척도
-    bool hasWDL = true;  // 새 형식은 항상 WDL 을 예측한다
+struct SearchConfig {
+    int simulations = 32;
+    double lambda = .05, cpuct = 1.5, kappa = .1, score_gap = .10, progress_tau = 200, temperature = .03;
+    bool use_cache = true;  // 캐시 적용 전후 검증 및 속도 비교용
+    bool valid() const {
+        return simulations > 0 && simulations <= 1000000 && std::isfinite(lambda) && lambda >= 0 && lambda <= 1
+            && std::isfinite(cpuct) && cpuct > 0 && std::isfinite(kappa) && kappa >= 0
+            && std::isfinite(score_gap) && score_gap >= 0 && std::isfinite(progress_tau) && progress_tau > 0
+            && std::isfinite(temperature) && temperature >= 0;
+    }
 };
 
-// 수를 둔 뒤의 포지션이 규칙으로 끝났으면 true, 두는 쪽 기준 점수를 준다
+enum class ProofStatus : int { LOSS = -1, DRAW = 0, WIN = 1, UNKNOWN = 2 };
+inline ProofStatus opposite(ProofStatus p) { return p == ProofStatus::UNKNOWN ? p : ProofStatus(-int(p)); }
+
+struct MoveScore {
+    Move move = MOVE_NONE;
+    float score = 0;  // S (신뢰도 감점을 포함하는 수 선택 점수)
+    bool exact = false; // 바로 이 수로 실제 대국이 끝나는 경우만 true
+    std::array<float, WDL_NB> wdl{};
+    std::array<float, WDL_NB> progress{};
+    bool hasWDL = false;
+    ProofStatus proof = ProofStatus::UNKNOWN; // 두는 쪽 기준 탐색 증명 결과
+    int visits = 0;
+    float q = 0, r = 0, prior = 0;
+    bool eligible = false; // 확정 결과·방문·점수 차이 필터를 모두 통과했는가
+};
+
+// 수를 둔 뒤의 포지션이 규칙으로 끝났으면 true, 두는 쪽 기준 점수를 준다.
+// 체크메이트가 50수 무승부보다 우선하고 반복은 실제 3회만 센다.
 inline bool terminal_after(const Position& after, float& score) {
     if (!has_legal_move(after)) score = after.checkers() ? 1.0f : 0.0f;
     else if (after.rule50_count() >= 100 || after.has_insufficient_material() || after.state()->repetition < 0) score = 0.0f;
@@ -41,99 +65,305 @@ inline bool terminal_after(const Position& after, float& score) {
     return true;
 }
 
+namespace mcts_detail {
+
+// p[k]·t[k] 를 누적해야 E[p·t] 를 보존한다. E[p]·E[t] 는 일반적으로 같지 않다.
+struct Value {
+    std::array<double, WDL_NB> p{}, pt{};
+    static Value known(ProofStatus s, double t) {
+        Value v;
+        const size_t k = size_t(1 - int(s));
+        v.p[k] = 1; v.pt[k] = t;
+        return v;
+    }
+    Value parent(double discount) const {
+        Value v;
+        for (int k = 0; k < WDL_NB; ++k) {
+            v.p[k] = p[WDL_LOSS - k];
+            v.pt[k] = pt[WDL_LOSS - k] * discount;
+        }
+        return v;
+    }
+    void add(const Value& v) {
+        for (int k = 0; k < WDL_NB; ++k) { p[k] += v.p[k]; pt[k] += v.pt[k]; }
+    }
+    Value mean(int n) const {
+        Value v;
+        if (n) for (int k = 0; k < WDL_NB; ++k) { v.p[k] = p[k] / n; v.pt[k] = pt[k] / n; }
+        return v;
+    }
+    double q() const { return p[WDL_WIN] - p[WDL_LOSS]; }
+    double r() const { return pt[WDL_WIN] - pt[WDL_LOSS]; }
+    double utility(double lambda) const { return (1 - lambda) * q() + lambda * r(); }
+};
+
+struct Node;
+struct Edge {
+    Move move = MOVE_NONE;
+    float prior = 0;
+    int visits = 0;
+    Value sum;
+    std::unique_ptr<Node> child;
+    ProofStatus proof() const;
+    void backup(const Value& v) { ++visits; sum.add(v); }
+};
+struct Node {
+    bool expanded = false, terminal = false;
+    ProofStatus proof = ProofStatus::UNKNOWN;
+    int distance = 0; // 증명된 수순의 거리(미탐색 최단 DTM 을 보장하지는 않음)
+    int visits = 0; // 자식 간선을 지난 횟수
+    Value estimate;
+    std::vector<Edge> edges;
+};
+inline ProofStatus Edge::proof() const { return child ? opposite(child->proof) : ProofStatus::UNKNOWN; }
+
+inline void update_proof(Node& n) {
+    if (n.terminal || n.edges.empty()) return;
+    int win = std::numeric_limits<int>::max(), loss = 0, draw = std::numeric_limits<int>::max();
+    bool unknown = false;
+    for (const Edge& e : n.edges) {
+        switch (e.proof()) {
+            case ProofStatus::WIN: win = std::min(win, 1 + e.child->distance); break;
+            case ProofStatus::LOSS: loss = std::max(loss, 1 + e.child->distance); break;
+            case ProofStatus::DRAW: draw = std::min(draw, 1 + e.child->distance); break;
+            case ProofStatus::UNKNOWN: unknown = true; break;
+        }
+    }
+    if (win != std::numeric_limits<int>::max()) { n.proof = ProofStatus::WIN; n.distance = win; }
+    else if (unknown) n.proof = ProofStatus::UNKNOWN;
+    else if (draw != std::numeric_limits<int>::max()) { n.proof = ProofStatus::DRAW; n.distance = draw; }
+    else { n.proof = ProofStatus::LOSS; n.distance = loss; }
+}
+
+inline Value proven_value(ProofStatus proof, int distance, double tau) {
+    return Value::known(proof, std::exp(-double(distance) / tau));
+}
+inline Value edge_value(const Edge& e, double tau) {
+    if (e.proof() != ProofStatus::UNKNOWN) return proven_value(e.proof(), 1 + e.child->distance, tau);
+    return e.sum.mean(e.visits);
+}
+
+// 루트 선택 분포. 확정 결과 우선 → 방문/신뢰도 → 최고점 차이 → softmax.
+// 시간 중단 등으로 미패배 방문수가 0이면 유일한 예외로 미방문 합법수를 사용한다.
+inline void final_policy(std::vector<MoveScore>& ms, double gap, double temperature, std::vector<double>& out) {
+    out.assign(ms.size(), 0);
+    for (MoveScore& m : ms) m.eligible = false;
+    if (ms.empty()) return;
+    int wins = 0;
+    bool allLoss = true;
+    for (const MoveScore& m : ms) {
+        wins += m.proof == ProofStatus::WIN;
+        allLoss &= m.proof == ProofStatus::LOSS;
+    }
+    if (wins) {
+        for (size_t i = 0; i < ms.size(); ++i)
+            if ((ms[i].eligible = ms[i].proof == ProofStatus::WIN)) out[i] = 1.0 / wins;
+        return;
+    }
+    auto allowed = [&](const MoveScore& m) { return allLoss || m.proof != ProofStatus::LOSS; };
+    float best = -std::numeric_limits<float>::infinity();
+    for (const MoveScore& m : ms)
+        if (allowed(m) && m.visits > 0) best = std::max(best, m.score);
+    if (!std::isfinite(best)) {
+        // 탐색이 방문한 수가 없을 때도 불법수/이미 확정된 패배 수는 선택하지 않는다.
+        size_t pick = 0;
+        bool found = false;
+        for (size_t i = 0; i < ms.size(); ++i)
+            if (allowed(ms[i]) && (!found || ms[i].prior > ms[pick].prior)) { pick = i; found = true; }
+        if (found) { ms[pick].eligible = true; out[pick] = 1; }
+        return;
+    }
+    size_t bestIndex = 0;
+    bool found = false;
+    double total = 0;
+    for (size_t i = 0; i < ms.size(); ++i) {
+        MoveScore& m = ms[i];
+        if (!allowed(m) || !m.visits || double(m.score) < double(best) - gap) continue;
+        m.eligible = true;
+        if (!found || m.score > ms[bestIndex].score) { bestIndex = i; found = true; }
+        if (temperature > 0) total += out[i] = std::exp((double(m.score) - best) / temperature);
+    }
+    if (temperature <= 0) { if (found) out[bestIndex] = 1; }
+    else if (total > 0) for (double& x : out) x /= total;
+}
+
+}  // namespace mcts_detail
+
 class Agent {
 public:
-    explicit Agent(std::shared_ptr<const Net> net) : net_(std::move(net)) {}
+    explicit Agent(std::shared_ptr<const Net> net, const SearchConfig& c = {}) : net_(std::move(net)), cfg_(c.valid() ? c : SearchConfig()) {}
     const Net& net() const { return *net_; }
-    void set_net(std::shared_ptr<const Net> n) { net_ = std::move(n); }
+    const SearchConfig& search_config() const { return cfg_; }
+    void set_search_config(const SearchConfig& c) { if (c.valid()) cfg_ = c; }
+    void set_net(std::shared_ptr<const Net> n) { net_ = std::move(n); new_game(); }
+    struct CacheStats { uint64_t feature_hits, feature_misses, qkv_hits, qkv_misses; };
+    CacheStats cache_stats() const { return {feature_hits_, feature_misses_, first_cache_.hits, first_cache_.misses}; }
+    void new_game() {
+        feature_cache_.clear();
+        first_cache_.clear();
+        feature_hits_ = feature_misses_ = 0;
+        ms_.clear(); target_.clear(); prob_.clear();
+    }
 
-    // 모든 합법수의 점수. tokenScale: 정보별 배율 TOKEN_NB 개 (해석용, null = 1)
-    const std::vector<MoveScore>& evaluate(Position& pos, const float* tokenScale = nullptr) {
-        MoveList<LEGAL> list(pos);
-        ms_.clear();
-        slot_.clear();
-        if (feats_.size() < list.size()) feats_.resize(list.size());
-        StateInfo si;
-        for (const ExtMove& e : list) {
+    // tokenScale 을 바꿀 때에는 기존 트리와 임베딩 캐시의 결과를 사용하지 않는다.
+    // Position 의 실제 반복 이력을 보존하는 do/undo 만 사용하므로 같은 FEN 만으로 판정하지 않는다.
+    const std::vector<MoveScore>& evaluate(Position& pos, const float* tokenScale = nullptr,
+                                           const std::function<bool()>& stop = {}) {
+        using namespace mcts_detail;
+        ms_.clear(); target_.clear(); prob_.clear();
+        Node root;
+        expand(root, pos, tokenScale, true);
+        if (root.terminal) return ms_;
+        // 루트는 미리 확장했다. 각 반복은 아직 증명되지 않은 간선을 따라 리프 하나를 평가한다.
+        for (int i = 0; i < cfg_.simulations && root.proof == ProofStatus::UNKNOWN; ++i) {
+            if (stop && stop()) break;
+            simulate(root, pos, tokenScale);
+        }
+        ms_.reserve(root.edges.size());
+        for (const Edge& e : root.edges) {
             MoveScore m;
-            m.move = e.move;
-            pos.do_move(e.move, si);
-            m.exact = terminal_after(pos, m.score);
-            if (!m.exact) {
-                extract(board_of(pos), feats_[slot_.size()], net_->cfg.kind, net_->cfg.tokens);
-                slot_.push_back(int(ms_.size()));
-            } else {
-                m.progress.fill(1.f);  // 이미 끝난 포지션. 실제 결과는 아래 one-hot 에 담는다.
-                m.wdl[m.score > 0 ? WDL_WIN : m.score < 0 ? WDL_LOSS : WDL_DRAW] = 1;
-            }
-            pos.undo_move(e.move);
+            m.move = e.move; m.visits = e.visits; m.prior = e.prior; m.proof = e.proof();
+            m.exact = e.child && e.child->terminal;
+            m.hasWDL = e.visits > 0 || m.proof != ProofStatus::UNKNOWN;
+            if (m.hasWDL) {
+                const Value v = edge_value(e, cfg_.progress_tau);
+                m.q = float(v.q()); m.r = float(v.r());
+                double penalty = m.proof == ProofStatus::UNKNOWN ? cfg_.kappa / std::sqrt(double(e.visits)) : 0.0;
+                m.score = float(v.utility(cfg_.lambda) - penalty);
+                for (int k = 0; k < WDL_NB; ++k) {
+                    m.wdl[k] = float(v.p[k]);
+                    m.progress[k] = v.p[k] > 0 ? float(v.pt[k] / v.p[k]) : 0;
+                }
+            } else m.score = -2; // 미방문: 실제 값이 없어 최종 풀에 포함하지 않는다.
             ms_.push_back(m);
         }
-        run(tokenScale);
+        build_policy(cfg_.temperature);
         return ms_;
     }
+    const std::vector<MoveScore>& rescore(Position& pos, const float* tokenScale) { return evaluate(pos, tokenScale); }
 
-    // 직전 evaluate 와 같은 후보를 다른 토큰 배율로 다시 평가 (특징은 그대로)
-    const std::vector<MoveScore>& rescore(const float* tokenScale) {
-        run(tokenScale);
-        return ms_;
-    }
-
-    // temperature 0 = 최선수, 아니면 확률 ∝ exp(점수 / T). best: 최선 점수. 반환: 고른 수의 번호 (−1 = 합법수 없음)
-    int choose(Position& pos, util::Rng* rng = nullptr, double temperature = 0, float* best = nullptr) {
-        evaluate(pos);
+    // temperature 0 = 결정적 최대 S. 확정된 승리 중 하나는 rng 가 있을 때 균등 표본 추출한다.
+    int choose(Position& pos, util::Rng* rng = nullptr, double temperature = 0, float* best = nullptr,
+               const std::function<bool()>& stop = {}) {
+        evaluate(pos, nullptr, stop);
         return pick(rng, temperature, best);
     }
     int pick(util::Rng* rng = nullptr, double temperature = 0, float* best = nullptr) {
-        int b = -1;
-        for (int i = 0; i < int(ms_.size()); ++i)
-            if (b < 0 || ms_[size_t(i)].score > ms_[size_t(b)].score) b = i;
+        build_policy(temperature);
+        int b = -1, last = -1;
+        for (size_t i = 0; i < ms_.size(); ++i)
+            if (prob_[i] > 0) {
+                if (b < 0 || ms_[i].score > ms_[size_t(b)].score) b = int(i);
+                last = int(i);
+            }
         if (b < 0) return -1;
         if (best) *best = ms_[size_t(b)].score;
-        if (!rng || temperature <= 0) return b;
-        double sum = 0;
-        prob_.resize(ms_.size());
-        for (size_t i = 0; i < ms_.size(); ++i)
-            sum += prob_[i] = std::exp((double(ms_[i].score) - ms_[size_t(b)].score) / temperature);
-        double r = rng->real01() * sum;
-        for (size_t i = 0; i < ms_.size(); ++i)
-            if ((r -= prob_[i]) < 0) return int(i);
-        return b;
+        if (!rng) return b;
+        double r = rng->real01();
+        for (size_t i = 0; i < prob_.size(); ++i)
+            if (prob_[i] > 0 && (r -= prob_[i]) < 0) return int(i);
+        return last;
     }
     const std::vector<MoveScore>& scores() const { return ms_; }
+    const PolicyTarget& policy_target() const { return target_; }
 
 private:
-    void run(const float* tokenScale) {
-        const int B = int(slot_.size());
-        if (!B) return;
-        ptr_.resize(size_t(B));
-        val_.resize(size_t(B));
-        for (int i = 0; i < B; ++i) ptr_[size_t(i)] = &feats_[size_t(i)];
-        const float* sc = nullptr;
-        if (tokenScale) {
-            sc_.resize(size_t(B) * TOKEN_NB);
-            for (int i = 0; i < B; ++i) std::copy_n(tokenScale, TOKEN_NB, &sc_[size_t(i) * TOKEN_NB]);
-            sc = sc_.data();
+    using Node = mcts_detail::Node;
+    using Edge = mcts_detail::Edge;
+    using LeafValue = mcts_detail::Value;
+
+    void build_policy(double temperature) {
+        mcts_detail::final_policy(ms_, cfg_.score_gap, temperature, prob_);
+        target_.clear();
+        for (size_t i = 0; i < prob_.size(); ++i)
+            if (prob_[i] > 0) target_.emplace_back(ms_[i].move, float(prob_[i]));
+    }
+
+    LeafValue expand(Node& n, Position& pos, const float* tokenScale, bool root = false) {
+        const MoveList<LEGAL> list(pos);
+        n.expanded = true;
+        if (!list.size() || pos.rule50_reached() || pos.has_insufficient_material() || pos.is_threefold()) {
+            n.terminal = true;
+            n.proof = !list.size() && pos.checkers() ? ProofStatus::LOSS : ProofStatus::DRAW;
+            return n.estimate = LeafValue::known(n.proof, 1.0);
         }
-        pass_.forward(*net_, ptr_.data(), B, val_.data(), sc);
-        for (int i = 0; i < B; ++i) {
-            MoveScore& m = ms_[size_t(slot_[size_t(i)])];
-            m.score = -val_[size_t(i)];  // 망은 상대(차례) 기준
-            const float* p = pass_.wdl_prob(i);
-            const float* t = pass_.progress_prob(i);
-            m.wdl = {p[WDL_LOSS], p[WDL_DRAW], p[WDL_WIN]};
-            m.progress = {t[WDL_LOSS], t[WDL_DRAW], t[WDL_WIN]};
+        std::vector<Move> legal;
+        legal.reserve(list.size());
+        n.edges.reserve(list.size());
+        for (const ExtMove& m : list) {
+            legal.push_back(m.move);
+            n.edges.emplace_back(); n.edges.back().move = m.move;
         }
+        // 루트에서는 모든 직접 종국수를 먼저 판정한다. 종국 검사도 하나의 정확한 방문이다.
+        if (root) {
+            const double discount = std::exp(-1 / cfg_.progress_tau);
+            for (Edge& e : n.edges) {
+                StateInfo si;
+                pos.do_move(e.move, si);
+                float result = 0;
+                const bool terminal = terminal_after(pos, result);
+                pos.undo_move(e.move);
+                if (!terminal) continue;
+                e.child = std::make_unique<Node>();
+                e.child->expanded = e.child->terminal = true;
+                e.child->proof = opposite(ProofStatus(int(result)));
+                e.child->estimate = LeafValue::known(e.child->proof, 1.0);
+                e.backup(e.child->estimate.parent(discount)); ++n.visits;
+            }
+            mcts_detail::update_proof(n);
+            if (n.proof != ProofStatus::UNKNOWN)
+                return n.estimate = mcts_detail::proven_value(n.proof, n.distance, cfg_.progress_tau);
+        }
+        const bool cached = cfg_.use_cache && !tokenScale;
+        extract(board_of(pos), feats_, net_->cfg.kind, net_->cfg.tokens, false, cached ? &feature_cache_ : nullptr);
+        if (cached) { feature_hits_ += uint64_t(feature_cache_.hits); feature_misses_ += uint64_t(feature_cache_.misses); }
+        const Features* f = &feats_;
+        pass_.forward(*net_, &f, 1, nullptr, tokenScale, nullptr, nullptr, nullptr, &legal, cached ? &first_cache_ : nullptr);
+        const auto* wdl = pass_.wdl_prob(0);
+        const auto* prog = pass_.progress_prob(0);
+        const auto& priors = pass_.policy_prob(0);
+        for (int k = 0; k < WDL_NB; ++k) { n.estimate.p[k] = wdl[k]; n.estimate.pt[k] = wdl[k] * prog[k]; }
+        for (size_t i = 0; i < n.edges.size(); ++i) n.edges[i].prior = priors[i];
+        return n.estimate;
+    }
+
+    LeafValue simulate(Node& n, Position& pos, const float* tokenScale) {
+        using namespace mcts_detail;
+        if (!n.expanded) return expand(n, pos, tokenScale);
+        if (n.proof != ProofStatus::UNKNOWN) return proven_value(n.proof, n.distance, cfg_.progress_tau);
+        // 이미 증명된 간선은 재탐색할 필요가 없다. 무승부 수가 있어도 미증명 승리 수를 찾는다.
+        const double explore = cfg_.cpuct * std::sqrt(1.0 + n.visits);
+        Edge* best = nullptr;
+        double priority = -std::numeric_limits<double>::infinity();
+        for (Edge& e : n.edges) {
+            if (e.proof() != ProofStatus::UNKNOWN) continue;
+            const double exploitation = e.visits ? e.sum.mean(e.visits).utility(cfg_.lambda) : 0;
+            const double u = exploitation + explore * e.prior / (1 + e.visits);
+            if (!best || u > priority) { best = &e; priority = u; }
+        }
+        // 모든 간선이 풀렸으면 update_proof() 로 인해 위에서 반환해야 한다.
+        if (!best) { update_proof(n); return n.proof != ProofStatus::UNKNOWN ? proven_value(n.proof, n.distance, cfg_.progress_tau) : n.estimate; }
+        if (!best->child) best->child = std::make_unique<Node>();
+        StateInfo si;
+        pos.do_move(best->move, si);
+        const LeafValue leaf = simulate(*best->child, pos, tokenScale);
+        pos.undo_move(best->move);
+        const LeafValue here = leaf.parent(std::exp(-1 / cfg_.progress_tau));
+        best->backup(here); ++n.visits;
+        update_proof(n);
+        return n.proof != ProofStatus::UNKNOWN ? proven_value(n.proof, n.distance, cfg_.progress_tau) : here;
     }
 
     std::shared_ptr<const Net> net_;
+    SearchConfig cfg_;
     Pass pass_;
-    std::vector<Features> feats_;
-    std::vector<const Features*> ptr_;
-    std::vector<int> slot_;
-    std::vector<float> val_, sc_;
-    std::vector<double> prob_;
+    Features feats_;
+    FeatureCache feature_cache_;
+    FirstLayerCache first_cache_;
+    uint64_t feature_hits_ = 0, feature_misses_ = 0;
     std::vector<MoveScore> ms_;
+    std::vector<double> prob_;
+    PolicyTarget target_;
 };
 
 }  // namespace dolus::zero
