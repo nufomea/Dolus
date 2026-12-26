@@ -17,7 +17,7 @@
 namespace dolus::cli {
 
 inline int zero_usage(std::ostream& out) {
-    out << "Dolus 4 예비 버전: 한 수 앞만 보는 ViT (docs/DOLUS4.md)\n"
+    out << "Dolus 4 예비 버전: 소형 ViT + MCTS (docs/DOLUS4.md)\n"
            "  zero new <실행> [키=값 ...]            새 학습 실행 만들기 (키는 zero config <실행>)\n"
            "  zero train <실행> [sec N] [threads N]  시간 기반 학습 시작/이어하기. 실행 중 stop: 안전하게 저장\n"
            "  zero config <실행> [키=값 ...]         설정 보기 / 바꾸기 (망 구조는 바꿀 수 없음)\n"
@@ -28,9 +28,9 @@ inline int zero_usage(std::ostream& out) {
            "  zero tweak <망> <토큰> <배율> <새 망>  토큰의 가중치에 배율을 곱한 망 저장 (0 = 그 정보 제거)\n"
            "  zero tokens                            정보 목록과 키\n"
            "  zero match <A> <B> [games N] [conc N] [seed N] [sprt elo0 elo1]\n"
-           "       A, B = random | zero:<망.d4> | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드)\n"
+           "       A, B = random | zero:<망.d4>@n32 | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드)\n"
            "  zero play <망> [white|black] [FEN]     대국 (why: 방금 둔 수 설명, undo, quit)\n"
-           "  zero bench [info|piece|square] [threads N]  속도 측정 (무작위 망)\n"
+           "  zero bench [piece|square] [threads N]  속도 측정 (무작위 망)\n"
            "  <망> 은 .d4 파일 또는 실행 이름\n";
     return 1;
 }
@@ -70,16 +70,19 @@ inline bool apply_pairs(const std::vector<std::string>& w, size_t i, zero::ZeroC
     return true;
 }
 
-inline void zero_play(std::shared_ptr<zero::Net> net, Color human, const std::string& fen, std::ostream& out) {
+inline void zero_play(std::shared_ptr<zero::Net> net, Color human, const std::string& fen, std::ostream& out, const zero::SearchConfig& search = {}) {
     zero::Explainer ex(net);
+    ex.agent().set_search_config(search);
     game::Game g;
     std::string err;
     if (!fen.empty() && !g.start(fen, &err)) { out << "FEN 오류: " << err << "\n"; return; }
     util::AsyncInput::instance().start();
     std::string line;
+    util::Rng rng(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
     while (true) {
         if (!g.over() && g.pos().side_to_move() != human) {
-            const int i = ex.agent().choose(g.pos());
+            const int i = ex.agent().choose(g.pos(), &rng, search.temperature);
+            if (i < 0) { out << "합법수 없음\n"; return; }
             const zero::MoveScore m = ex.agent().scores()[size_t(i)];
             const std::string san = game::to_san(g.pos(), m.move);
             g.play(m.move);
@@ -126,7 +129,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
     const int threads = int(std::max(1LL, opt("threads", std::max(1u, std::thread::hardware_concurrency()))));
     std::string err;
     if (c == "tokens") {
-        for (int t = 0; t < TOKEN_NB; ++t) out << "  " << pad(token_key(t), 14) << token_name(t) << "\n";
+        for (int t = 0; t < TOKEN_NB; ++t) if (FEATURE_MASK >> t & 1) out << "  " << pad(token_key(t), 14) << token_name(t) << "\n";
         return 0;
     }
     if (c == "bench") {
@@ -135,7 +138,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
             if (w.size() > 2 && w[2] == TOKEN_KIND_KEY[k]) nc.kind = k;
         auto net = std::make_shared<Net>(nc);
         net->init(1);
-        out << "토큰 " << TOKEN_KIND_KEY[nc.kind] << ", 망 d128 층 4, 매개변수 " << net->w.size() << "개, " << util::SIMD_NAME << "\n";
+        out << "토큰 " << TOKEN_KIND_KEY[nc.kind] << ", 망 d" << nc.d << " 층 " << nc.layers << ", 매개변수 " << net->w.size() << "개, " << util::SIMD_NAME << "\n";
         util::Rng rng(5);
         std::vector<train::PackedSample> s;
         Agent a(net);
@@ -147,12 +150,12 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         while (sw.elapsed_ms() < 2000) {
             game::generate_random_position(rng, game::RandomPosConfig(), pos, st[0]);
             a.evaluate(pos);
-            evals += a.scores().size();
+            for (const auto& m : a.scores()) evals += m.visits;
             ++moves;
             s.push_back(train::pack(pos));
         }
         const double ms = double(sw.elapsed_ms());
-        out << std::fixed << std::setprecision(3) << "평가 (쓰레드 1): 포지션당 " << ms / double(evals) << " ms, 한 수 " << ms / double(moves) << " ms\n";
+        out << std::fixed << std::setprecision(3) << "MCTS (쓰레드 1): 방문당 " << ms / double(evals) << " ms, 한 수 " << ms / double(moves) << " ms\n";
         util::Stopwatch se;
         Features f;
         for (int i = 0; i < 20000; ++i) extract(board_of(s[size_t(i) % s.size()]), f, nc.kind);
@@ -236,7 +239,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         if (w.size() < 6) return zero_usage(out);
         const int t = token_from_key(w[3]);
         double k = 0;
-        if (t < 0 || !ZeroConfig::parse(w[4], k)) { out << "토큰 키(zero tokens)와 배율을 확인하세요\n"; return 1; }
+        if (t < 0 || !(FEATURE_MASK >> t & 1) || !ZeroConfig::parse(w[4], k)) { out << "토큰 키(zero tokens)와 배율을 확인하세요\n"; return 1; }
         for (size_t i = 0; i < size_t(info_rows(net->cfg.kind, t)) * size_t(net->cfg.d); ++i) net->w[net->emb[t] + i] *= float(k);
         if (!net->save(w[5])) { out << "저장 실패: " << w[5] << "\n"; return 1; }
         out << token_name(t) << " 가중치 × " << k << " → " << w[5] << "\n";
@@ -248,9 +251,11 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         explain_stats(net, int(n), 1, threads, w.size() > 4 && w[4] != "threads" ? w[4] : "", out);
         return 0;
     }
+    const std::string search_file = util::file_exists(w[2]) ? w[2] : "runs/" + w[2] + "/net.d4";
+    const SearchConfig sc = search_for_file(search_file);
     if (c == "play") {
         const bool side = w.size() > 3 && (w[3] == "white" || w[3] == "black");
-        zero_play(net, side && w[3] == "black" ? BLACK : WHITE, join_from(w, side ? 4 : 3), out);
+        zero_play(net, side && w[3] == "black" ? BLACK : WHITE, join_from(w, side ? 4 : 3), out, sc);
         return 0;
     }
     Position pos;
@@ -258,6 +263,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
     const std::string fen = w.size() > 3 ? join_from(w, 3) : std::string(StartFEN);
     if (!pos.set(fen, si, &err)) { out << "FEN 오류: " << err << "\n"; return 1; }
     Explainer ex(net);
+    ex.agent().set_search_config(sc);
     if (c == "explain") explain_position(ex, pos, out);
     else {
         std::vector<MoveScore> ms = ex.agent().evaluate(pos);
@@ -267,7 +273,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
             if (m.hasWDL) out << "  W/D/L " << std::setprecision(1) << 100 * m.wdl[0] << "/"
                               << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%"
                               << ", t(W/D/L) " << std::setprecision(3) << m.progress[0] << "/" << m.progress[1] << "/" << m.progress[2];
-            out << (m.exact ? "  (규칙으로 확정)" : "") << "\n";
+            out << "  N=" << m.visits << " Q=" << m.q << " R=" << m.r << " P=" << m.prior << "  " << (m.eligible ? "선택 후보" : "제외") << (m.proof == ProofStatus::WIN ? " 승리 확정" : m.proof == ProofStatus::LOSS ? " 패배 확정" : m.proof == ProofStatus::DRAW ? " 무승부 확정" : "") << (m.exact ? " (즉시 종국)" : "") << "\n";
         }
     }
     return 0;

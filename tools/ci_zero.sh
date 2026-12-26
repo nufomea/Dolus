@@ -4,7 +4,7 @@
 # zero-net 릴리스: <run>-state.tar.gz (이어하기 상태·사전학습 자료), <run>.d4 (최신 망),
 # <run>-best.d4 (평가 최고 망), <run>-log.csv/-eval.csv/-pretrain.csv/-wdl.csv/-validation.csv 및 평가/해석 결과.
 # 사용: ci_zero.sh prepare
-#       ci_zero.sh stage <run> <"k=v k=v"> <limit_sec> <random_minutes> <puzzle_minutes> <puzzle_asset>
+#       ci_zero.sh stage <run> <"k=v k=v"> <limit_sec> <puzzle_minutes> <puzzle_asset>
 #       ci_zero.sh resume <run> <limit_sec>  (상태가 없으면 실패; 새 실행을 만들지 않음)
 #       ci_zero.sh report <run> <nnue_asset> <games> <time_ms>
 set -euo pipefail
@@ -67,19 +67,19 @@ publish() {
 
 case "${1:-}" in
 protocol)
-    echo 4
+    echo 5
     ;;
 prepare)
     gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "$DESC" --latest=false
     ;;
 stage)
-    [[ $# -eq 7 ]] || die "stage <run> <설정> <초> <무작위 사전학습 분> <퍼즐 사전학습 분> <퍼즐 자산>"
-    run=$2 cfg=$3 limit=$4 random_minutes=$5 puzzle_minutes=$6 puzzle_asset=$7
-    check_run "$run"; check_limit "$limit"; check_minutes "$random_minutes"; check_minutes "$puzzle_minutes"; check_puzzle_asset "$puzzle_asset"
+    [[ $# -eq 6 ]] || die "stage <run> <설정> <초> <퍼즐 사전학습 분> <퍼즐 자산>"
+    run=$2 cfg=$3 limit=$4 puzzle_minutes=$5 puzzle_asset=$6
+    check_run "$run"; check_limit "$limit"; check_minutes "$puzzle_minutes"; check_puzzle_asset "$puzzle_asset"
     read -r -a kv <<< "$cfg"
     for opt in "${kv[@]}"; do
         case "$opt" in
-        random_pretrain_minutes=*|puzzle_pretrain_minutes=*) die "사전학습 시간은 workflow의 사전학습 분 입력란에서 지정하세요";;
+        puzzle_pretrain_minutes=*) die "사전학습 시간은 workflow의 사전학습 분 입력란에서 지정하세요";;
         puzzle_import=*) die "외부 퍼즐은 workflow의 puzzle_asset 입력란에서 지정하세요";;
         esac
     done
@@ -98,7 +98,7 @@ stage)
             cp "$WORK/puzzles.tsv" "runs/$run/puzzles.tsv"
             kv+=("puzzle_import=runs/$run/puzzles.tsv")
         fi
-        ./dolus3 zero new "$run" "${kv[@]}" "random_pretrain_minutes=$random_minutes" "puzzle_pretrain_minutes=$puzzle_minutes"
+        ./dolus3 zero new "$run" "${kv[@]}" "puzzle_pretrain_minutes=$puzzle_minutes"
     fi
     ./dolus3 zero train "$run" sec "$limit" threads "$THREADS" < /dev/null
     publish "$run"
@@ -120,17 +120,20 @@ report)
     [[ -s "runs/$run/best.d4" ]] || die "최고 망이 누락되었습니다"
     gh release download latest-net -p "$nnue" -O "$WORK/net.nnue"
     net="runs/$run/best.d4"
-    ./dolus3 zero stats "$net" 1000 "$WORK/$run-stats.csv" | tee "$WORK/$run-stats.txt"
+    ./dolus3 zero stats "$net" 100 "$WORK/$run-stats.csv" | tee "$WORK/$run-stats.txt"
     echo "평가 기준: $run-best.d4 (최신 망은 $run.d4 로 별도 보존)" | tee "$WORK/$run-vs3.txt"
-    # 성공 기준은 마지막 줄(정상 탐색). 앞의 얕은 깊이는 어디까지 왔는지 보는 눈금
+    # MCTS 탐색 횟수는 실행 설정을 사용한다. Dolus3 제한은 별도 측정 조건.
+    sims=$(./dolus3 zero config "$run" | awk '$1=="search_simulations" {print $2}')
+    [[ "$sims" =~ ^[1-9][0-9]*$ ]] || die "MCTS 탐색 횟수를 읽을 수 없습니다"
+    echo "Dolus4 MCTS: 수당 최대 $sims 회" | tee -a "$WORK/$run-vs3.txt"
     for lim in d1 d2 d3 d4 "t$ms"; do
-        ./dolus3 zero match "zero:$net" "nnue:$WORK/net.nnue@$lim" games "$games" conc "$THREADS" \
+        ./dolus3 zero match "zero:$net@n$sims" "nnue:$WORK/net.nnue@$lim" games "$games" conc "$THREADS" \
             | grep '^결과' | sed "s/^/Dolus 3 ($nnue) @$lim 상대 /" | tee -a "$WORK/$run-vs3.txt"
     done
     gh release upload "$TAG" "$WORK/$run-stats.csv" "$WORK/$run-stats.txt" "$WORK/$run-vs3.txt" --clobber
     { echo "### $run: 최고 망 Dolus 3 상대 전적과 정보 중요도"; echo '~~~'; cat "$WORK/$run-vs3.txt" "$WORK/$run-stats.txt"; echo '~~~'; } | summary
     ;;
 *)
-    die "사용: ci_zero.sh prepare | stage <run> <설정> <초> <무작위 사전학습 분> <퍼즐 사전학습 분> <퍼즐 자산> | resume <run> <초> | report <run> <nnue> <판수> <ms>"
+    die "사용: ci_zero.sh prepare | stage <run> <설정> <초> <퍼즐 사전학습 분> <퍼즐 자산> | resume <run> <초> | report <run> <nnue> <판수> <ms>"
     ;;
 esac

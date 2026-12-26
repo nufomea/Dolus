@@ -1,0 +1,138 @@
+// ======================================================================
+// Dolus 4 — src/test/zero_mcts_tests.h
+// ======================================================================
+// 책임: PUCT 결과의 관점과 할인, 증명 전파, 수 선택 분포 및 실제 Position
+//       규칙·do/undo 이력 보존 검증.
+// ======================================================================
+#pragma once
+
+#include <cmath>
+#include <string>
+
+#include "../zero/agent.h"
+
+namespace dolus::test {
+inline bool zero_mcts_tests(std::string& msg) {
+    using namespace core;
+    using namespace zero;
+    using namespace zero::mcts_detail;
+    auto check = [&](bool good, const char* why) { if (!good) msg = why; return good; };
+    auto close = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+    // 두 번 역전파 후 WDL 은 같은 관점, t 에는 두 반수의 할인이 적용된다.
+    zero::mcts_detail::Value v;
+    v.p = {.8, .1, .1}; v.pt = {.64, .05, .02};
+    const auto parent = v.parent(.5), grand = parent.parent(.5);
+    if (!check(close(parent.q(), -.7) && close(parent.r(), -.31) && close(grand.q(), .7) && close(grand.r(), .155),
+               "MCTS 관점/할인")) return false;
+    zero::mcts_detail::Value sum = v;
+    sum.add(parent);
+    if (!check(close(sum.mean(2).q(), 0) && close(sum.mean(2).r(), .155), "MCTS 결과별 가중합")) return false;
+
+    // 자식 결과는 차례를 바꾸어 얻고, 알려진 일부 승패로 전체 포지션을 확정하지 않는다.
+    Node n;
+    n.edges.resize(3);
+    auto mark = [&](size_t i, ProofStatus child, int distance) {
+        n.edges[i].child = std::make_unique<Node>();
+        n.edges[i].child->proof = child;
+        n.edges[i].child->distance = distance;
+    };
+    mark(0, ProofStatus::WIN, 3); mark(1, ProofStatus::DRAW, 5);
+    update_proof(n);
+    if (!check(n.proof == ProofStatus::UNKNOWN, "미증명 자식이 있는 노드")) return false;
+    mark(2, ProofStatus::WIN, 8); update_proof(n);
+    if (!check(n.proof == ProofStatus::DRAW, "모든 자식 증명 후 무승부")) return false;
+    mark(1, ProofStatus::WIN, 4); update_proof(n);
+    if (!check(n.proof == ProofStatus::LOSS && n.distance == 9, "모든 자식 승리인 경우 패배")) return false;
+    mark(2, ProofStatus::LOSS, 4); update_proof(n);
+    if (!check(n.proof == ProofStatus::WIN && n.distance == 5, "한 자식 패배인 경우 승리")) return false;
+
+    // 최종 후보 선정: 확정 패배, 미탐색, 점수 차이 필터를 독립 확인한다.
+    std::vector<MoveScore> ms(5);
+    ms[0].visits = 5; ms[0].score = .30;
+    ms[1].visits = 20; ms[1].score = .25;
+    ms[2].visits = 8; ms[2].score = .18;
+    ms[3].score = 1;
+    ms[4].visits = 1; ms[4].score = 1; ms[4].proof = ProofStatus::LOSS;
+    std::vector<double> p;
+    final_policy(ms, .1, .03, p);
+    if (!check(p[0] > p[1] && p[1] > 0 && close(p[0] + p[1], 1) && p[2] == 0 && p[3] == 0 && p[4] == 0,
+               "방문/패배/점수 차이/softmax")) return false;
+    final_policy(ms, .1, 0, p);
+    if (!check(p[0] == 1 && p[1] == 0, "결정적 수 선택")) return false;
+    ms[0].proof = ms[1].proof = ProofStatus::WIN;
+    final_policy(ms, .1, .03, p);
+    if (!check(p[0] == .5 && p[1] == .5 && p[2] == 0 && p[3] == 0 && p[4] == 0, "승리 확정 수 균등")) return false;
+    for (MoveScore& m : ms) { m.proof = ProofStatus::LOSS; m.visits = 1; m.score = -.8f; }
+    final_policy(ms, .1, .03, p);
+    if (!check(close(p[0], .2) && close(p[4], .2), "모든 수 패배인 경우 합법수 유지")) return false;
+    ms[3].proof = ProofStatus::UNKNOWN; ms[3].visits = 0;
+    final_policy(ms, .1, .03, p);
+    if (!check(p[3] == 1 && p[4] == 0, "미패배 방문 수가 없는 경우 예외")) return false;
+
+    NetConfig nc;
+    nc.d = 16; nc.heads = 2; nc.layers = 1; nc.mlp = 16; nc.registers = 2; nc.kind = TK_PIECE;
+    auto net = std::make_shared<Net>(nc); net->init(19);
+    SearchConfig sc; sc.simulations = 8;
+    Agent a(net, sc);
+    Position pos; StateInfo si;
+    if (!check(pos.set(StartFEN, si), "시작 FEN")) return false;
+    const std::string fen = pos.fen(); const auto key = pos.key();
+    const int chosen = a.choose(pos, nullptr, 0);
+    if (!check(chosen >= 0 && pos.fen() == fen && pos.key() == key && pos.state() == &si && pos.pos_is_ok(), "탐색 do/undo")) return false;
+    int visits = 0;
+    for (const auto& m : a.scores()) {
+        visits += m.visits;
+        if (!check(pos.is_pseudo_legal(m.move) && pos.is_legal(m.move), "Policy 합법수")) return false;
+        if (m.hasWDL && !check(close(m.wdl[0] + m.wdl[1] + m.wdl[2], 1), "탐색 WDL 합")) return false;
+    }
+    if (!check(visits == sc.simulations && a.policy_target().size() == 1 && a.policy_target()[0].second == 1, "PUCT 방문/정책")) return false;
+    util::Rng rng(7);
+    if (!check(a.pick(&rng, .03) >= 0, "표본 수 선택")) return false;
+    double prob = 0; for (const auto& e : a.policy_target()) prob += e.second;
+    if (!check(close(prob, 1), "정책 지도 분포 합")) return false;
+
+    // 실제 같은 탐색 경로·수 선택 분포에서 캐시 사용 여부를 비교한다.
+    SearchConfig noCache = sc; noCache.use_cache = false;
+    Agent uncached(net, noCache);
+    util::Rng crng(21), nrng(21);
+    const int cidx = a.choose(pos, &crng, .03), nidx = uncached.choose(pos, &nrng, .03);
+    if (!check(cidx == nidx && a.scores().size() == uncached.scores().size(), "캐시 적용 수 선택")) return false;
+    for (size_t i = 0; i < a.scores().size(); ++i) {
+        const MoveScore& x = a.scores()[i]; const MoveScore& y = uncached.scores()[i];
+        if (!check(x.move == y.move && x.visits == y.visits && x.proof == y.proof && close(x.q, y.q)
+                   && close(x.r, y.r) && close(x.score, y.score), "캐시 적용 탐색 통계")) return false;
+    }
+    const auto& cp = a.policy_target(); const auto& np = uncached.policy_target();
+    if (!check(cp.size() == np.size() && a.cache_stats().qkv_hits > 0 && a.cache_stats().feature_hits > 0
+               && uncached.cache_stats().qkv_hits == 0, "캐시 적용 정책/재사용")) return false;
+    for (size_t i = 0; i < cp.size(); ++i)
+        if (!check(cp[i].first == np[i].first && close(cp[i].second, np[i].second), "캐시 정책 분포 일치")) return false;
+
+    if (!check(pos.set("6k1/5ppp/8/8/8/8/8/3R2K1 w - - 99 1", si), "메이트 FEN")) return false;
+    const int mate = a.choose(pos, &rng, .03);
+    if (!check(mate >= 0 && a.scores()[size_t(mate)].proof == ProofStatus::WIN && a.scores()[size_t(mate)].exact,
+               "직접 메이트 사전 확정")) return false;
+    const Move m = a.scores()[size_t(mate)].move;
+    StateInfo after;
+    pos.do_move(m, after);
+    float score = 0;
+    if (!check(terminal_after(pos, score) && score == 1 && a.evaluate(pos).empty(), "실제 체크메이트")) return false;
+    pos.undo_move(m);
+
+    if (!check(pos.set("4k3/8/8/8/8/8/3R4/4K3 w - - 99 1", si), "50수 FEN")) return false;
+    const int draw = a.choose(pos, &rng, .03);
+    if (!check(draw >= 0 && a.scores()[size_t(draw)].proof == ProofStatus::DRAW && a.scores()[size_t(draw)].exact,
+               "50수 무승부 사전 확정")) return false;
+    // 같은 판이어도 이력의 반복 횟수에 따라 종국 규칙이 다르다.
+    if (!check(pos.set(StartFEN, si), "동형 시작 FEN")) return false;
+    const Move repeat[4] = {make_move(SQ_G1, SQ_F3, FLAG_QUIET), make_move(SQ_G8, SQ_F6, FLAG_QUIET),
+                            make_move(SQ_F3, SQ_G1, FLAG_QUIET), make_move(SQ_F6, SQ_G8, FLAG_QUIET)};
+    StateInfo history[8];
+    for (int i = 0; i < 8; ++i) pos.do_move(repeat[i % 4], history[i]);
+    if (!check(pos.is_threefold() && a.evaluate(pos).empty() && pos.state() == &history[7], "실제 3회 동형 종국")) return false;
+    if (!check(pos.set(StartFEN, si), "중단 FEN")) return false;
+    const int stopped = a.choose(pos, nullptr, 0, nullptr, [] { return true; });
+    if (!check(stopped >= 0 && a.scores()[size_t(stopped)].visits == 0 && pos.state() == &si, "중단 및 미방문 fallback")) return false;
+    return true;
+}
+}  // namespace dolus::test

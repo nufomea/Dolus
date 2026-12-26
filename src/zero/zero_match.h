@@ -19,6 +19,7 @@
 
 #include "agent.h"
 #include "../game/match.h"
+#include "../util/kvconfig.h"
 
 namespace dolus::zero {
 
@@ -27,9 +28,29 @@ struct PlayerSpec {
     std::string name = "random";
     std::shared_ptr<const Net> net;
     std::shared_ptr<const eval::Network> nnue;
+    SearchConfig search;
     search::EngineOptions opt;
     search::SearchLimits limits;
 };
+
+// 실행 디렉터리의 망이면 같은 탐색 설정을 재사용한다. 외부 단독 망은 기본값.
+inline SearchConfig search_for_file(const std::string& path) {
+    SearchConfig c;
+    const size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos) return c;
+    util::KvConfig kv;
+    if (!kv.load(path.substr(0, slash + 1) + "config.cfg")) return c;
+    const long long n = kv.get_int("search_simulations", c.simulations);
+    if (n > 0 && n <= 1000000) c.simulations = int(n);
+    c.lambda = kv.get_double("mcts_lambda", c.lambda);
+    c.cpuct = kv.get_double("mcts_cpuct", c.cpuct);
+    c.kappa = kv.get_double("mcts_kappa", c.kappa);
+    c.score_gap = kv.get_double("mcts_gap", c.score_gap);
+    c.progress_tau = kv.get_double("progress_tau", c.progress_tau);
+    c.temperature = kv.get_double("temp", c.temperature);
+    c.use_cache = kv.get_bool("mcts_cache", c.use_cache);
+    return c.valid() ? c : SearchConfig();
+}
 
 inline bool parse_player(const std::string& s, PlayerSpec& p, std::string* err) {
     p = PlayerSpec();
@@ -37,7 +58,22 @@ inline bool parse_player(const std::string& s, PlayerSpec& p, std::string* err) 
     if (s == "random") return true;
     if (s.rfind("zero:", 0) == 0) {
         p.kind = PlayerSpec::ZERO;
-        p.net = Net::load(s.substr(5), err);
+        const size_t at = s.rfind('@');
+        std::string path = s.substr(5);
+        if (at != std::string::npos && at > 5) path = s.substr(5, at - 5);
+        p.search = search_for_file(path);
+        if (at != std::string::npos && at > 5) {
+            const char k = at + 1 < s.size() ? s[at + 1] : 0;
+            long long v = 0;
+            try { size_t used = 0; const auto val = s.substr(at + 2); v = std::stoll(val, &used); if (used != val.size()) v = 0; } catch (...) {}
+            if (v <= 0 || v > 1000000 || (k != 'n' && k != 't')) {
+                if (err) *err = "zero 제한: @n<탐색 횟수> 또는 @t<수당 ms>";
+                return false;
+            }
+            if (k == 'n') p.search.simulations = int(v);
+            else { p.limits.time_ms = v; p.search.simulations = 1000000; }
+        }
+        p.net = Net::load(path, err);
         return p.net != nullptr;
     }
     p.kind = PlayerSpec::ENGINE;
@@ -73,7 +109,7 @@ inline bool parse_player(const std::string& s, PlayerSpec& p, std::string* err) 
 class Player {
 public:
     explicit Player(const PlayerSpec& s) : s_(s) {
-        if (s.kind == PlayerSpec::ZERO) agent_ = std::make_unique<Agent>(s.net);
+        if (s.kind == PlayerSpec::ZERO) agent_ = std::make_unique<Agent>(s.net, s.search);
         if (s.kind == PlayerSpec::ENGINE) {
             engine_ = std::make_unique<search::Engine>();
             engine_->set_options(s.opt);
@@ -82,10 +118,14 @@ public:
     }
     void new_game() {
         if (engine_) engine_->new_game();
+        if (agent_) agent_->new_game();
     }
-    Move move(game::Game& g, util::Rng& rng) {
+    Move move(game::Game& g, util::Rng& rng, const std::function<bool()>& stop = {}) {
         if (agent_) {
-            const int i = agent_->choose(g.pos());
+            util::Stopwatch sw;
+            const int i = agent_->choose(g.pos(), &rng, 0, nullptr, [&] {
+                return (stop && stop()) || (s_.limits.time_ms > 0 && sw.elapsed_ms() >= s_.limits.time_ms);
+            });
             return i < 0 ? MOVE_NONE : agent_->scores()[size_t(i)].move;
         }
         if (engine_) return engine_->go(g.start_fen(), g.moves(), s_.limits).best;
@@ -133,7 +173,9 @@ inline game::SprtState run_zero_match(const ZeroMatchConfig& cfg, const std::fun
                     }
                     const bool white = g.pos().side_to_move() == WHITE;
                     Player& pl = white == (side == 0) ? a : b;
-                    if (!g.play(pl.move(g, rng))) g.adjudicate(white ? game::GameResult::BLACK_WIN : game::GameResult::WHITE_WIN);
+                    const Move m = pl.move(g, rng, stop);
+                    if (stop && stop()) break;
+                    if (!g.play(m)) g.adjudicate(white ? game::GameResult::BLACK_WIN : game::GameResult::WHITE_WIN);
                 }
                 std::lock_guard<std::mutex> lk(mtx);
                 if (done || !g.over()) break;
