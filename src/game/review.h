@@ -15,7 +15,7 @@
 //   >  강제수: 합법수가 하나뿐
 //   ?? 블런더: L ≥ 2
 //   !! 탁월수: 희생이면서 L ≤ 0.5, 또는 낮은 탐색에서 손해 ≥ 0.5 였는데 깊은 탐색의 최선수 (메이트가 끼면 이 둘째 조건은 쓰지 않음)
-//   !  유일수: 최선수이고 2번째로 좋은 수보다 1 이상 높음 (되잡기·손해 없는 잡기는 제외)
+//   !  유일수: 최선수이고 2번째로 좋은 수보다 1 이상 높음 (손해 없는 잡기는 제외)
 //   !? 애매한 수: 낮은 탐색에서 L ≤ 0.25 였는데 깊은 탐색에서 0.25 ≤ L ≤ 1 로 커짐
 //   ?! 놓친 수: L ≥ 0.5 이고 착수 뒤 평가가 내 이전 차례 평가와 0.5 미만 차이
 //   ?  실수: L ≥ 1
@@ -126,11 +126,11 @@ struct MarkInput {
     Value shallow_best = 0;       // 낮은 탐색의 최선수 값
     Value shallow_played = 0;     // 낮은 탐색에서 둔 수의 값
     bool has_prev = false;        // 내 이전 차례 평가가 있는가
-    Value prev_mine = 0;          // 내 이전 차례(상대가 두기 전) 포지션 평가
+    Value prev_mine = 0;          // 내 이전 차례(내 직전 수를 두기 전, 두 반수 전) 포지션 평가
     bool sacrifice = false;
     bool has_second = false;      // 2번째로 좋은 수 값을 구했는가 (최선수를 뒀을 때)
     Value second = 0;
-    bool capture_trade = false;   // 되잡기 또는 손해 없는 잡기(SEE ≥ 0: 공짜 기물·같은 교환) → 유일수를 붙이지 않음
+    bool capture_trade = false;   // 손해 없는 잡기(SEE ≥ 0: 공짜 기물·되잡기·같은 교환) → 유일수를 붙이지 않음
     // 내 메이트를 놓쳤을 때: 메이트가 없는 수 중 최선수와 비교
     bool has_ref = false;
     Value ref = 0, ref_shallow = 0;
@@ -381,10 +381,8 @@ inline GameReview review_game(const PgnGame& g, search::Engine& deep, search::En
         in.has_prev = k >= 2;
         if (in.has_prev) in.prev_mine = R.pos[k - 2].score;
         M.sacrifice = in.sacrifice = is_sacrifice(pos, M.move, cfg.sacrifice);
-        // 되잡기(상대가 방금 잡은 칸에서 잡기)나 손해 없는 잡기(공짜 기물·같은 교환)에는 유일수를 붙이지 않는다
-        in.capture_trade = is_capture(M.move)
-                        && ((k > 0 && is_capture(g.moves[k - 1]) && to_sq(g.moves[k - 1]) == to_sq(M.move))
-                            || see_value(pos, M.move) >= 0);
+        // 손해 없는 잡기(SEE ≥ 0: 공짜 기물·되잡기·같은 교환)에는 유일수를 붙이지 않는다
+        in.capture_trade = is_capture(M.move) && see_value(pos, M.move) >= 0;
 
         if (in.legal > 1) {
             // 낮은 탐색 (TT 를 비워 깊은 결과가 섞이지 않게)
