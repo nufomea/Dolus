@@ -39,6 +39,8 @@
 #include "perft.h"
 #include "bench.h"
 #include "../game/match.h"
+#include "../game/pgn.h"
+#include "../game/review.h"
 
 namespace dolus::test {
 
@@ -2059,6 +2061,143 @@ inline std::vector<TestCase> all_tests() {
         msg = "세대 2부터 DEEP";
         cleanup(A);
         cleanup(B);
+        return true;
+    }});
+
+    // ================================================================ review (기보 평가)
+    t.push_back({"review", "PGN 읽기: 태그·주석·변화·NAG·여러 판·FEN·불법 수", [](std::string& msg) {
+        const std::string text =
+            "[Event \"a\"]\n[White \"W \\\"x\\\"\"]\n[Result \"1-0\"]\n\n"
+            "1. e4 {주석 (괄호) 포함} e5 2. Nf3 (2. f4 exf4 (2... d5)) 2... Nc6 $1 3.Bb5 a6?! 4. O-O\n"
+            "; 줄 주석 e5\nNf6 1-0\n\n"
+            "[Event \"b\"]\n[SetUp \"1\"]\n[FEN \"6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1\"]\n\n1. Rd8# 1-0\n"
+            "[Event \"c\"]\n\n1. e4 e5 2. Ke3 *\n";
+        const auto games = game::parse_pgn(text);
+        DOLUS_CHECK_MSG(games.size() == 3, std::to_string(games.size()));
+        const game::PgnGame& a = games[0];
+        DOLUS_CHECK_MSG(a.error.empty(), a.error);
+        DOLUS_CHECK_MSG(game::pgn_tag(a, "White") == "W \"x\"", game::pgn_tag(a, "White"));
+        std::string sans;
+        for (const auto& x : a.san) sans += x + " ";
+        DOLUS_CHECK_MSG(sans == "e4 e5 Nf3 Nc6 Bb5 a6 O-O Nf6 ", sans);
+        DOLUS_CHECK(a.result == "1-0");
+        const game::PgnGame& b = games[1];
+        DOLUS_CHECK_MSG(b.error.empty() && b.san.size() == 1 && b.san[0] == "Rd8#", b.error);
+        DOLUS_CHECK(b.start_fen.rfind("6k1/5ppp", 0) == 0);
+        const game::PgnGame& c = games[2];
+        DOLUS_CHECK_MSG(!c.error.empty() && c.san.size() == 2, c.error);
+        return true;
+    }});
+
+    t.push_back({"review", "희생 판정: 공짜로 주기·교환 손해, 같은 교환·이미 걸린 기물은 아님", [](std::string& msg) {
+        struct Case { const char* fen; const char* move; bool sac; };
+        const Case cases[] = {
+            {"6k1/5ppp/8/8/8/3B4/5PPP/6K1 w - - 0 1", "Bxh7+", true},     // 비숍으로 폰을 잡고 킹에게 잡힘
+            {"6k1/5ppp/4p3/8/8/8/5PPP/3Q2K1 w - - 0 1", "Qd5", true},     // 폰이 잡는 칸으로 퀸
+            {"6k1/5ppp/4p3/3n4/8/2N5/5PPP/6K1 w - - 0 1", "Nxd5", false}, // 나이트끼리 교환
+            {"6k1/5ppp/8/8/8/8/1b3PPP/R5K1 w - - 0 1", "h3", false},      // 이미 걸려 있던 룩
+        };
+        for (const Case& c : cases) {
+            std::deque<StateInfo> st(1);
+            Position pos;
+            DOLUS_CHECK(pos.set(c.fen, st.back()));
+            const Move m = game::from_san(pos, c.move);
+            DOLUS_CHECK_MSG(m != MOVE_NONE, c.move);
+            DOLUS_CHECK_MSG(game::is_sacrifice(pos, m, 50) == c.sac, std::string(c.move));
+        }
+        return true;
+    }});
+
+    t.push_back({"review", "기호 판정 기준 (일반·메이트)", [](std::string& msg) {
+        using game::MoveMark;
+        const game::ReviewConfig cfg;
+        auto base = [] {
+            game::MarkInput in;
+            in.legal = 20;
+            in.shallow_best = 0;
+            in.shallow_played = -500;  // 낮은 탐색에서도 나빴음 (애매한 수 아님)
+            return in;
+        };
+        auto check = [&](game::MarkInput in, MoveMark want, const char* what) {
+            const MoveMark got = game::classify_move(in, cfg);
+            if (got != want) throw std::runtime_error(std::string(what) + ": " + game::mark_symbol(got));
+        };
+        try {
+            game::MarkInput in = base();
+            in.legal = 1;
+            check(in, MoveMark::FORCED, "강제수");
+            in = base(); in.before = 50; in.after = -160;
+            check(in, MoveMark::BLUNDER, "블런더");
+            in = base(); in.before = 50; in.after = -60;
+            check(in, MoveMark::MISTAKE, "실수");
+            in = base(); in.before = 50; in.after = -20; in.shallow_best = 30; in.shallow_played = 20;
+            check(in, MoveMark::DUBIOUS, "애매한 수");
+            in = base(); in.before = 150; in.after = 80; in.has_prev = true; in.prev_mine = 60;
+            check(in, MoveMark::MISS, "놓친 수");
+            in = base(); in.before = 200; in.after = 80; in.has_prev = true; in.prev_mine = 70;
+            check(in, MoveMark::MISS, "놓친 수 > 실수");
+            in = base(); in.before = 50; in.after = 10; in.sacrifice = true;
+            check(in, MoveMark::BRILLIANT, "희생 탁월수");
+            in = base(); in.before = 120; in.after = 120; in.played_best = true; in.shallow_played = 50;
+            check(in, MoveMark::BRILLIANT, "깊게 보면 좋은 수");
+            in = base(); in.before = 50; in.after = 50; in.played_best = true; in.shallow_played = 40;
+            in.has_second = true; in.second = -60;
+            check(in, MoveMark::ONLY, "유일수");
+            in.second = 0;
+            check(in, MoveMark::NONE, "2번째 수와 차이 작음");
+            // 메이트
+            in = base(); in.before = mate_in(5); in.after = 300;
+            check(in, MoveMark::BLUNDER, "3수 메이트 놓침");
+            in = base(); in.before = mate_in(9); in.after = 400; in.has_ref = true; in.ref = 450; in.ref_shallow = 450;
+            in.shallow_played = 400;
+            check(in, MoveMark::MISTAKE, "5수 메이트 놓침 (일반 기준은 해당 없음)");
+            in.ref = 700;
+            check(in, MoveMark::BLUNDER, "5수 메이트 놓침 + 블런더");
+            in = base(); in.before = mate_in(17); in.after = 400; in.has_ref = true; in.ref = 450; in.ref_shallow = 450;
+            in.shallow_played = 400;
+            check(in, MoveMark::NONE, "9수 메이트 놓침 (일반 기준 해당 없음)");
+            in.ref = 700;
+            check(in, MoveMark::BLUNDER, "9수 메이트 놓침 + 블런더");
+            in = base(); in.before = 100; in.after = mated_in(7);
+            check(in, MoveMark::BLUNDER, "4수 메이트 허용");
+            in.after = mated_in(9);
+            check(in, MoveMark::MISTAKE, "5수 메이트 허용");
+            in.after = mated_in(19);
+            check(in, MoveMark::NONE, "10수 메이트 허용");
+            in = base(); in.before = 300; in.after = mate_in(16);
+            check(in, MoveMark::BRILLIANT, "8수 메이트를 새로 만듦");
+            in.after = mate_in(14);
+            check(in, MoveMark::NONE, "7수 메이트를 새로 만듦");
+            in = base(); in.before = mate_in(5); in.after = mate_in(9);
+            check(in, MoveMark::NONE, "메이트가 이어짐 (느려져도 기호 없음)");
+        } catch (const std::exception& e) {
+            msg = e.what();
+            return false;
+        }
+        DOLUS_CHECK(game::eval_text(mate_in(15)) == "M8" && game::eval_text(mated_in(16)) == "-M8");
+        DOLUS_CHECK(game::eval_text(-VALUE_MATE) == "#" && game::eval_text(-130) == "-1.30");
+        return true;
+    }});
+
+    t.push_back({"review", "바보 메이트 평가 (HCE 얕은 깊이): 기호·JSON·PGN", [](std::string& msg) {
+        const auto games = game::parse_pgn("1. f3 e5 2. g4 Qh4# 0-1\n");
+        DOLUS_CHECK(games.size() == 1 && games[0].error.empty());
+        search::Engine deep, shallow;
+        search::EngineOptions o = deep.options();
+        o.eval_mode = eval::EvalMode::HCE;
+        o.hash_mb = 4;
+        deep.set_options(o);
+        shallow.set_options(o);
+        game::ReviewConfig cfg;
+        cfg.depth = 4;
+        cfg.shallow = 2;
+        const game::GameReview r = game::review_game(games[0], deep, shallow, cfg);
+        DOLUS_CHECK(r.moves.size() == 4 && r.pos.size() == 5);
+        DOLUS_CHECK_MSG(r.moves[2].mark == game::MoveMark::BLUNDER, game::mark_symbol(r.moves[2].mark));
+        DOLUS_CHECK(r.pos[4].terminal && game::eval_text(r.pos[4].white()) == "#");
+        const std::string js = game::review_json({r}), pg = game::review_pgn({r});
+        DOLUS_CHECK_MSG(js.find("\"san\": \"g4\"") != std::string::npos && js.find("\"mark\": \"??\"") != std::string::npos, js);
+        DOLUS_CHECK_MSG(pg.find("2. g4 $4") != std::string::npos && pg.find("0-1") != std::string::npos, pg);
         return true;
     }});
 

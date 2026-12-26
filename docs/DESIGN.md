@@ -97,6 +97,7 @@ dolus/
 ├─ README.md
 ├─ docs/DESIGN.md        이 문서
 ├─ docs/CHANGELOG.md     변경 기록
+├─ docs/REVIEW.md        기보 평가(review) 기준
 ├─ data/                 perft_suite.epd, perft960.epd, bench.epd
 ├─ nets/                 NNUE 가중치(.nnue), HCE 가중치 파일(hce.cfg, 선택)
 ├─ runs/<run-name>/      학습 실행 단위 (config, checkpoint, data, nets, log)
@@ -108,22 +109,22 @@ dolus/
    │          nnue_arch.h nnue_features.h nnue_accumulator.h nnue.h evaluate.h
    ├─ search/ limits.h timeman.h tt.h history.h movepick.h stats.h
    │          search.h root_select.h threads.h engine.h
-   ├─ game/   notation.h game.h random_pos.h match.h
+   ├─ game/   notation.h game.h random_pos.h match.h pgn.h review.h
    ├─ train/  train_config.h dataformat.h targets.h float_net.h optimizer.h
    │          trainer.h selfplay.h checkpoint.h train_loop.h
    ├─ test/   perft.h unit_tests.h bench.h test_runner.h
-   └─ cli/    settings.h board_view.h play_session.h train_cli.h uci.h cli.h
+   └─ cli/    settings.h board_view.h play_session.h train_cli.h review_cli.h uci.h cli.h
 ```
 
 ### 2.3 의존성 계층
 위 계층은 아래 계층만 include할 수 있습니다. 같은 계층 안에서는 아래 순서대로만 include합니다. **순환 의존은 금지합니다.**
 
 ```
-L7 cli      settings → board_view → play_session → train_cli → uci → cli
+L7 cli      settings → board_view → play_session → train_cli → review_cli → uci → cli
 L6 test     perft → unit_tests → bench → test_runner
 L5 train    train_config → dataformat → targets → float_net → optimizer → trainer
             → selfplay → checkpoint → train_loop
-L4 game     notation → game → random_pos → match
+L4 game     notation → game → random_pos → match → pgn → review
 L3 search   limits → timeman → tt → history → movepick → stats → search
             → root_select → threads → engine
 L2 eval     hce_weights → pawn_cache → hce ; nnue_arch → nnue_features
@@ -171,6 +172,8 @@ L0 util     timer, rng, simd, fileio, input, kvconfig (상호 독립)
 | game/game.h | 대국 기록, 종료 판정, 무르기/다시두기, PGN·수순 | core/movegen, notation |
 | game/random_pos.h | 무작위 합법 포지션, Chess960 배치, 학습 시작 FEN | core/movegen, util/rng |
 | game/match.h | 엔진 대 엔진 대국, 조기 판정, SPRT | game, random_pos, search/engine |
+| game/pgn.h | PGN 읽기 (여러 판, 주석·변화·NAG 건너뜀, SetUp/FEN) | core/movegen, notation |
+| game/review.h | 기보 평가: 모든 포지션 깊이 평가, 수별 기호, JSON·PGN 출력 (docs/REVIEW.md) | game, notation, pgn, search/engine |
 | train/train_config.h | 학습 설정(공통/FAST/DEEP), 저장·로드 | util/kvconfig |
 | train/dataformat.h | 40바이트 PackedSample, 데이터 파일 R/W, 게임 경계 | core/position, util/fileio |
 | train/targets.h | 모드별 타깃 계산, 함정 수 추세 | train_config, dataformat |
@@ -188,6 +191,7 @@ L0 util     timer, rng, simd, fileio, input, kvconfig (상호 독립)
 | cli/board_view.h | ASCII 보드, 평가 막대 | core/position |
 | cli/play_session.h | 대국/분석 세션 | settings, board_view, game, search/engine, util/input |
 | cli/train_cli.h | 학습 명령 | train/train_loop, util/input |
+| cli/review_cli.h | review 명령 (PGN → `<이름>.review.json`, `<이름>.review.pgn`) | settings, game/review |
 | cli/uci.h | UCI 프로토콜 루프, UCI 자기 시험 | settings, search/engine, game/notation |
 | cli/cli.h | 메인 메뉴 REPL, UCI 진입 판단 | settings, play_session, train_cli, uci, test/test_runner |
 

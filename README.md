@@ -19,6 +19,9 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
                                   #   → play / analyze / analyze fen <FEN>
                                   #   세션 안: help, e4/Nf3/e2e4, go, hint, undo, flip, resign,
                                   #            limit time 3000, eval, stats, pgn, stop(분석 중단)
+./dolus3 review 기보.pgn          # 기보 평가: 모든 포지션을 깊이 20으로 평가, 수마다 기호(?? ? ?! !? !! ! >)
+                                  #   → 기보.review.json(웹 화면용), 기보.review.pgn. 옵션 depth N threads N net 파일 out 이름
+                                  #   기준: docs/REVIEW.md
 ./dolus3 test all                 # perft 스위트(표준·Chess960) + 단위 테스트 + 벤치 서명 (HCE·NNUE)
 ./dolus3 bench                    # 벤치 (깊이 9, 노드 서명·NPS)
 ./dolus3 test bench-nnue          # NNUE 경로 벤치 (무작위 시험 망)

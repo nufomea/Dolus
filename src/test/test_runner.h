@@ -40,7 +40,7 @@ inline void print_test_help(std::ostream& out) {
     out << "test perft <깊이> [FEN]      현재(또는 지정) 포지션 perft\n"
            "test divide <깊이> [FEN]     수별 perft\n"
            "test perft-suite [최대깊이] [파일]  data/perft_suite.epd (또는 data/<파일>) 검증. 예: perft-suite 5 perft960.epd\n"
-           "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, eval, nnue, search, smp, train, perft)\n"
+           "test unit [그룹]             단위 테스트 (core, movegen, rules, notation, game, review, eval, nnue, search, smp, train, perft)\n"
            "test random-pos <N> [프로필] [seed]  무작위 학습 시작 포지션 N개 검증\n"
            "test bench [깊이]            고정 포지션 벤치, HCE (노드 서명, NPS)\n"
            "test bench-nnue [깊이] [128|256]  같은 벤치를 NNUE 경로로 (망 타입별 무작위 시험 망, 서명·NPS)\n"
