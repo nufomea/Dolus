@@ -151,6 +151,7 @@ public:
             MovePicker mp(pos_, found ? tte->move() : MOVE_NONE, hist_ptr(), MOVE_NONE, MOVE_NONE, MOVE_NONE);
             for (Move m; (m = mp.next_move()) != MOVE_NONE;) {
                 if (!pos_.is_legal(m)) continue;
+                if (std::find(limits.exclude_root.begin(), limits.exclude_root.end(), m) != limits.exclude_root.end()) continue;
                 RootMove rm;
                 rm.move = m;
                 rm.pv = {m};
