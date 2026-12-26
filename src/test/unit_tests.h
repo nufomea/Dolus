@@ -2089,13 +2089,14 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
-    t.push_back({"review", "희생 판정: 공짜로 주기·교환 손해, 같은 교환·이미 걸린 기물은 아님", [](std::string& msg) {
+    t.push_back({"review", "희생 판정: 공짜로 주기·교환 손해·걸린 기물 내버려 둠, 같은 교환·폰만 내줌은 아님", [](std::string& msg) {
         struct Case { const char* fen; const char* move; bool sac; };
         const Case cases[] = {
             {"6k1/5ppp/8/8/8/3B4/5PPP/6K1 w - - 0 1", "Bxh7+", true},     // 비숍으로 폰을 잡고 킹에게 잡힘
             {"6k1/5ppp/4p3/8/8/8/5PPP/3Q2K1 w - - 0 1", "Qd5", true},     // 폰이 잡는 칸으로 퀸
             {"6k1/5ppp/4p3/3n4/8/2N5/5PPP/6K1 w - - 0 1", "Nxd5", false}, // 나이트끼리 교환
-            {"6k1/5ppp/8/8/8/8/1b3PPP/R5K1 w - - 0 1", "h3", false},      // 이미 걸려 있던 룩
+            {"6k1/5ppp/8/8/8/8/1b3PPP/R5K1 w - - 0 1", "h3", true},       // 걸려 있던 룩을 내버려 둠
+            {"6k1/5ppp/5n2/8/4P3/8/5PPP/6K1 w - - 0 1", "h3", false},     // 폰만 걸림
         };
         for (const Case& c : cases) {
             std::deque<StateInfo> st(1);
@@ -2138,9 +2139,11 @@ inline std::vector<TestCase> all_tests() {
             check(in, MoveMark::MISS, "놓친 수 > 실수");
             in = base(); in.before = 50; in.after = 10; in.sacrifice = true;
             check(in, MoveMark::BRILLIANT, "희생 탁월수");
-            in = base(); in.before = 120; in.after = 120; in.played_best = true; in.shallow_played = 50;
-            check(in, MoveMark::BRILLIANT, "깊게 보면 좋은 수");
-            in = base(); in.before = 50; in.after = 50; in.played_best = true; in.shallow_played = 40;
+            in = base(); in.before = 120; in.after = 120; in.played_best = true; in.shallow_best = 50; in.shallow_played = 50;
+            check(in, MoveMark::NONE, "낮은 탐색에서도 최선수 (깊은 값이 더 높아도 탁월수 아님)");
+            in.shallow_best = 100; in.shallow_played = 40;
+            check(in, MoveMark::BRILLIANT, "낮게 보면 0.6 손해, 깊게 보면 최선수");
+            in = base(); in.before = 50; in.after = 50; in.played_best = true; in.shallow_best = 40; in.shallow_played = 40;
             in.has_second = true; in.second = -60;
             check(in, MoveMark::ONLY, "유일수");
             in.second = 0;

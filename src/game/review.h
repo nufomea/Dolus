@@ -14,7 +14,7 @@
 //   손해 L = 최선수 값 − 둔 수 값 (최선수를 뒀으면 0). 깊은 탐색 = cfg.depth, 낮은 탐색 = cfg.shallow.
 //   >  강제수: 합법수가 하나뿐
 //   ?? 블런더: L ≥ 2
-//   !! 탁월수: 희생이면서 L ≤ 0.5, 또는 최선수이면서 깊은 값이 낮은 값보다 0.5 이상 높음 (메이트가 끼면 이 둘째 조건은 쓰지 않음)
+//   !! 탁월수: 희생이면서 L ≤ 0.5, 또는 낮은 탐색에서 손해 ≥ 0.5 였는데 깊은 탐색의 최선수 (메이트가 끼면 이 둘째 조건은 쓰지 않음)
 //   !  유일수: 최선수이고 2번째로 좋은 수보다 1 이상 높음
 //   !? 애매한 수: 낮은 탐색에서 L ≤ 0.25 였는데 깊은 탐색에서 0.25 ≤ L ≤ 1 로 커짐
 //   ?! 놓친 수: L ≥ 0.5 이고 착수 뒤 평가가 내 이전 차례 평가와 0.5 미만 차이
@@ -145,7 +145,8 @@ inline MoveMark general(Value best, Value played, bool playedBest, Value sBest, 
     const Value L6 = std::max<Value>(0, sBest - sPlayed);
     if (L >= c.blunder) return MoveMark::BLUNDER;
     if (in.sacrifice && L <= c.brilliant_sac) return MoveMark::BRILLIANT;
-    if (deepBrilliant && playedBest && !is_mate_score(sPlayed) && best - sPlayed >= c.brilliant_deep)
+    // 낮게 보면 안 좋은데 깊게 보면 좋은 수: 낮은 탐색에서는 그 깊이의 최선수보다 0.5 이상 낮았는데 깊은 탐색에서는 최선수
+    if (deepBrilliant && playedBest && !is_mate_score(sPlayed) && !is_mate_score(sBest) && L6 >= c.brilliant_deep)
         return MoveMark::BRILLIANT;
     if (allowOnly && playedBest && in.has_second && best - in.second >= c.only_gap) return MoveMark::ONLY;
     if (L6 <= c.dubious_shallow && L >= c.dubious_lo && L <= c.dubious_hi && L > L6) return MoveMark::DUBIOUS;
@@ -209,33 +210,30 @@ inline Value see_value(const Position& pos, Move m) {
     return lo;
 }
 
-// 차례인 쪽이 지금 잡아서 얻을 수 있는 최대 교환 이득
-inline Value capture_threat(const Position& pos) {
+// 차례인 쪽이 지금 폰이 아닌 기물을 잡아서 얻을 수 있는 최대 교환 이득 (폰만 걸린 경우는 희생으로 보지 않음)
+inline Value piece_capture_threat(const Position& pos) {
     Value t = 0;
-    for (const ExtMove& em : MoveList<LEGAL>(pos))
-        if (is_capture(em.move)) t = std::max(t, see_value(pos, em.move));
+    for (const ExtMove& em : MoveList<LEGAL>(pos)) {
+        if (!is_capture(em.move) || is_ep(em.move)) continue;
+        const Piece victim = pos.piece_on(to_sq(em.move));
+        if (victim == NO_PIECE || type_of(victim) == PAWN) continue;
+        t = std::max(t, see_value(pos, em.move));
+    }
     return t;
 }
 
-// 희생: 이 수로 얻은 기물 점수 − 이 수 때문에 새로 생긴 상대의 잡기 이득 < −margin.
-// 착수 전에도 상대가 잡을 수 있던 이득(상대 차례라고 보고 잰 값)은 빼서, 이미 걸려 있던 기물을 못 구한 수는 희생으로 보지 않는다.
+// 희생: 이 수로 얻은 기물 점수 − 착수 직후 상대가 폰이 아닌 기물을 잡아 얻을 수 있는 최대 교환 이득 < −margin.
+// 이미 걸려 있던 기물을 내버려 두고 다른 수를 둔 경우도 희생으로 본다. 폰만 내주는 경우는 희생이 아니다.
 inline bool is_sacrifice(Position& pos, Move m, Value margin) {
     Value gain = 0;
     if (is_ep(m)) gain = PieceValue[PAWN];
     else if (is_capture(m) && pos.piece_on(to_sq(m)) != NO_PIECE) gain = PieceValue[type_of(pos.piece_on(to_sq(m)))];
     if (is_promotion(m)) gain += PieceValue[promotion_type(m)] - PieceValue[PAWN];
-    Value before = 0;
-    if (!pos.checkers()) {
-        StateInfo sn;
-        pos.do_null_move(sn);
-        before = capture_threat(pos);
-        pos.undo_null_move();
-    }
     StateInfo st;
     pos.do_move(m, st);
-    const Value after = capture_threat(pos);
+    const Value threat = piece_capture_threat(pos);
     pos.undo_move(m);
-    return gain - std::max<Value>(0, after - before) < -margin;
+    return gain - threat < -margin;
 }
 
 // ---------------------------------------------------------------- 평가치 문자열
