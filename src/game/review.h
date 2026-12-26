@@ -15,7 +15,7 @@
 //   >  강제수: 합법수가 하나뿐
 //   ?? 블런더: L ≥ 2
 //   !! 탁월수: 희생이면서 L ≤ 0.5, 또는 낮은 탐색에서 손해 ≥ 0.5 였는데 깊은 탐색의 최선수 (메이트가 끼면 이 둘째 조건은 쓰지 않음)
-//   !  유일수: 최선수이고 2번째로 좋은 수보다 1 이상 높음
+//   !  유일수: 최선수이고 2번째로 좋은 수보다 1 이상 높음 (되잡기·손해 없는 잡기는 제외)
 //   !? 애매한 수: 낮은 탐색에서 L ≤ 0.25 였는데 깊은 탐색에서 0.25 ≤ L ≤ 1 로 커짐
 //   ?! 놓친 수: L ≥ 0.5 이고 착수 뒤 평가가 내 이전 차례 평가와 0.5 미만 차이
 //   ?  실수: L ≥ 1
@@ -130,6 +130,7 @@ struct MarkInput {
     bool sacrifice = false;
     bool has_second = false;      // 2번째로 좋은 수 값을 구했는가 (최선수를 뒀을 때)
     Value second = 0;
+    bool capture_trade = false;   // 되잡기 또는 손해 없는 잡기(SEE ≥ 0: 공짜 기물·같은 교환) → 유일수를 붙이지 않음
     // 내 메이트를 놓쳤을 때: 메이트가 없는 수 중 최선수와 비교
     bool has_ref = false;
     Value ref = 0, ref_shallow = 0;
@@ -148,7 +149,8 @@ inline MoveMark general(Value best, Value played, bool playedBest, Value sBest, 
     // 낮게 보면 안 좋은데 깊게 보면 좋은 수: 낮은 탐색에서는 그 깊이의 최선수보다 0.5 이상 낮았는데 깊은 탐색에서는 최선수
     if (deepBrilliant && playedBest && !is_mate_score(sPlayed) && !is_mate_score(sBest) && L6 >= c.brilliant_deep)
         return MoveMark::BRILLIANT;
-    if (allowOnly && playedBest && in.has_second && best - in.second >= c.only_gap) return MoveMark::ONLY;
+    if (allowOnly && playedBest && in.has_second && !in.capture_trade && best - in.second >= c.only_gap)
+        return MoveMark::ONLY;
     if (L6 <= c.dubious_shallow && L >= c.dubious_lo && L <= c.dubious_hi && L > L6) return MoveMark::DUBIOUS;
     if (L >= c.miss && in.has_prev && std::abs(played - in.prev_mine) < c.miss_same) return MoveMark::MISS;
     if (L >= c.mistake) return MoveMark::MISTAKE;
@@ -189,7 +191,8 @@ inline MoveMark classify_move(const MarkInput& in, const ReviewConfig& c) {
     // 이어지는 메이트·그 밖: 손해 기호는 없고 희생 탁월수·유일수만
     const Value L = in.played_best ? 0 : std::max<Value>(0, in.before - in.after);
     if (in.sacrifice && L <= c.brilliant_sac) m = stronger(m, MoveMark::BRILLIANT);
-    if (in.played_best && in.has_second && in.before - in.second >= c.only_gap) m = stronger(m, MoveMark::ONLY);
+    if (in.played_best && in.has_second && !in.capture_trade && in.before - in.second >= c.only_gap)
+        m = stronger(m, MoveMark::ONLY);
     return m;
 }
 
@@ -273,6 +276,8 @@ struct ReviewMove {
     bool played_best = false;
     Value loss = 0;             // 손해 (cp, 둔 쪽 기준, 메이트가 끼면 0)
     MarkInput input;            // 판정에 쓴 값 (디버깅·JSON)
+    Move second = MOVE_NONE;    // 2번째로 좋은 수 (최선수를 뒀을 때만 구함)
+    std::string second_san;
 };
 
 struct GameReview {
@@ -376,6 +381,10 @@ inline GameReview review_game(const PgnGame& g, search::Engine& deep, search::En
         in.has_prev = k >= 2;
         if (in.has_prev) in.prev_mine = R.pos[k - 2].score;
         M.sacrifice = in.sacrifice = is_sacrifice(pos, M.move, cfg.sacrifice);
+        // 되잡기(상대가 방금 잡은 칸에서 잡기)나 손해 없는 잡기(공짜 기물·같은 교환)에는 유일수를 붙이지 않는다
+        in.capture_trade = is_capture(M.move)
+                        && ((k > 0 && is_capture(g.moves[k - 1]) && to_sq(g.moves[k - 1]) == to_sq(M.move))
+                            || see_value(pos, M.move) >= 0);
 
         if (in.legal > 1) {
             // 낮은 탐색 (TT 를 비워 깊은 결과가 섞이지 않게)
@@ -391,6 +400,8 @@ inline GameReview review_game(const PgnGame& g, search::Engine& deep, search::En
                 const search::SearchResult s2 = deep.go(g.start_fen, prefix(g.moves, k), depth_limits(cfg.depth, {P.best}));
                 in.has_second = true;
                 in.second = s2.score_stm;
+                M.second = s2.best;
+                M.second_san = s2.best != MOVE_NONE ? to_san(pos, s2.best) : "";
             }
             // 내 메이트를 놓침: 메이트가 없는 수 중 최선수 (메이트를 잇는 수를 하나씩 빼며 찾는다)
             if (in.before >= MATE_IN_MAX_PLY && in.after < MATE_IN_MAX_PLY) {
@@ -505,8 +516,14 @@ inline std::string review_json(const std::vector<GameReview>& games) {
               << ", \"played_best\": " << (M.played_best ? "true" : "false")
               << ", \"loss\": " << M.loss << ", \"sacrifice\": " << (M.sacrifice ? "true" : "false")
               << ",\n         \"detail\": {\"shallow_best\": " << M.input.shallow_best << ", \"shallow_played\": "
-              << M.input.shallow_played << ", \"second\": " << (M.input.has_second ? std::to_string(M.input.second) : "null")
-              << "}}";
+              << M.input.shallow_played << "}";
+            const Value secW = M.mover == WHITE ? M.input.second : -M.input.second;
+            o << ",\n         \"second\": ";
+            if (M.input.has_second)
+                o << "{\"san\": " << json_str(M.second_san) << ", \"uci\": " << json_str(M.second ? to_uci(M.second) : "")
+                  << ", \"eval\": " << json_eval(secW) << "}";
+            else o << "null";
+            o << "}";
         }
         o << "\n      ]\n    }";
     }
@@ -546,6 +563,9 @@ inline std::string review_pgn(const std::vector<GameReview>& games) {
             std::string c = "{[%eval " + eval_text(R.pos[i + 1].white()) + "]";
             if (!M.played_best && !R.pos[i].best_san.empty())
                 c += " 최선: " + R.pos[i].best_san + " (" + eval_text(R.pos[i].white()) + ")";
+            if (M.mark == MoveMark::ONLY && M.input.has_second)
+                c += " 2번째: " + M.second_san + " ("
+                   + eval_text(M.mover == WHITE ? M.input.second : -M.input.second) + ")";
             add(c + "}");
         }
         add(R.game.result);

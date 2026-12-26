@@ -2148,6 +2148,8 @@ inline std::vector<TestCase> all_tests() {
             check(in, MoveMark::ONLY, "유일수");
             in.second = 0;
             check(in, MoveMark::NONE, "2번째 수와 차이 작음");
+            in.second = -60; in.capture_trade = true;
+            check(in, MoveMark::NONE, "되잡기·손해 없는 잡기는 유일수 아님");
             // 메이트
             in = base(); in.before = mate_in(5); in.after = 300;
             check(in, MoveMark::BLUNDER, "3수 메이트 놓침");
@@ -2200,6 +2202,7 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK(r.pos[4].terminal && game::eval_text(r.pos[4].white()) == "#");
         const std::string js = game::review_json({r}), pg = game::review_pgn({r});
         DOLUS_CHECK_MSG(js.find("\"san\": \"g4\"") != std::string::npos && js.find("\"mark\": \"??\"") != std::string::npos, js);
+        DOLUS_CHECK_MSG(js.find("\"second\": ") != std::string::npos, js);
         DOLUS_CHECK_MSG(pg.find("2. g4 $4") != std::string::npos && pg.find("0-1") != std::string::npos, pg);
         return true;
     }});
