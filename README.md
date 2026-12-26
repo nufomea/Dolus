@@ -5,6 +5,7 @@ NNUE와 수작업 평가(HCE)를 함께 쓰고, 탐색은 Lazy SMP를 사용합�
 
 - 기획서: [docs/DESIGN.md](docs/DESIGN.md)
 - 변경 기록: [docs/CHANGELOG.md](docs/CHANGELOG.md)
+- 추정 레이팅: [docs/RATING.md](docs/RATING.md) (Stockfish 16 상대, 수당 1초, 약 2850)
 - 현재 버전: **3.2.0** (메이저.일반.마이너, `src/util/version.h` 한 곳에서 정함)
   - 탐색: PVS·Aspiration·NMP(검증)·LMR·히스토리·단계식 수 정렬·체크 연장, 가지치기(RFP·LMP·Futility·IIR·SEE), Lazy SMP, 근사 최선수 랜덤 선택
   - 평가: NNUE(증분·지연 갱신, 양자화 int16, AVX2/NEON, 망 타입 H256(기본)·H128 선택), HCE(9개 카테고리, 교환 성향 기본 켬), hybrid

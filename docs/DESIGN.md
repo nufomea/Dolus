@@ -97,6 +97,7 @@ dolus/
 ├─ README.md
 ├─ docs/DESIGN.md        이 문서
 ├─ docs/CHANGELOG.md     변경 기록
+├─ docs/RATING.md        추정 레이팅 측정 기록
 ├─ data/                 perft_suite.epd, perft960.epd, bench.epd
 ├─ nets/                 NNUE 가중치(.nnue), HCE 가중치 파일(hce.cfg, 선택)
 ├─ runs/<run-name>/      학습 실행 단위 (config, checkpoint, data, nets, log)
