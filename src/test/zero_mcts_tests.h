@@ -21,12 +21,12 @@ inline bool zero_mcts_tests(std::string& msg) {
     // 두 번 역전파 후 WDL 은 같은 관점, t 에는 두 반수의 할인이 적용된다.
     zero::mcts_detail::Value v;
     v.p = {.8, .1, .1}; v.pt = {.64, .05, .02};
-    const auto parent = v.parent(.5), grand = parent.parent(.5);
-    if (!check(close(parent.q(), -.7) && close(parent.r(), -.31) && close(grand.q(), .7) && close(grand.r(), .155),
+    const auto parent = v.parent(), grand = parent.parent();
+    if (!check(close(parent.q(), -.7) && close(parent.r(), -.613) && close(grand.q(), .7) && close(grand.r(), .606),
                "MCTS 관점/할인")) return false;
     zero::mcts_detail::Value sum = v;
     sum.add(parent);
-    if (!check(close(sum.mean(2).q(), 0) && close(sum.mean(2).r(), .155), "MCTS 결과별 가중합")) return false;
+    if (!check(close(sum.mean(2).q(), 0) && close(sum.mean(2).r(), .0035), "MCTS 결과별 가중합")) return false;
 
     // 자식 결과는 차례를 바꾸어 얻고, 알려진 일부 승패로 전체 포지션을 확정하지 않는다.
     Node n;
@@ -70,9 +70,9 @@ inline bool zero_mcts_tests(std::string& msg) {
     if (!check(p[3] == 1 && p[4] == 0, "미패배 방문 수가 없는 경우 예외")) return false;
 
     NetConfig nc;
-    nc.d = 16; nc.heads = 2; nc.layers = 1; nc.mlp = 16; nc.registers = 2; nc.kind = TK_PIECE;
+    nc.d=16;nc.mlp=16;
     auto net = std::make_shared<Net>(nc); net->init(19);
-    SearchConfig sc; sc.simulations = 8;
+    SearchConfig sc; sc.nodes=9;
     Agent a(net, sc);
     Position pos; StateInfo si;
     if (!check(pos.set(StartFEN, si), "시작 FEN")) return false;
@@ -85,7 +85,7 @@ inline bool zero_mcts_tests(std::string& msg) {
         if (!check(pos.is_pseudo_legal(m.move) && pos.is_legal(m.move), "Policy 합법수")) return false;
         if (m.hasWDL && !check(close(m.wdl[0] + m.wdl[1] + m.wdl[2], 1), "탐색 WDL 합")) return false;
     }
-    if (!check(visits == sc.simulations && a.policy_target().size() == 1 && a.policy_target()[0].second == 1, "PUCT 방문/정책")) return false;
+    if (!check(visits == sc.nodes-1 && a.nodes()==sc.nodes && !a.policy_target().empty(), "PUCT 방문/정책")) return false;
     util::Rng rng(7);
     if (!check(a.pick(&rng, .03) >= 0, "표본 수 선택")) return false;
     double prob = 0; for (const auto& e : a.policy_target()) prob += e.second;
@@ -108,6 +108,7 @@ inline bool zero_mcts_tests(std::string& msg) {
     for (size_t i = 0; i < cp.size(); ++i)
         if (!check(cp[i].first == np[i].first && close(cp[i].second, np[i].second), "캐시 정책 분포 일치")) return false;
 
+    sc.nodes=128;a.set_search_config(sc);
     if (!check(pos.set("6k1/5ppp/8/8/8/8/8/3R2K1 w - - 99 1", si), "메이트 FEN")) return false;
     const int mate = a.choose(pos, &rng, .03);
     if (!check(mate >= 0 && a.scores()[size_t(mate)].proof == ProofStatus::WIN && a.scores()[size_t(mate)].exact,
@@ -133,6 +134,12 @@ inline bool zero_mcts_tests(std::string& msg) {
     if (!check(pos.set(StartFEN, si), "중단 FEN")) return false;
     const int stopped = a.choose(pos, nullptr, 0, nullptr, [] { return true; });
     if (!check(stopped >= 0 && a.scores()[size_t(stopped)].visits == 0 && pos.state() == &si, "중단 및 미방문 fallback")) return false;
+    sc.nodes=200;sc.depth=1;sc.time_ms=0;a.set_search_config(sc);
+    if(!check(a.choose(pos)>=0&&a.max_depth()==1&&a.nodes()<=21,"깊이 한도"))return false;
+    sc.nodes=1;sc.depth=10;a.set_search_config(sc);
+    if(!check(a.choose(pos)>=0&&a.nodes()==1,"노드 한도"))return false;
+    sc.nodes=100000;sc.time_ms=1;a.set_search_config(sc);
+    if(!check(a.choose(pos)>=0&&a.nodes()<sc.nodes,"시간 한도"))return false;
     return true;
 }
 }  // namespace dolus::test

@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 4 (예비) — src/zero/zero_match.h
+// Dolus TAE — src/zero/zero_match.h
 // ======================================================================
 // 책임: Dolus 4 망과 다른 선수(무작위, Dolus 3)의 대국.
 //
@@ -40,16 +40,39 @@ inline SearchConfig search_for_file(const std::string& path) {
     if (slash == std::string::npos) return c;
     util::KvConfig kv;
     if (!kv.load(path.substr(0, slash + 1) + "config.cfg")) return c;
-    const long long n = kv.get_int("search_simulations", c.simulations);
-    if (n > 0 && n <= 1000000) c.simulations = int(n);
+    c.nodes=int(kv.get_int("search_nodes",c.nodes));
+    c.depth=int(kv.get_int("search_depth",c.depth));c.time_ms=int(kv.get_int("search_time_ms",c.time_ms));
     c.lambda = kv.get_double("mcts_lambda", c.lambda);
     c.cpuct = kv.get_double("mcts_cpuct", c.cpuct);
     c.kappa = kv.get_double("mcts_kappa", c.kappa);
     c.score_gap = kv.get_double("mcts_gap", c.score_gap);
-    c.progress_tau = kv.get_double("progress_tau", c.progress_tau);
+
     c.temperature = kv.get_double("temp", c.temperature);
     c.use_cache = kv.get_bool("mcts_cache", c.use_cache);
     return c.valid() ? c : SearchConfig();
+}
+
+inline bool tae_limits(const std::string& suffix,SearchConfig& c,std::string* err){
+        if(!suffix.empty()){
+            if(suffix=="@p"){c.learned=false;return true;}
+            c.nodes=c.depth=c.time_ms=0;
+            size_t i=0;
+            while(i<suffix.size()){
+                if(suffix[i]!='@'||i+1>=suffix.size()){if(err)*err="TAE 제한 형식 오류";return false;}
+                const size_t j=suffix.find('@',i+1);
+                const auto val=suffix.substr(i+2,j==std::string::npos?j:j-i-2);
+                const char key=i+1<suffix.size()?suffix[i+1]:0;long long v=0;
+                if(key=='p'&&val.empty()){c.learned=false;if(j==std::string::npos)break;
+                i=j;continue;}
+                try{size_t used=0;v=std::stoll(val,&used);if(used!=val.size())v=0;}catch(...){}
+                if(v<=0||v>1000000||(key!='n'&&key!='d'&&key!='t')){if(err)*err="TAE 제한: @d<깊이>@n<노드>@t<ms>, @p는 PUCT 기준선";return false;}
+                if(key=='n')c.nodes=int(v);else if(key=='d')c.depth=int(v);else c.time_ms=int(v);
+                if(j==std::string::npos)break;
+                i=j;
+            }
+            if(!c.valid()){if(err)*err="TAE 탐색 제한 오류";return false;}
+        }
+    return true;
 }
 
 inline bool parse_player(const std::string& s, PlayerSpec& p, std::string* err) {
@@ -58,21 +81,10 @@ inline bool parse_player(const std::string& s, PlayerSpec& p, std::string* err) 
     if (s == "random") return true;
     if (s.rfind("zero:", 0) == 0) {
         p.kind = PlayerSpec::ZERO;
-        const size_t at = s.rfind('@');
-        std::string path = s.substr(5);
-        if (at != std::string::npos && at > 5) path = s.substr(5, at - 5);
-        p.search = search_for_file(path);
-        if (at != std::string::npos && at > 5) {
-            const char k = at + 1 < s.size() ? s[at + 1] : 0;
-            long long v = 0;
-            try { size_t used = 0; const auto val = s.substr(at + 2); v = std::stoll(val, &used); if (used != val.size()) v = 0; } catch (...) {}
-            if (v <= 0 || v > 1000000 || (k != 'n' && k != 't')) {
-                if (err) *err = "zero 제한: @n<탐색 횟수> 또는 @t<수당 ms>";
-                return false;
-            }
-            if (k == 'n') p.search.simulations = int(v);
-            else { p.limits.time_ms = v; p.search.simulations = 1000000; }
-        }
+        const size_t at=s.find('@',5);
+        const std::string path=s.substr(5,at==std::string::npos?at:at-5);
+        p.search=search_for_file(path);
+        if(at!=std::string::npos&&!tae_limits(s.substr(at),p.search,err))return false;
         p.net = Net::load(path, err);
         return p.net != nullptr;
     }

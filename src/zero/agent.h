@@ -1,9 +1,9 @@
 // ======================================================================
-// Dolus 4 (예비) — src/zero/agent.h
+// Dolus TAE — src/zero/agent.h
 // ======================================================================
-// 책임: ViT 의 Policy·WDL·Progress 를 PUCT 탐색과 확률적인 수 선택에 연결한다.
+// 책임: 평가망과 학습된 PUCT 잔차로 탐색하고 예산을 제한한다.
 //   - 간선 통계는 수를 두는 쪽 관점. WDL 의 승·패를 바꾸고, 결과별
-//     진척도 가중합을 매 반수 exp(-1/τ) 로 할인해 역전파한다.
+//     진척도는 매 반수 0.01씩 감소시키고 0에서 자른다.
 //   - 증명은 실제 규칙의 종국 및 자식 증명으로만 전파한다. 신경망은 증명하지 않는다.
 //   - 탐색 중에는 PUCT 보너스, 최종 수 선택에는 방문 수 신뢰도 감점을 사용한다.
 // 정확한 종국과 탐색으로 알아낸 승패를 구별한다. 실제 대국은 종국까지 계속한다.
@@ -19,7 +19,8 @@
 #include <memory>
 #include <vector>
 
-#include "vit.h"
+#include "eval_net.h"
+#include "../util/timer.h"
 #include "policy.h"
 #include "../core/movegen.h"
 
@@ -29,13 +30,14 @@ namespace dolus::zero {
 inline double win_percent(double v) { return 50.0 * (v + 1.0); }
 
 struct SearchConfig {
-    int simulations = 32;
-    double lambda = .05, cpuct = 1.5, kappa = .1, score_gap = .10, progress_tau = 200, temperature = .03;
+    int nodes = 128, depth = 16, time_ms = 0;
+    bool learned = true;
+    double lambda = .05, cpuct = 1.5, kappa = .1, score_gap = .10, temperature = .03;
     bool use_cache = true;  // 캐시 적용 전후 검증 및 속도 비교용
     bool valid() const {
-        return simulations > 0 && simulations <= 1000000 && std::isfinite(lambda) && lambda >= 0 && lambda <= 1
+        return nodes >= 0 && nodes <= 1000000 && depth >= 0 && depth <= 256 && time_ms >= 0 && (nodes || depth || time_ms) && std::isfinite(lambda) && lambda >= 0 && lambda <= 1
             && std::isfinite(cpuct) && cpuct > 0 && std::isfinite(kappa) && kappa >= 0
-            && std::isfinite(score_gap) && score_gap >= 0 && std::isfinite(progress_tau) && progress_tau > 0
+            && std::isfinite(score_gap) && score_gap >= 0
             && std::isfinite(temperature) && temperature >= 0;
     }
 };
@@ -76,11 +78,11 @@ struct Value {
         v.p[k] = 1; v.pt[k] = t;
         return v;
     }
-    Value parent(double discount) const {
+    Value parent(double decrement = .01) const {
         Value v;
         for (int k = 0; k < WDL_NB; ++k) {
             v.p[k] = p[WDL_LOSS - k];
-            v.pt[k] = pt[WDL_LOSS - k] * discount;
+            v.pt[k] = std::max(0.0, pt[WDL_LOSS - k] - decrement * v.p[k]);
         }
         return v;
     }
@@ -102,17 +104,19 @@ struct Edge {
     Move move = MOVE_NONE;
     float prior = 0;
     int visits = 0;
-    Value sum;
+    Value sum, initial;
+    double q2=0, lastq=0;
     std::unique_ptr<Node> child;
     ProofStatus proof() const;
-    void backup(const Value& v) { ++visits; sum.add(v); }
+    void backup(const Value& v) { if(!visits) initial=v; ++visits; sum.add(v); q2+=v.q()*v.q(); lastq=v.q(); }
 };
 struct Node {
-    bool expanded = false, terminal = false;
+    bool expanded = false, terminal = false, exhausted = false;
     ProofStatus proof = ProofStatus::UNKNOWN;
     int distance = 0; // 증명된 수순의 거리(미탐색 최단 DTM 을 보장하지는 않음)
     int visits = 0; // 자식 간선을 지난 횟수
-    Value estimate;
+    float parent_prior=1.f;
+    Value estimate, sum;
     std::vector<Edge> edges;
 };
 inline ProofStatus Edge::proof() const { return child ? opposite(child->proof) : ProofStatus::UNKNOWN; }
@@ -135,11 +139,11 @@ inline void update_proof(Node& n) {
     else { n.proof = ProofStatus::LOSS; n.distance = loss; }
 }
 
-inline Value proven_value(ProofStatus proof, int distance, double tau) {
-    return Value::known(proof, std::exp(-double(distance) / tau));
+inline Value proven_value(ProofStatus proof, int distance) {
+    return Value::known(proof, std::max(0.0, 1.0 - double(distance) / 100));
 }
-inline Value edge_value(const Edge& e, double tau) {
-    if (e.proof() != ProofStatus::UNKNOWN) return proven_value(e.proof(), 1 + e.child->distance, tau);
+inline Value edge_value(const Edge& e) {
+    if (e.proof() != ProofStatus::UNKNOWN) return proven_value(e.proof(), 1 + e.child->distance);
     return e.sum.mean(e.visits);
 }
 
@@ -208,17 +212,20 @@ public:
     // tokenScale 을 바꿀 때에는 기존 트리와 임베딩 캐시의 결과를 사용하지 않는다.
     // Position 의 실제 반복 이력을 보존하는 do/undo 만 사용하므로 같은 FEN 만으로 판정하지 않는다.
     const std::vector<MoveScore>& evaluate(Position& pos, const float* tokenScale = nullptr,
-                                           const std::function<bool()>& stop = {}) {
+                                           const std::function<bool()>& stop = {}, util::Rng* learning_rng=nullptr, std::vector<SearchChoice>* trace=nullptr) {
         using namespace mcts_detail;
         ms_.clear(); target_.clear(); prob_.clear();
         Node root;
-        expand(root, pos, tokenScale, true);
-        if (root.terminal) return ms_;
-        // 루트는 미리 확장했다. 각 반복은 아직 증명되지 않은 간선을 따라 리프 하나를 평가한다.
-        for (int i = 0; i < cfg_.simulations && root.proof == ProofStatus::UNKNOWN; ++i) {
-            if (stop && stop()) break;
-            simulate(root, pos, tokenScale);
+        nodes_=0; max_depth_=0; root_=&root; timer_=util::Stopwatch();
+        stop_ = stop; learning_rng_=learning_rng; trace_=trace;
+        // 루트는 합법수/기본 정책을 확보한다. 이후 새 노드 평가 전마다 제한을 검사한다.
+        expand(root, pos, tokenScale, 0);
+        if (!root.terminal) while(root.proof==ProofStatus::UNKNOWN && !root.exhausted && !limited()) {
+            LeafValue value;
+            if(!simulate(root,pos,tokenScale,0,value)) break;
         }
+        root_estimate_=root.estimate;root_=nullptr; trace_=nullptr; learning_rng_=nullptr; stop_={};
+        if(root.terminal) return ms_;
         ms_.reserve(root.edges.size());
         for (const Edge& e : root.edges) {
             MoveScore m;
@@ -226,7 +233,7 @@ public:
             m.exact = e.child && e.child->terminal;
             m.hasWDL = e.visits > 0 || m.proof != ProofStatus::UNKNOWN;
             if (m.hasWDL) {
-                const Value v = edge_value(e, cfg_.progress_tau);
+                const Value v = edge_value(e);
                 m.q = float(v.q()); m.r = float(v.r());
                 double penalty = m.proof == ProofStatus::UNKNOWN ? cfg_.kappa / std::sqrt(double(e.visits)) : 0.0;
                 m.score = float(v.utility(cfg_.lambda) - penalty);
@@ -264,6 +271,9 @@ public:
             if (prob_[i] > 0 && (r -= prob_[i]) < 0) return int(i);
         return last;
     }
+    const mcts_detail::Value& root_estimate() const {return root_estimate_;}
+    int nodes() const {return nodes_;}
+    int max_depth() const {return max_depth_;}
     const std::vector<MoveScore>& scores() const { return ms_; }
     const PolicyTarget& policy_target() const { return target_; }
 
@@ -279,81 +289,123 @@ private:
             if (prob_[i] > 0) target_.emplace_back(ms_[i].move, float(prob_[i]));
     }
 
-    LeafValue expand(Node& n, Position& pos, const float* tokenScale, bool root = false) {
+    bool limited() const {
+        return (stop_ && stop_()) || (cfg_.nodes && nodes_>=cfg_.nodes) ||
+               (cfg_.time_ms && timer_.elapsed_ms()>=cfg_.time_ms);
+    }
+    LeafValue expand(Node& n, Position& pos, const float* tokenScale, int depth) {
         const MoveList<LEGAL> list(pos);
-        n.expanded = true;
+        ++nodes_; max_depth_=std::max(max_depth_,depth); n.expanded=true;
         if (!list.size() || pos.rule50_reached() || pos.has_insufficient_material() || pos.is_threefold()) {
-            n.terminal = true;
-            n.proof = !list.size() && pos.checkers() ? ProofStatus::LOSS : ProofStatus::DRAW;
-            return n.estimate = LeafValue::known(n.proof, 1.0);
+            n.terminal=n.exhausted=true;
+            n.proof=!list.size()&&pos.checkers()?ProofStatus::LOSS:ProofStatus::DRAW;
+            return n.estimate=LeafValue::known(n.proof,1.0);
         }
         std::vector<Move> legal;
-        legal.reserve(list.size());
-        n.edges.reserve(list.size());
-        for (const ExtMove& m : list) {
-            legal.push_back(m.move);
-            n.edges.emplace_back(); n.edges.back().move = m.move;
+        const bool canExpand=!cfg_.depth||depth<cfg_.depth;
+        if(canExpand) for(const ExtMove& m:list) {
+            legal.push_back(m.move); n.edges.emplace_back(); n.edges.back().move=m.move;
         }
-        // 루트에서는 모든 직접 종국수를 먼저 판정한다. 종국 검사도 하나의 정확한 방문이다.
-        if (root) {
-            const double discount = std::exp(-1 / cfg_.progress_tau);
-            for (Edge& e : n.edges) {
-                StateInfo si;
-                pos.do_move(e.move, si);
-                float result = 0;
-                const bool terminal = terminal_after(pos, result);
-                pos.undo_move(e.move);
-                if (!terminal) continue;
-                e.child = std::make_unique<Node>();
-                e.child->expanded = e.child->terminal = true;
-                e.child->proof = opposite(ProofStatus(int(result)));
-                e.child->estimate = LeafValue::known(e.child->proof, 1.0);
-                e.backup(e.child->estimate.parent(discount)); ++n.visits;
-            }
-            mcts_detail::update_proof(n);
-            if (n.proof != ProofStatus::UNKNOWN)
-                return n.estimate = mcts_detail::proven_value(n.proof, n.distance, cfg_.progress_tau);
+        else n.exhausted=true;
+        const bool cached=cfg_.use_cache&&!tokenScale;
+        extract(board_of(pos),feats_,net_->cfg.kind,net_->cfg.tokens,false,cached?&feature_cache_:nullptr);
+        if(cached){feature_hits_+=uint64_t(feature_cache_.hits);feature_misses_+=uint64_t(feature_cache_.misses);}
+        const Features* f=&feats_;
+        pass_.forward(*net_,&f,1,nullptr,tokenScale,nullptr,nullptr,nullptr,&legal,cached?&first_cache_:nullptr);
+        const auto* wdl=pass_.wdl_prob(0); const float t=pass_.progress_prob(0)[0];
+        const auto& priors=pass_.policy_prob(0);
+        for(int k=0;k<3;++k){n.estimate.p[k]=wdl[k];n.estimate.pt[k]=wdl[k]*t;}
+        for(size_t i=0;i<n.edges.size();++i)n.edges[i].prior=priors[i];
+        // 직접 종국 검사에서 증명된 노드는 예산에 포함한다. 시간·노드 제한을 넘겨 확장하지 않는다.
+        if(depth==0) for(Edge& e:n.edges) {
+            if(limited())break;
+            StateInfo si;pos.do_move(e.move,si);float result=0;
+            const bool terminal=terminal_after(pos,result);pos.undo_move(e.move);
+            if(!terminal)continue;
+            ++nodes_; max_depth_=std::max(max_depth_,1);
+            e.child=std::make_unique<Node>(); e.child->expanded=e.child->terminal=e.child->exhausted=true;
+            e.child->proof=opposite(ProofStatus(int(result)));e.child->estimate=LeafValue::known(e.child->proof,1);
+            auto v=e.child->estimate.parent();e.backup(v);n.sum.add(v);++n.visits;
         }
-        const bool cached = cfg_.use_cache && !tokenScale;
-        extract(board_of(pos), feats_, net_->cfg.kind, net_->cfg.tokens, false, cached ? &feature_cache_ : nullptr);
-        if (cached) { feature_hits_ += uint64_t(feature_cache_.hits); feature_misses_ += uint64_t(feature_cache_.misses); }
-        const Features* f = &feats_;
-        pass_.forward(*net_, &f, 1, nullptr, tokenScale, nullptr, nullptr, nullptr, &legal, cached ? &first_cache_ : nullptr);
-        const auto* wdl = pass_.wdl_prob(0);
-        const auto* prog = pass_.progress_prob(0);
-        const auto& priors = pass_.policy_prob(0);
-        for (int k = 0; k < WDL_NB; ++k) { n.estimate.p[k] = wdl[k]; n.estimate.pt[k] = wdl[k] * prog[k]; }
-        for (size_t i = 0; i < n.edges.size(); ++i) n.edges[i].prior = priors[i];
-        return n.estimate;
+        mcts_detail::update_proof(n);
+        return n.proof!=ProofStatus::UNKNOWN?mcts_detail::proven_value(n.proof,n.distance):n.estimate;
     }
-
-    LeafValue simulate(Node& n, Position& pos, const float* tokenScale) {
+    static float progress(const LeafValue& v){return float(v.pt[0]+v.pt[1]+v.pt[2]);}
+    static float count(int n){ return float(std::log1p(n)/14.0); }
+    SearchInput inputs(const Node& n,const Edge& e,int depth,const LeafValue& rootBest,double best) const {
+        SearchInput x{};
+        const LeafValue par=n.visits?n.sum.mean(n.visits):n.estimate;
+        const LeafValue cur=e.visits?e.sum.mean(e.visits):LeafValue{};
+        x[0]=count(nodes_);x[1]=cfg_.nodes?float(cfg_.nodes-nodes_)/cfg_.nodes:1.f;
+        x[2]=cfg_.time_ms?std::max(0.f,1.f-float(timer_.elapsed_ms())/cfg_.time_ms):1.f;
+        x[3]=float(rootBest.p[0]);x[4]=float(rootBest.p[1]);x[5]=float(rootBest.p[2]);
+        x[6]=count(n.visits);x[7]=float(n.estimate.p[0]);x[8]=float(n.estimate.p[1]);x[9]=float(n.estimate.p[2]);
+        x[10]=float(par.p[0]);x[11]=float(par.p[1]);x[12]=float(par.p[2]);x[13]=progress(par);x[14]=n.parent_prior;
+        x[15]=count(e.visits);x[16]=e.prior;x[17]=progress(cur);
+        for(int k=0;k<3;++k){x[18+k]=float(e.initial.p[k]);x[21+k]=float(cur.p[k]);}
+        x[24]=progress(e.initial);x[25]=float(cur.q()-e.initial.q());
+        x[26]=e.visits?float(std::max(0.0,e.q2/e.visits-cur.q()*cur.q())):0;
+        x[27]=float(e.lastq-cur.q());x[28]=float(best-cur.q());x[29]=e.visits?1.f:0.f;
+        x[30]=float(depth)/32.f;x[31]=float(e.visits)/std::max(1,n.visits);
+        return x;
+    }
+    bool simulate(Node& n,Position& pos,const float* tokenScale,int depth,LeafValue& result) {
         using namespace mcts_detail;
-        if (!n.expanded) return expand(n, pos, tokenScale);
-        if (n.proof != ProofStatus::UNKNOWN) return proven_value(n.proof, n.distance, cfg_.progress_tau);
-        // 이미 증명된 간선은 재탐색할 필요가 없다. 무승부 수가 있어도 미증명 승리 수를 찾는다.
-        const double explore = cfg_.cpuct * std::sqrt(1.0 + n.visits);
-        Edge* best = nullptr;
-        double priority = -std::numeric_limits<double>::infinity();
-        for (Edge& e : n.edges) {
-            if (e.proof() != ProofStatus::UNKNOWN) continue;
-            const double exploitation = e.visits ? e.sum.mean(e.visits).utility(cfg_.lambda) : 0;
-            const double u = exploitation + explore * e.prior / (1 + e.visits);
-            if (!best || u > priority) { best = &e; priority = u; }
+        if(limited())return false;
+        if(!n.expanded){result=expand(n,pos,tokenScale,depth);return true;}
+        if(n.proof!=ProofStatus::UNKNOWN||n.exhausted)return false;
+        const double explore=cfg_.cpuct*std::sqrt(1.0+n.visits);
+        double localBest=-1;
+        LeafValue rootBest=root_->estimate; double rootQ=-2;
+        for(const Edge& e:root_->edges)if(e.visits&&e.sum.mean(e.visits).q()>rootQ){rootBest=e.sum.mean(e.visits);rootQ=rootBest.q();}
+        for(const Edge& e:n.edges)if(e.visits)localBest=std::max(localBest,e.sum.mean(e.visits).q());
+        std::vector<Edge*> candidates; std::vector<double> scores;
+        SearchChoice choice;choice.depth=depth;
+        bool use=cfg_.learned&&(net_->search.steps||learning_rng_);
+        std::array<float,SEARCH_H1> common{};SearchInput commonInput{};bool first=true;
+        for(Edge& e:n.edges){
+            if(e.proof()!=ProofStatus::UNKNOWN||(e.child&&e.child->exhausted))continue;
+            const double exploitation=e.visits?e.sum.mean(e.visits).utility(cfg_.lambda):0;
+            double u=exploitation+explore*e.prior/(1+e.visits);
+            if(use){
+                auto x=inputs(n,e,depth,rootBest,localBest);
+                if(first){commonInput=x;common=net_->search.common(x);first=false;}else std::copy_n(commonInput.begin(),SearchNet::COMMON,x.begin());
+                u+=net_->search.forward(x,nullptr,&common);
+                if(trace_){choice.input.push_back(x);choice.moves.push_back(e.move);}
+            }
+            candidates.push_back(&e);scores.push_back(u);
         }
-        // 모든 간선이 풀렸으면 update_proof() 로 인해 위에서 반환해야 한다.
-        if (!best) { update_proof(n); return n.proof != ProofStatus::UNKNOWN ? proven_value(n.proof, n.distance, cfg_.progress_tau) : n.estimate; }
-        if (!best->child) best->child = std::make_unique<Node>();
-        StateInfo si;
-        pos.do_move(best->move, si);
-        const LeafValue leaf = simulate(*best->child, pos, tokenScale);
-        pos.undo_move(best->move);
-        const LeafValue here = leaf.parent(std::exp(-1 / cfg_.progress_tau));
-        best->backup(here); ++n.visits;
+        if(candidates.empty()){update_proof(n);n.exhausted=true;return false;}
+        size_t selected=size_t(std::max_element(scores.begin(),scores.end())-scores.begin());
+        if(learning_rng_&&use) {
+            const double mx=scores[selected]; double total=0;
+            choice.prob.resize(scores.size());
+            for(size_t i=0;i<scores.size();++i){choice.prob[i]=float(std::exp((scores[i]-mx)/.5));total+=choice.prob[i];}
+            double draw=learning_rng_->real01();for(float& p:choice.prob)p=float(p/total);
+            for(size_t i=0;i<choice.prob.size();++i){draw-=choice.prob[i];if(draw<=0||i+1==choice.prob.size()){selected=i;break;}}
+            choice.chosen=selected;
+        }
+        Edge& e=*candidates[selected];
+        if(!e.child){e.child=std::make_unique<Node>();e.child->parent_prior=e.prior;}
+        StateInfo si;pos.do_move(e.move,si);LeafValue leaf;
+        const bool ok=simulate(*e.child,pos,tokenScale,depth+1,leaf);pos.undo_move(e.move);
+        if(!ok){
+            if(e.child->exhausted&&!limited())return simulate(n,pos,tokenScale,depth,result);
+            return false;
+        }
+        if(trace_&&!choice.prob.empty())trace_->push_back(std::move(choice));
+        const LeafValue here=leaf.parent();e.backup(here);n.sum.add(here);++n.visits;
         update_proof(n);
-        return n.proof != ProofStatus::UNKNOWN ? proven_value(n.proof, n.distance, cfg_.progress_tau) : here;
+        result=n.proof!=ProofStatus::UNKNOWN?proven_value(n.proof,n.distance):here;return true;
     }
 
+    mcts_detail::Value root_estimate_;
+    int nodes_=0,max_depth_=0;
+    util::Stopwatch timer_;
+    Node* root_=nullptr;
+    std::function<bool()> stop_;
+    util::Rng* learning_rng_=nullptr;
+    std::vector<SearchChoice>* trace_=nullptr;
     std::shared_ptr<const Net> net_;
     SearchConfig cfg_;
     Pass pass_;
