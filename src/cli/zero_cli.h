@@ -17,20 +17,20 @@
 namespace dolus::cli {
 
 inline int zero_usage(std::ostream& out) {
-    out << "Dolus 4 예비 버전: 소형 ViT + MCTS (docs/DOLUS4.md)\n"
+    out << "Dolus TAE: 증분 평가망 + 인공 탐색망 (docs/DOLUS4.md)\n"
            "  zero new <실행> [키=값 ...]            새 학습 실행 만들기 (키는 zero config <실행>)\n"
            "  zero train <실행> [sec N] [threads N]  시간 기반 학습 시작/이어하기. 실행 중 stop: 안전하게 저장\n"
            "  zero config <실행> [키=값 ...]         설정 보기 / 바꾸기 (망 구조는 바꿀 수 없음)\n"
            "  zero status <실행>\n"
-           "  zero eval <망> [FEN]                   모든 수의 WDL·조건부 진척도·선택 점수\n"
+           "  tae eval <망> [@d12@n512@t100] [FEN]                   모든 수의 WDL·조건부 진척도·선택 점수\n"
            "  zero explain <망> [FEN]                토큰별·칸별로 무엇을 보고 판단했는지\n"
            "  zero stats <망> [포지션 수] [csv 파일] 여러 포지션 평균 중요도\n"
            "  zero tweak <망> <토큰> <배율> <새 망>  토큰의 가중치에 배율을 곱한 망 저장 (0 = 그 정보 제거)\n"
            "  zero tokens                            정보 목록과 키\n"
            "  zero match <A> <B> [games N] [conc N] [seed N] [sprt elo0 elo1]\n"
-           "       A, B = random | zero:<망.d4>@n32 | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드)\n"
-           "  zero play <망> [white|black] [FEN]     대국 (why: 방금 둔 수 설명, undo, quit)\n"
-           "  zero bench [piece|square] [threads N]  속도 측정 (무작위 망)\n"
+           "       A, B = random | zero:<망.d4>@n32 | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드, 조합 가능, @p PUCT)\n"
+           "  tae play <망> [white|black] [@d12@n512@t100] [FEN]     대국 (why: 방금 둔 수 설명, undo, quit)\n"
+           "  zero bench [piece] [threads N]  속도 측정 (무작위 망)\n"
            "  <망> 은 .d4 파일 또는 실행 이름\n";
     return 1;
 }
@@ -89,7 +89,7 @@ inline void zero_play(std::shared_ptr<zero::Net> net, Color human, const std::st
             out << "Dolus 4: " << san << "  (선택 점수 " << std::fixed << std::setprecision(3) << m.score;
             if (m.hasWDL) out << ", W/D/L " << std::setprecision(1) << 100 * m.wdl[0] << "/"
                               << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%"
-                              << ", t(W/D/L) " << std::setprecision(3) << m.progress[0] << "/" << m.progress[1] << "/" << m.progress[2];
+                              << ", Progress " << std::setprecision(3) << (m.wdl[0]*m.progress[0]+m.wdl[1]*m.progress[1]+m.wdl[2]*m.progress[2]);
             out << ")\n";
         }
         print_board(out, g.pos(), human == BLACK, g.last_move());
@@ -134,11 +134,10 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
     }
     if (c == "bench") {
         NetConfig nc;
-        for (int k = 0; k < TOKEN_KIND_NB; ++k)
-            if (w.size() > 2 && w[2] == TOKEN_KIND_KEY[k]) nc.kind = k;
+
         auto net = std::make_shared<Net>(nc);
         net->init(1);
-        out << "토큰 " << TOKEN_KIND_KEY[nc.kind] << ", 망 d" << nc.d << " 층 " << nc.layers << ", 매개변수 " << net->w.size() << "개, " << util::SIMD_NAME << "\n";
+        out << "토큰 " << TOKEN_KIND_KEY[nc.kind] << ", 망 d" << nc.d << "→" << nc.mlp << ", 매개변수 " << net->w.size() << "개, " << util::SIMD_NAME << "\n";
         util::Rng rng(5);
         std::vector<train::PackedSample> s;
         Agent a(net);
@@ -155,7 +154,7 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
             s.push_back(train::pack(pos));
         }
         const double ms = double(sw.elapsed_ms());
-        out << std::fixed << std::setprecision(3) << "MCTS (쓰레드 1): 방문당 " << ms / double(evals) << " ms, 한 수 " << ms / double(moves) << " ms\n";
+        out << std::fixed << std::setprecision(3) << "TAE (쓰레드 1): 방문당 " << ms / double(evals) << " ms, 한 수 " << ms / double(moves) << " ms\n";
         util::Stopwatch se;
         Features f;
         for (int i = 0; i < 20000; ++i) extract(board_of(s[size_t(i) % s.size()]), f, nc.kind);
@@ -252,27 +251,33 @@ inline int run_zero_command(const std::vector<std::string>& w, std::ostream& out
         return 0;
     }
     const std::string search_file = util::file_exists(w[2]) ? w[2] : "runs/" + w[2] + "/net.d4";
-    const SearchConfig sc = search_for_file(search_file);
+    SearchConfig sc=search_for_file(search_file);
     if (c == "play") {
         const bool side = w.size() > 3 && (w[3] == "white" || w[3] == "black");
-        zero_play(net, side && w[3] == "black" ? BLACK : WHITE, join_from(w, side ? 4 : 3), out, sc);
+        size_t first=side?4:3;
+        if(w.size()>first&&!w[first].empty()&&w[first][0]=='@'){if(!tae_limits(w[first++],sc,&err)){out<<err<<"\n";return 1;}}
+        zero_play(net, side && w[3] == "black" ? BLACK : WHITE, join_from(w, first), out, sc);
         return 0;
     }
     Position pos;
     StateInfo si;
-    const std::string fen = w.size() > 3 ? join_from(w, 3) : std::string(StartFEN);
+    size_t first=3;
+    if(w.size()>first&&!w[first].empty()&&w[first][0]=='@'){if(!tae_limits(w[first++],sc,&err)){out<<err<<"\n";return 1;}}
+    const std::string fen = w.size()>first?join_from(w,first):std::string(StartFEN);
     if (!pos.set(fen, si, &err)) { out << "FEN 오류: " << err << "\n"; return 1; }
     Explainer ex(net);
     ex.agent().set_search_config(sc);
     if (c == "explain") explain_position(ex, pos, out);
     else {
+        util::Stopwatch sw;
         std::vector<MoveScore> ms = ex.agent().evaluate(pos);
+        out<<"TAE 노드 "<<ex.agent().nodes()<<", 깊이 "<<ex.agent().max_depth()<<", 시간 "<<sw.elapsed_ms()<<" ms\n";
         std::stable_sort(ms.begin(), ms.end(), [](const MoveScore& a, const MoveScore& b) { return a.score > b.score; });
         for (const MoveScore& m : ms) {
             out << "  " << pad(game::to_san(pos, m.move), 9) << std::fixed << std::setprecision(3) << m.score;
             if (m.hasWDL) out << "  W/D/L " << std::setprecision(1) << 100 * m.wdl[0] << "/"
                               << 100 * m.wdl[1] << "/" << 100 * m.wdl[2] << "%"
-                              << ", t(W/D/L) " << std::setprecision(3) << m.progress[0] << "/" << m.progress[1] << "/" << m.progress[2];
+                              << ", Progress " << std::setprecision(3) << (m.wdl[0]*m.progress[0]+m.wdl[1]*m.progress[1]+m.wdl[2]*m.progress[2]);
             out << "  N=" << m.visits << " Q=" << m.q << " R=" << m.r << " P=" << m.prior << "  " << (m.eligible ? "선택 후보" : "제외") << (m.proof == ProofStatus::WIN ? " 승리 확정" : m.proof == ProofStatus::LOSS ? " 패배 확정" : m.proof == ProofStatus::DRAW ? " 무승부 확정" : "") << (m.exact ? " (즉시 종국)" : "") << "\n";
         }
     }

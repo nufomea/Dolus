@@ -1,5 +1,5 @@
 // ======================================================================
-// Dolus 4 (예비) — src/zero/explain.h
+// Dolus TAE — src/zero/explain.h
 // ======================================================================
 // 책임: 망이 어떤 정보를 중요하게 보는지 재는 통계 (포지션 하나, 여러 포지션 평균, 가중치 자체).
 //
@@ -29,7 +29,7 @@ struct TokenReport {
     std::array<float, WDL_NB> wdl{};
     std::array<float, WDL_NB> progress{};
     bool hasWDL = true;
-    std::vector<double> registerAttention;  // 보드 슬롯과 같은 분모의 CLS 주목
+    std::vector<double> registerAttention;  // TAE는 attention을 사용하지 않음 (항상 비움)
     std::array<double, TOKEN_NB> attention{}, removal{}, doubled{}, contrib{};
     std::array<int, TOKEN_NB> active{};  // 켜진 특징 수
     struct Slot { int slot; double attention, removal, contrib; };
@@ -62,10 +62,10 @@ public:
         // 어텐션과 기울기: 원래 포지션만 다시 통과
         float v1;
         pass_.forward(*net_, p.data(), 1, &v1);
-        const std::vector<double> att = pass_.cls_attention(*net_, 0);
+        const std::vector<double> att(size_t(f_.slots),0.0);
         std::copy_n(pass_.wdl_prob(0), WDL_NB, r.wdl.begin());
         std::copy_n(pass_.progress_prob(0), WDL_NB, r.progress.begin());
-        r.registerAttention.assign(att.begin() + f_.slots, att.end());
+
         grad_.assign(net_->w.size(), 0.0f);
         const float one = 1;
         pass_.backward(*net_, p.data(), &one, grad_.data());
@@ -196,7 +196,7 @@ inline void explain_position(Explainer& ex, Position& pos, std::ostream& out, in
             const int q = sl[size_t(i)].slot, pc = f.piece[q];
             const std::string nm = f.square[q] < 0 ? "공통(상태·캐슬링)"
                                  : (pc ? std::string(pc < 8 ? "백 " : "흑 ") : "") + PIECE_NAME[pc & 7] + " " + sq_name(f.square[q]);
-            out << "  " << pad(nm, 22) << pad(num(100 * sl[size_t(i)].attention, false) + "%", 9) << pad(num(-sl[size_t(i)].removal, true), 9)
+            out << "  " << pad(nm, 22) << pad("-", 9) << pad(num(-sl[size_t(i)].removal, true), 9)
                 << num(-sl[size_t(i)].contrib, true) << "\n";
         }
     }
@@ -276,13 +276,13 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
     // 가중치 크기: 특징 임베딩 행의 평균 길이
     std::array<double, TOKEN_NB> norm{};
     for (int t = 0; t < TOKEN_NB; ++t) {
-        for (int f = 0; f < info_rows(net->cfg.kind, t); ++f) {
+        for (int f = 0; f < token_feats(t); ++f) {
             double q = 0;
             for (int i = 0; i < net->cfg.d; ++i) {
                 const double x = net->w[net->emb[t] + size_t(f) * size_t(net->cfg.d) + size_t(i)];
                 q += x * x;
             }
-            norm[size_t(t)] += std::sqrt(q) / info_rows(net->cfg.kind, t);
+            norm[size_t(t)] += std::sqrt(q) / token_feats(t);
         }
     }
     const double n = std::max(1, total.n);
@@ -295,7 +295,7 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
     std::ofstream f;
     if (!csv.empty()) {
         f.open(csv);
-        f << "token,best_move_change,removal_pp,double_pp,contrib_pp,attention,active,weight_norm\n";
+        f << "token,best_move_change,removal_pp,double_pp,contrib_pp,active,weight_norm\n";
     }
     auto num = [](double v, int p) {
         std::ostringstream s;
@@ -308,12 +308,7 @@ inline void explain_stats(std::shared_ptr<const Net> net, int positions, uint64_
             << pad(num(total.dbl[t] / n, 2), 9) << pad(num(total.con[t] / n, 2), 9) << pad("-", 9)
             << pad(num(total.act[t] / n, 1), 10) << num(norm[t], 3) << "\n";
         if (f) f << token_key(ti) << ',' << total.chg[t] / n << ',' << total.rem[t] / n << ',' << total.dbl[t] / n << ',' << total.con[t] / n << ','
-                 << total.att[t] / n << ',' << total.act[t] / n << ',' << norm[t] << "\n";
-    }
-    if (net->cfg.registers) {
-        out << "\n레지스터 평균 주목:" << std::fixed << std::setprecision(1);
-        for (int i = 0; i < net->cfg.registers; ++i) out << "  R" << i + 1 << " " << 100 * total.regAtt[size_t(i)] / n << "%";
-        out << "\n";
+                 << total.act[t] / n << ',' << norm[t] << "\n";
     }
     out << "\n토큰 종류별 (토큰 하나당 평균)\n  " << pad("토큰", 16) << pad("포지션당 수", 13) << pad("주목", 9) << "제거\n";
     for (int g = 0; g < 16; ++g) {

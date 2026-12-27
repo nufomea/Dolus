@@ -1,13 +1,8 @@
 // ======================================================================
-// Dolus 4 (예비) — src/zero/trainer.h
-// ======================================================================
-// 책임: 증명 퍼즐 자료 → MCTS 자기대국 순의 시간 기반 학습.
-// WDL, 합법수 Policy 및 결과별 종국 진척도 t=exp(-남은 반수/τ) 를 학습한다.
-// 사람/다른 엔진 평가값을 학습 정답으로 사용하지 않는다. 최고 망은 고정 상대 평가만 사용한다.
-// 시작: 표준 시작에서 무작위 수 40%, 무작위 합법 기물 배치 60%.
-// 세대는 수집 묶음의 카운터이며 종료 조건은 시간·사용자 중단뿐이다.
-// 포함할 내용: struct ZeroConfig, play_selfplay_game(), class ZeroRun (상태 저장·재개·학습 루프)
-// 구현 규칙: 헤더 구현, namespace dolus::zero, 상대 경로 include.
+// Dolus TAE — src/zero/trainer.h
+// 책임: 평가 자기대국 → 고정 평가망의 탐색 퍼즐 학습 → 고정 탐색망의 평가 교정.
+// 단계 길이·스케줄은 optimizer step, 실행 종료·저장은 벽시계 시간으로 관리한다.
+// 규칙 증명과 실제 종국만 목표로 사용하며 두 optimizer와 현재 단계·데이터를 저장한다.
 // ======================================================================
 #pragma once
 
@@ -30,25 +25,28 @@ namespace dolus::zero {
 
 struct ZeroConfig {
     // 망
-    int d_model = 64, layers = 3, heads = 4, mlp = 96, registers = 2;
-    std::string token_kind = "piece", tokens_off;
+    int eval_hidden1 = 256, eval_hidden2 = 128;
+    std::string tokens_off;
     // 자기대국: 게임 수는 한 번의 수집 묶음일 뿐 종료 조건이 아니다.
     int games_per_gen = 128, max_plies = 300, random_plies_min = 2, random_plies_max = 10;
     double temp = 0.03;
-    int search_simulations = 32;
+    int search_nodes = 128, search_depth = 16, search_time_ms = 0;
+    int selfplay_steps = 2000, search_steps = 500, correction_steps = 1000, search_batch = 8;
+    double search_lr = 3e-4;
     bool mcts_cache = true;
     double mcts_lambda = 0.05, mcts_cpuct = 1.5, mcts_kappa = 0.1, mcts_gap = 0.1;
-    // 종국 거리: t=exp(-remaining_plies/progress_tau), t=1 은 종국.
-    double progress_tau = 200, wdl_weight = 1.0, progress_weight = 1.0, policy_weight = 1.0;
+    // 종국 거리: max(0, 1-remaining_plies/100), 종국은 1.
+    double wdl_weight = 1.0, progress_weight = 1.0, policy_weight = 1.0;
     // 시간은 분 단위. train 호출마다 train_minutes 만큼 추가로 수행한다.
-    double train_minutes = 900, puzzle_pretrain_minutes = 30;
+    double train_minutes = 900;
     int puzzle_samples = 16384, validation_samples = 192;
     int pretrain_mate = 2, puzzle_policy_nodes = 8000;
     std::string puzzle_import;
-    // 옵티마이저 시간 기준 순환 학습률
+    // 옵티마이저 step 기준 순환 학습률
     int batch = 256, buffer = 300000;
     double reuse = 3, lr = 5e-4, lr_min = 5e-5, wd = 0.01;
-    double warmup_minutes = 5, lr_cycle_minutes = 120, lr_cycle_decay = 0.9;
+    int warmup_steps = 500, lr_cycle_steps = 12000;
+    double lr_cycle_decay = 0.9;
     bool mirror = true;
     // 시간 기반 평가, 저장. gen 은 기록용 카운터만.
     double eval_minutes = 30, save_minutes = 5, keep_minutes = 60;
@@ -57,16 +55,17 @@ struct ZeroConfig {
 
     template <class F>
     void each(F&& f) {
-        f("d_model", d_model); f("layers", layers); f("heads", heads); f("mlp", mlp); f("registers", registers); f("token_kind", token_kind); f("tokens_off", tokens_off);
+        f("eval_hidden1", eval_hidden1); f("eval_hidden2", eval_hidden2); f("tokens_off", tokens_off);
         f("games_per_gen", games_per_gen); f("max_plies", max_plies); f("random_plies_min", random_plies_min); f("random_plies_max", random_plies_max);
-        f("temp", temp); f("search_simulations", search_simulations); f("mcts_cache", mcts_cache); f("mcts_lambda", mcts_lambda);
+        f("temp", temp); f("search_nodes", search_nodes); f("search_depth", search_depth); f("search_time_ms", search_time_ms);
+        f("selfplay_steps", selfplay_steps); f("search_steps", search_steps); f("correction_steps", correction_steps); f("search_batch", search_batch); f("search_lr", search_lr); f("mcts_cache", mcts_cache); f("mcts_lambda", mcts_lambda);
         f("mcts_cpuct", mcts_cpuct); f("mcts_kappa", mcts_kappa); f("mcts_gap", mcts_gap);
-        f("progress_tau", progress_tau); f("wdl_weight", wdl_weight); f("progress_weight", progress_weight); f("policy_weight", policy_weight);
-        f("train_minutes", train_minutes); f("puzzle_pretrain_minutes", puzzle_pretrain_minutes);
+        f("wdl_weight", wdl_weight); f("progress_weight", progress_weight); f("policy_weight", policy_weight);
+        f("train_minutes", train_minutes);
         f("puzzle_samples", puzzle_samples); f("validation_samples", validation_samples);
         f("puzzle_policy_nodes", puzzle_policy_nodes); f("pretrain_mate", pretrain_mate); f("puzzle_import", puzzle_import);
         f("batch", batch); f("buffer", buffer); f("reuse", reuse); f("lr", lr); f("lr_min", lr_min); f("wd", wd);
-        f("warmup_minutes", warmup_minutes); f("lr_cycle_minutes", lr_cycle_minutes); f("lr_cycle_decay", lr_cycle_decay);
+        f("warmup_steps", warmup_steps); f("lr_cycle_steps", lr_cycle_steps); f("lr_cycle_decay", lr_cycle_decay);
         f("mirror", mirror); f("eval_minutes", eval_minutes); f("save_minutes", save_minutes); f("keep_minutes", keep_minutes); f("eval_games", eval_games); f("seed", seed);
     }
     static bool parse(const std::string& s, int& v) { return num(s, [&](size_t* p) { v = std::stoi(s, p); }); }
@@ -78,11 +77,10 @@ struct ZeroConfig {
     }
     static bool parse(const std::string& s, std::string& v) { v = s; return true; }
     static bool structural(const std::string& k) {
-        return k == "d_model" || k == "layers" || k == "heads" || k == "mlp" || k == "token_kind" || k == "tokens_off" || k == "registers"
-            || k == "puzzle_pretrain_minutes" || k == "puzzle_samples" || k == "validation_samples" || k == "puzzle_policy_nodes"
-            || k == "pretrain_mate" || k == "puzzle_import" || k == "random_plies_min" || k == "random_plies_max"
-            || k == "seed" || k == "progress_tau" || k == "eval_games" || k == "lr_cycle_minutes" || k == "warmup_minutes"
-            || k == "search_simulations" || k == "mcts_lambda" || k == "mcts_cpuct" || k == "mcts_kappa" || k == "mcts_gap";
+        return k=="eval_hidden1"||k=="eval_hidden2"||k=="tokens_off"||k=="seed"||k=="puzzle_import"
+            ||k=="puzzle_samples"||k=="validation_samples"||k=="pretrain_mate"||k=="puzzle_policy_nodes"
+            ||k=="selfplay_steps"||k=="search_steps"||k=="correction_steps"||k=="search_batch"
+            ||k=="eval_games"||k=="buffer"||k=="warmup_steps"||k=="lr_cycle_steps";
     }
     bool set(const std::string& key, const std::string& val) {
         bool ok = false;
@@ -91,7 +89,7 @@ struct ZeroConfig {
     }
     bool load(const std::string& path) {
         util::KvConfig kv;
-        if (!kv.load(path) || !kv.has("progress_tau") || !kv.has("search_simulations") || kv.has("random_pretrain_minutes")) return false;
+        if (!kv.load(path) || !kv.has("eval_hidden1") || !kv.has("selfplay_steps") || !kv.has("search_nodes")) return false;
         bool ok = true;
         each([&](const char* k, auto& v) { if (kv.has(k) && !parse(kv.get(k), v)) ok = false; });
         return ok;
@@ -103,22 +101,22 @@ struct ZeroConfig {
             s << std::setprecision(std::numeric_limits<double>::max_digits10) << v;
             kv.set(k, s.str());
         });
-        return kv.save(path, "Dolus 4 시간 기반 학습 설정 (docs/DOLUS4.md)");
+        return kv.save(path, "Dolus TAE 교차 학습 설정 (docs/DOLUS4.md)");
     }
     bool valid(std::string* why) const {
         auto bad = [&](const char* m) { if (why) *why = m; return false; };
         NetConfig n;
         if (!net_config(n) || !n.valid()) return bad("망 구조 값 오류");
         if (games_per_gen < 1 || games_per_gen > 100000 || max_plies < 1 || max_plies > 60000
-            || random_plies_min < 0 || random_plies_max < random_plies_min || random_plies_max > 500 || search_simulations < 1 || search_simulations > 100000
+            || random_plies_min < 0 || random_plies_max < random_plies_min || random_plies_max > 500 || !search_config().valid() || search_nodes > 100000 || selfplay_steps < 1 || search_steps < 1 || correction_steps < 1 || search_batch < 1 || search_batch > 256
             || !std::isfinite(temp) || temp < 0 || !std::isfinite(mcts_lambda) || mcts_lambda < 0 || mcts_lambda > 1
             || !std::isfinite(mcts_cpuct) || mcts_cpuct <= 0 || !std::isfinite(mcts_kappa) || mcts_kappa < 0
             || !std::isfinite(mcts_gap) || mcts_gap < 0 || mcts_gap > 2) return bad("자기대국 값 오류");
-        for (double x : {progress_tau, wdl_weight, progress_weight, policy_weight, train_minutes, puzzle_pretrain_minutes, reuse, lr,
-                        lr_min, wd, warmup_minutes, lr_cycle_minutes, lr_cycle_decay, eval_minutes, save_minutes, keep_minutes})
+        for (double x : {wdl_weight, progress_weight, policy_weight, train_minutes, reuse, lr, search_lr,
+                        lr_min, wd, lr_cycle_decay, eval_minutes, save_minutes, keep_minutes})
             if (!std::isfinite(x) || x < 0) return bad("유한한 0 이상의 설정이 필요합니다");
-        if (progress_tau <= 0 || wdl_weight <= 0 || progress_weight <= 0 || policy_weight <= 0 || train_minutes <= 0 || batch < 1 || buffer < batch || reuse <= 0
-            || lr <= 0 || lr_min <= 0 || lr_min > lr || lr_cycle_minutes <= 0 || warmup_minutes >= lr_cycle_minutes
+        if (search_lr <= 0 || wdl_weight <= 0 || progress_weight <= 0 || policy_weight <= 0 || train_minutes <= 0 || batch < 1 || buffer < batch || reuse <= 0
+            || lr <= 0 || lr_min <= 0 || lr_min > lr || lr_cycle_steps <= 0 || warmup_steps < 0 || warmup_steps >= lr_cycle_steps
             || lr_cycle_decay <= 0 || lr_cycle_decay > 1 || save_minutes <= 0 || eval_games < 2 || eval_games % 2)
             return bad("학습/시간/평가 설정 오류");
         if (puzzle_samples < 3 || puzzle_samples > 100000
@@ -127,11 +125,7 @@ struct ZeroConfig {
         return true;
     }
     bool net_config(NetConfig& n) const {
-        n.d = d_model; n.layers = layers; n.heads = heads; n.mlp = mlp; n.registers = registers;
-        n.tokens = FEATURE_MASK;
-        n.kind = -1;
-        for (int k = 0; k < TOKEN_KIND_NB; ++k) if (token_kind == TOKEN_KIND_KEY[k]) n.kind = k;
-        if (n.kind != TK_PIECE && n.kind != TK_SQUARE) return false;
+        n.d=eval_hidden1; n.mlp=eval_hidden2; n.tokens=FEATURE_MASK; n.kind=TK_PIECE;
         std::stringstream ss(tokens_off);
         for (std::string k; std::getline(ss, k, ',');) {
             if (k.empty()) continue;
@@ -143,9 +137,9 @@ struct ZeroConfig {
     }
     SearchConfig search_config() const {
         SearchConfig sc;
-        sc.simulations = search_simulations;
+        sc.nodes=search_nodes; sc.depth=search_depth; sc.time_ms=search_time_ms;
         sc.lambda = mcts_lambda; sc.cpuct = mcts_cpuct; sc.kappa = mcts_kappa; sc.score_gap = mcts_gap;
-        sc.progress_tau = progress_tau; sc.temperature = temp; sc.use_cache = mcts_cache;
+        sc.temperature = temp; sc.use_cache = mcts_cache;
         return sc;
     }
 private:
@@ -155,15 +149,15 @@ private:
     }
 };
 
-inline double zero_lr(const ZeroConfig& c, double optimizer_seconds) {
-    const double cycle = 60 * c.lr_cycle_minutes, warm = 60 * c.warmup_minutes;
-    const double turn = std::floor(optimizer_seconds / cycle), elapsed = std::fmod(optimizer_seconds, cycle);
+inline double zero_lr(const ZeroConfig& c, double optimizer_step) {
+    const double cycle = c.lr_cycle_steps, warm = c.warmup_steps;
+    const double turn = std::floor(optimizer_step / cycle), elapsed = std::fmod(optimizer_step, cycle);
     const double peak = c.lr_min + (c.lr - c.lr_min) * std::max(0.25, std::pow(c.lr_cycle_decay, turn));
     if (warm > 0 && elapsed < warm) return c.lr_min + (peak - c.lr_min) * elapsed / warm;
     const double p = (elapsed - warm) / (cycle - warm);
     return c.lr_min + (peak - c.lr_min) * 0.5 * (1 + std::cos(3.141592653589793 * p));
 }
-inline float progress_target(uint16_t remaining, double tau) { return float(std::exp(-double(remaining) / tau)); }
+inline float progress_target(uint16_t remaining) { return std::max(0.f, 1.f-float(remaining)/100.f); }
 inline bool known_result(const train::PackedSample& s) { return s.result >= -1 && s.result <= 1; }
 inline bool known_progress(const train::PackedSample& s) { return known_result(s) && s.plies_to_end != UINT16_MAX; }
 
@@ -281,7 +275,7 @@ public:
         m.assign(n, 0.0f);
         v.assign(n, 0.0f);
     }
-    void step(Net& net, const std::vector<float>& g, float gscale, double lr, double wd, const std::vector<uint8_t>& decay, int threads) {
+    template<class Model> void step(Model& net, const std::vector<float>& g, float gscale, double lr, double wd, const std::vector<uint8_t>& decay, int threads) {
         ++t;
         const float b1 = 0.9f, b2 = 0.999f;
         const float a = float(lr / (1 - std::pow(0.9, double(t)))), c2 = float(1 / (1 - std::pow(0.999, double(t)))), w1 = float(lr * wd);
@@ -308,15 +302,8 @@ public:
 // 가중치 감쇠 대상: 행렬만 (편향, RMSNorm, 토큰 편향 제외)
 inline std::vector<uint8_t> decay_mask(const Net& n) {
     std::vector<uint8_t> k(n.w.size(), 1);
-    const size_t d = size_t(n.cfg.d), m = size_t(n.cfg.mlp);
-    auto off = [&](size_t o, size_t c) { std::fill_n(k.begin() + long(o), c, uint8_t(0)); };
-    off(n.tokBias, size_t(slot_biases(n.cfg.kind)) * d);
-    off(n.finLN, d);
-    off(n.policyB, POLICY_NB);
-    off(n.progressB, 3);
-    if (n.cfg.registers) off(n.registerW, size_t(n.cfg.registers) * d);
-    off(n.wdlB, 3);
-    for (const Net::Layer& l : n.layer) { off(l.ln1, d); off(l.ln2, d); off(l.qkvB, 3 * d); off(l.outB, d); off(l.b1, 2 * m); off(l.b2, d); }
+    auto off = [&](size_t o,size_t count){std::fill_n(k.begin()+long(o),count,uint8_t(0));};
+    off(n.accB,n.cfg.d);off(n.hiddenB,n.cfg.mlp);off(n.wdlB,3);off(n.progressB,1);off(n.policyB,POLICY_CHANNELS);off(n.moveB,POLICY_NB);
     return k;
 }
 
@@ -345,16 +332,16 @@ public:
 
     // 기존 WDL·진척도 마스킹 테스트에서는 Policy 없이 손실을 검사한다.
     double run(const Net& net, const std::vector<const train::PackedSample*>& batch, const std::vector<uint8_t>& flip, int threads,
-               std::vector<float>& grad, double tau = 200, double wdl_weight = 1.0, double progress_weight = 1.0) {
+               std::vector<float>& grad, double wdl_weight = 1.0, double progress_weight = 1.0) {
         std::vector<ZeroSample> rows;
         rows.reserve(batch.size());
         for (const auto* sample : batch) rows.push_back({*sample, {}});
         std::vector<const ZeroSample*> ptr;
         for (const auto& row : rows) ptr.push_back(&row);
-        return run(net, ptr, flip, threads, grad, tau, wdl_weight, progress_weight);
+        return run(net, ptr, flip, threads, grad, wdl_weight, progress_weight);
     }
     double run(const Net& net, const std::vector<const ZeroSample*>& batch, const std::vector<uint8_t>& flip, int threads,
-               std::vector<float>& grad, double tau = 200, double wdl_weight = 1.0, double progress_weight = 1.0, double policy_weight = 1.0) {
+               std::vector<float>& grad, double wdl_weight = 1.0, double progress_weight = 1.0, double policy_weight = 1.0) {
         known = correct = distance_known = policy_known = 0;
         policy_loss = wdl_loss = progress_loss = 0;
         for (const auto* row : batch) {
@@ -407,7 +394,7 @@ public:
                     for (int j = 0; j < 3; ++j)
                         dwdl[3 * i + j] = float(wdl_weight / known) * (pp[j] - float(j == label));
                     if (known_progress(sample)) {
-                        const float e = prog[3 * i + label] - progress_target(sample.plies_to_end, tau);
+                        const float e = prog[3 * i + label] - progress_target(sample.plies_to_end);
                         w.progress_loss += double(e) * e;
                         dprog[3 * i + label] = float(2 * progress_weight / distance_known) * e;
                     }
@@ -521,11 +508,13 @@ public:
     std::string dir() const { return dir_; }
     std::string net_path() const { return dir_ + "/net.d4"; }
     std::string best_path() const { return dir_ + "/best.d4"; }
-    bool pretraining_pending() const { return phase_ == 0; }
+    uint64_t cycle() const {return cycle_;}
+    uint64_t phase_steps() const {return phase_steps_;}
+    uint64_t search_optimizer_steps() const {return search_adam_.t;}
     int phase() const { return phase_; }
     uint64_t optimizer_steps() const { return adam_.t; }
     double optimizer_seconds() const { return opt_seconds_; }
-    double phase_seconds(int p) const { return p == 0 ? puzzle_seconds_ : self_seconds_; }
+
 
     bool create(const ZeroConfig& c, std::string* err) {
         if (util::file_exists(dir_ + "/state.bin")) { *err = "이미 있는 실행입니다: " + dir_; return false; }
@@ -534,7 +523,7 @@ public:
         if (!cfg.valid(err) || !cfg.net_config(nc)) return false;
         util::make_dirs(dir_ + "/nets");
         // 새 실행 당시의 퍼즐 원천도 상태와 함께 보존한다. 외부 TSV를 지정하면 동봉 자료 대신 사용한다.
-        if (cfg.puzzle_pretrain_minutes > 0) {
+        {
             if (cfg.puzzle_import.empty() && util::file_exists("data/d4_tablebase.tsv"))
                 cfg.puzzle_import = "data/d4_tablebase.tsv";
             if (!cfg.puzzle_import.empty() && cfg.puzzle_import != dir_ + "/puzzles.tsv") {
@@ -548,7 +537,7 @@ public:
         }
         net = std::make_shared<Net>(nc);
         net->init(cfg.seed);
-        adam_.reset(net->w.size());
+        adam_.reset(net->w.size()); search_adam_.reset(net->search.w.size());
         return cfg.save(dir_ + "/config.cfg") && save(err);
     }
     bool open(std::string* err) {
@@ -564,21 +553,22 @@ public:
         if (!net) return false;
         char magic[4] = {};
         r.bytes(magic, 4);
-        if (std::memcmp(magic, "ZRUN", 4) || r.u32() != 2) { *err = "이전 학습 상태 형식입니다"; return false; }
+        if (std::memcmp(magic, "ZRUN", 4) || r.u32() != 3) { *err = "이전 학습 상태 형식입니다"; return false; }
         NetConfig nc;
         if (!cfg.valid(err) || !cfg.net_config(nc) || !(net->cfg == nc)) { *err = "설정과 저장된 망의 구조가 일치하지 않습니다"; return false; }
-        gen = int(r.u32()); phase_ = int(r.u32());
+        gen=int(r.u32()); phase_=int(r.u32()); cycle_=r.u64(); phase_steps_=r.u64();
         games_ = r.u64(); samples_ = r.u64(); capped_ = r.u64(); pending_steps_ = r.u64();
         seconds_ = double(r.u64()) / 1000000; opt_seconds_ = double(r.u64()) / 1000000;
-        puzzle_seconds_ = double(r.u64()) / 1000000;
+        search_seconds_=double(r.u64())/1000000;
         self_seconds_ = double(r.u64()) / 1000000;
         last_eval_self_ = double(r.u64()) / 1000000;
         last_keep_ = double(r.u64()) / 1000000;
         best_score_ = int(r.u32()) - 1; best_gen_ = int(r.u32());
         adam_.reset(net->w.size()); adam_.t = r.u64();
         r.f32_array(adam_.m.data(), adam_.m.size()); r.f32_array(adam_.v.data(), adam_.v.size());
+        search_adam_.reset(net->search.w.size()); search_adam_.t=r.u64(); r.f32_array(search_adam_.m.data(),search_adam_.m.size());r.f32_array(search_adam_.v.data(),search_adam_.v.size());
         const uint64_t n = r.u64();
-        if (!r.ok() || phase_ < 0 || phase_ > 1 || gen < 0 || best_score_ < -1 || best_score_ > 2 * cfg.eval_games
+        if (!r.ok() || phase_ < 0 || phase_ > 2 || gen < 0 || best_score_ < -1 || best_score_ > 2 * cfg.eval_games
             || n > r.remaining() / (train::PackedSample::BYTES + 2) || (pending_steps_ && n == 0)) {
             *err = "state.bin 이 잘렸거나 상태 값이 잘못되었습니다"; return false;
         }
@@ -596,6 +586,16 @@ public:
                 || !read_policy(r, s, row.policy) || row.policy.empty()) { *err = "재생 버퍼 정답 오류"; return false; }
             buf_.push_back(std::move(row));
         }
+        const uint64_t corrections=r.u64();
+        if(corrections>uint64_t(cfg.buffer)||corrections>r.remaining()/(train::PackedSample::BYTES+2)){*err="교정 자료 수 오류";return false;}
+        corrected_.clear();
+        for(uint64_t i=0;i<corrections;++i){
+            uint8_t b[train::PackedSample::BYTES];r.bytes(b,sizeof(b));ZeroSample x;x.sample.read(b);
+            if(!r.ok()||!known_result(x.sample)||!read_policy(r,x.sample,x.policy)||x.policy.empty()){*err="교정 자료 오류";return false;}
+            corrected_.push_back(std::move(x));
+        }
+        if(net->search.steps!=search_adam_.t||phase_steps_>uint64_t(phase_==0?cfg.selfplay_steps:phase_==1?cfg.search_steps:cfg.correction_steps)
+           ||(phase_==2&&corrected_.empty())){*err="교차 학습 상태 오류";return false;}
         if (!r.ok() || r.remaining()) { *err = "재생 버퍼 길이 오류"; return false; }
         if (best_score_ >= 0) {
             auto best = Net::load(best_path(), err);
@@ -606,20 +606,23 @@ public:
     bool save(std::string* err) const {
         util::BinWriter b;
         net->write(b);
-        b.bytes("ZRUN", 4); b.u32(2);
-        b.u32(uint32_t(gen)); b.u32(uint32_t(phase_));
+        b.bytes("ZRUN", 4); b.u32(3);
+        b.u32(uint32_t(gen)); b.u32(uint32_t(phase_)); b.u64(cycle_); b.u64(phase_steps_);
         b.u64(games_); b.u64(samples_); b.u64(capped_); b.u64(pending_steps_);
         auto time = [&](double t) { b.u64(uint64_t(std::max(0.0, t) * 1000000)); };
         time(seconds_); time(opt_seconds_);
-        time(puzzle_seconds_);
+        time(search_seconds_);
         time(self_seconds_); time(last_eval_self_); time(last_keep_);
         b.u32(uint32_t(best_score_ + 1)); b.u32(uint32_t(best_gen_));
         b.u64(adam_.t); b.f32_array(adam_.m.data(), adam_.m.size()); b.f32_array(adam_.v.data(), adam_.v.size());
+        b.u64(search_adam_.t);b.f32_array(search_adam_.m.data(),search_adam_.m.size());b.f32_array(search_adam_.v.data(),search_adam_.v.size());
         b.u64(buf_.size());
         for (const ZeroSample& row : buf_) {
             uint8_t o[train::PackedSample::BYTES]; row.sample.write(o); b.bytes(o, sizeof(o));
             write_policy(b, row.policy);
         }
+        b.u64(corrected_.size());
+        for(const auto& row:corrected_){uint8_t o[train::PackedSample::BYTES];row.sample.write(o);b.bytes(o,sizeof(o));write_policy(b,row.policy);}
         b.u32(util::crc32(b.data()));
         // 평가 전에는 별도 파일로 현재 망을 제공하지만 최고로 검증되었다고 표시하지 않는다.
         if ((best_score_ < 0 && !net->save(best_path())) || !net->save(net_path()) || !util::atomic_save(dir_ + "/state.bin", b.data(), false)) {
@@ -648,65 +651,54 @@ public:
         };
         const auto decay = decay_mask(*net);
         std::vector<float> grad;
-        // 무작위 대국 WDL은 사전학습하지 않는다. 퍼즐만 시간 예산만큼 학습한 뒤
-        // 이전 상태를 그대로 MCTS 자가대국으로 넘긴다.
-        if (phase_ == 0 && !expired()) {
-            const double target = 60 * cfg.puzzle_pretrain_minutes;
-            if (puzzle_seconds_ < target) {
-                const PretrainKind kind = PretrainKind::PUZZLE;
-                const char* name = "puzzle";
-                PretrainData data;
-                const std::string path = dir_ + "/puzzle.d4data";
-                const uint64_t expected_seed = cfg.seed ^ 0xD04A1002ULL;
-                if (util::file_exists(path)) {
-                    if (!load_pretrain_data(path, kind, data, err)) return false;
-                } else {
-                    PretrainConfig pc;
-                    pc.seed = expected_seed; pc.samples = cfg.puzzle_samples; pc.validation = cfg.validation_samples;
-                    pc.max_mate = cfg.pretrain_mate; pc.threads = threads; pc.puzzle_import = cfg.puzzle_import;
-                    if (!generate_pretrain_data(kind, pc, data, err, expired)) {
-                        if (expired()) return checkpoint(true);
-                        return false;
-                    }
-                    if (!save_pretrain_data(path, kind, data, err)) return false;
-                }
-                if (data.train.size() != size_t(cfg.puzzle_samples) || data.validation.size() != size_t(cfg.validation_samples) || data.seed != expected_seed) {
-                    *err = "저장된 사전학습 자료 설정/시드 불일치"; return false;
-                }
-                std::vector<ZeroSample> train_rows, val_rows;
-                if (!prepare_puzzle_policy(path, dir_ + "/puzzle.policy", data, cfg.puzzle_policy_nodes, threads, expired, train_rows, val_rows, err)) {
+        std::vector<ZeroSample> train_rows,val_rows;
+        while (!expired()) {
+            if(phase_==1) {
+                if(train_rows.empty()&&!load_puzzles(threads,expired,train_rows,val_rows,err)){
                     if (expired()) return checkpoint(true);
                     return false;
                 }
-                auto known_policy = [](const auto& rows) { return std::count_if(rows.begin(), rows.end(), [](const auto& x) { return !x.policy.empty(); }); };
-                out << "사전학습 puzzle: " << data.train.size() << " 학습, " << data.validation.size() << " 검증, "
-                    << puzzle_seconds_ / 60 << '/' << target / 60 << "분, 테이블/외부 퍼즐 " << data.imported << "개, Policy 정답 "
-                    << known_policy(train_rows) << " 학습, " << known_policy(val_rows) << " 검증\n" << std::flush;
-                double lastReport = puzzle_seconds_;
-                if (lastReport == 0 && !expired()) validation(val_rows, name, out, expired);
-                while (!expired() && puzzle_seconds_ < target) {
-                    const double before = opt_seconds_;
-                    if (!step(train_rows, threads, decay, grad, err)) return false;
-                    puzzle_seconds_ += opt_seconds_ - before;
-                    if (puzzle_seconds_ - lastReport >= 300 || puzzle_seconds_ >= target || expired()) {
-                        log_pretrain(name, out);
-                        if (!expired()) validation(val_rows, name, out, expired);
-                        lastReport = puzzle_seconds_;
+                if(phase_steps_==0&&corrected_.empty()) out<<"TAE 사이클 "<<cycle_<<" 탐색망 퍼즐 학습: 평가망 고정, 정답 "<<train_rows.size()<<"개\n"<<std::flush;
+                if(phase_steps_<uint64_t(cfg.search_steps)){
+                    util::Stopwatch sw;
+                    if(!train_search(train_rows,threads,expired,out,err)){
+                        if (expired()) return checkpoint(true);
+                        return false;
                     }
-                    if (!checkpoint(false)) return false;
+                    ++phase_steps_;search_seconds_+=double(sw.elapsed_us())/1000000;
+                    if(!checkpoint(false))return false;
                 }
+                if(phase_steps_>=uint64_t(cfg.search_steps)){
+                    if(corrected_.empty()){*err="검색망 학습 중 증명된 교정 자료를 얻지 못했습니다";return false;}
+                    if(!expired())validate_search(val_rows,expired,out);
+                    phase_=2;phase_steps_=0;
+                    out<<"TAE 탐색망 단계 완료: 교정 자료 "<<corrected_.size()<<"개\n"<<std::flush;
+                    if(!checkpoint(true))return false;
+                }
+                continue;
             }
-            if (puzzle_seconds_ >= target) {
-                phase_ = 1;
-                out << "puzzle 사전학습 완료\n" << std::flush;
+            if(phase_==2){
+                if(!step(corrected_,threads,decay,grad,err))return false;
+                ++phase_steps_;
+                if(phase_steps_%100==0||phase_steps_==uint64_t(cfg.correction_steps))log_eval_step("correction",out);
+                if(phase_steps_>=uint64_t(cfg.correction_steps)){
+                    // 검증은 학습 자료에 쓰지 않는다. 다음 사이클에는 이전 교정 버퍼를 쓰지 않는다.
+                    if (train_rows.empty() && !expired() && !load_puzzles(threads,expired,train_rows,val_rows,err) && !expired()) return false;
+                    if(!val_rows.empty()&&!expired())validation(val_rows,"correction",out,expired);
+                    ++cycle_;phase_=0;phase_steps_=0;corrected_.clear();pending_steps_=0;
+                    out<<"TAE 교차 학습 사이클 완료: "<<cycle_<<"\n"<<std::flush;
+                    if(!checkpoint(true))return false;
+                }
+                if(!checkpoint(false))return false;
+                continue;
+            }
+            if(phase_steps_>=uint64_t(cfg.selfplay_steps)){
+                phase_=1;phase_steps_=0;pending_steps_=0;
+                out<<"TAE 자가대국 단계 완료: 탐색망 학습으로 전환\n"<<std::flush;
                 if (!checkpoint(true)) return false;
+                continue;
             }
-        }
-        if (phase_ == 0 || expired()) return checkpoint(true);
-        out << "MCTS 자가 대국 학습 (시간 제한까지, 40% 표준+무작위 수 / 60% 무작위 기물)\n" << std::flush;
-        const double self0 = self_seconds_, selfBegin = elapsed();
-        auto self_time = [&]() { self_seconds_ = self0 + elapsed() - selfBegin; };
-        while (!expired()) {
+            util::Stopwatch selfClock;
             if (!pending_steps_) {
                 util::Stopwatch sw;
                 std::vector<std::vector<ZeroSample>> got(static_cast<size_t>(cfg.games_per_gen));
@@ -738,7 +730,6 @@ public:
                 }
                 ++gen; games_ += uint64_t(n); samples_ += fresh; capped_ += uint64_t(capped);
                 if (fresh) pending_steps_ = std::max<uint64_t>(1, uint64_t(double(fresh) * cfg.reuse / cfg.batch));
-                self_time();
                 std::ostringstream row;
                 row << gen << ',' << games_ << ',' << samples_ << ',' << self_seconds_ << ',' << double(sw.elapsed_us()) / 1000000
                     << ',' << w << ',' << d << ',' << l << ',' << capped << ',' << material << ',' << n << ',' << plies / n << ',' << buf_.size() << ',' << pending_steps_;
@@ -747,27 +738,25 @@ public:
                     << ", 정답 " << fresh << ", 남은 학습 " << pending_steps_ << " step\n" << std::flush;
             }
             double ce = 0, mse = 0, pe = 0; uint64_t known = 0, distance = 0, policy = 0, correct = 0, steps = 0;
-            while (pending_steps_ && !expired()) {
+            while (pending_steps_ && !expired() && phase_steps_<uint64_t(cfg.selfplay_steps)) {
                 if (!step(buf_, threads, decay, grad, err)) return false;
-                --pending_steps_; ++steps;
+                --pending_steps_; ++steps; ++phase_steps_;
                 ce += gw_.wdl_loss * gw_.known; mse += gw_.progress_loss * gw_.distance_known;
                 known += gw_.known; distance += gw_.distance_known; correct += gw_.correct;
                 pe += gw_.policy_loss * gw_.policy_known; policy += gw_.policy_known;
-                self_time();
                 if (!checkpoint(false)) return false;
             }
             if (steps) {
                 std::ostringstream row;
                 row << gen << ',' << adam_.t << ',' << opt_seconds_ << ',' << known << ',' << distance << ','
                     << ce / std::max<uint64_t>(1, known) << ',' << mse / std::max<uint64_t>(1, distance) << ',' << double(correct) / std::max<uint64_t>(1, known)
-                    << ',' << zero_lr(cfg, opt_seconds_) << ',' << policy << ',' << pe / std::max<uint64_t>(1, policy);
+                    << ',' << zero_lr(cfg, adam_.t) << ',' << policy << ',' << pe / std::max<uint64_t>(1, policy);
                 append("wdl.csv", "gen,optimizer_step,optimizer_sec,known_wdl,known_progress,wdl_ce,progress_mse,wdl_accuracy,next_lr,known_policy,policy_ce", row.str());
             }
-            self_time();
-            if (!expired() && !pending_steps_ && steps && cfg.eval_minutes > 0 &&
+            self_seconds_+=double(selfClock.elapsed_us())/1000000;
+            if (!expired() && (!pending_steps_||phase_steps_>=uint64_t(cfg.selfplay_steps)) && steps && cfg.eval_minutes > 0 &&
                 (best_score_ < 0 || self_seconds_ - last_eval_self_ >= 60 * cfg.eval_minutes)) {
                 if (!evaluate(threads, out, expired, err)) return false;
-                self_time();
                 if (!expired()) last_eval_self_ = self_seconds_;
                 if (!checkpoint(true)) return false;
             }
@@ -779,20 +768,19 @@ public:
             }
             if (!checkpoint(false)) return false;
         }
-        self_time();
         return checkpoint(true);
     }
 
     void status(std::ostream& out) const {
-        static const char* names[] = {"puzzle", "selfplay"};
-        out << dir_ << ": 단계 " << names[phase_] << ", 세대 " << gen << ", 게임 " << games_ << " (미확정 " << capped_
-            << "), 포지션 " << samples_ << ", 버퍼 " << buf_.size() << ", 학습 시간 " << std::fixed << std::setprecision(2) << seconds_ / 3600 << "시간\n"
-            << "  사전학습 puzzle " << puzzle_seconds_ / 60 << '/' << cfg.puzzle_pretrain_minutes << "분, selfplay " << self_seconds_ / 60 << "분\n"
-            << "  망 d" << net->cfg.d << " 층 " << net->cfg.layers << " 머리 " << net->cfg.heads << " mlp " << net->cfg.mlp
-            << ", 매개변수 " << net->w.size() << "개, 토큰 " << TOKEN_KIND_KEY[net->cfg.kind] << ", 레지스터 " << net->cfg.registers << "\n"
-            << "  MCTS 탐색 " << cfg.search_simulations << "회, T " << cfg.temp << ", 캐시 " << (cfg.mcts_cache ? "켜짐" : "꺼짐") << "\n"
-            << "  optimizer step " << adam_.t << ", optimizer " << opt_seconds_ / 60 << "분, 다음 lr " << std::setprecision(8) << zero_lr(cfg, opt_seconds_)
-            << ", 남은 재생 step " << pending_steps_ << "\n  최고: ";
+        static const char* names[]={"selfplay","search_puzzle","correction"};
+        const int goal=phase_==0?cfg.selfplay_steps:phase_==1?cfg.search_steps:cfg.correction_steps;
+        out<<dir_<<": TAE 사이클 "<<cycle_<<", 단계 "<<names[phase_]<<" "<<phase_steps_<<"/"<<goal
+           <<", 세대 "<<gen<<", 게임 "<<games_<<" (미확정 "<<capped_<<"), 포지션 "<<samples_<<", 버퍼 "<<buf_.size()
+           <<", 학습 시간 "<<std::fixed<<std::setprecision(2)<<seconds_/3600<<"시간\n"
+           <<"  평가망 "<<net->cfg.d<<"→"<<net->cfg.mlp<<" ("<<net->w.size()<<"개), 탐색망 32→8 ("<<net->search.w.size()<<"개)\n"
+           <<"  노드 "<<cfg.search_nodes<<", 깊이 "<<cfg.search_depth<<", 시간 ms "<<cfg.search_time_ms<<", T "<<cfg.temp<<"\n"
+           <<"  평가 optimizer step "<<adam_.t<<", 탐색 optimizer step "<<search_adam_.t<<", 교정 자료 "<<corrected_.size()
+           <<", 다음 lr "<<std::setprecision(8)<<zero_lr(cfg,adam_.t)<<", 남은 재생 step "<<pending_steps_<<"\n  최고: ";
         if (best_score_ >= 0) out << "세대 " << best_gen_ << ", 고정 HCE@d1 점수율 " << std::setprecision(2) << 50.0 * best_score_ / cfg.eval_games << '%';
         else out << "미평가 (최신 망 사본)";
         out << "\n";
@@ -823,22 +811,125 @@ private:
             b[i] = &data[rng.uniform(data.size())];
             flip[i] = cfg.mirror && !b[i]->sample.castling() && (rng.next() & 1);
         }
-        const double loss = gw_.run(*net, b, flip, threads, grad, cfg.progress_tau, cfg.wdl_weight, cfg.progress_weight, cfg.policy_weight);
+        const double loss = gw_.run(*net, b, flip, threads, grad, cfg.wdl_weight, cfg.progress_weight, cfg.policy_weight);
         double g2 = 0;
         for (float g : grad) g2 += double(g) * g;
         const double norm = std::sqrt(g2);
         if (!std::isfinite(norm) || !std::isfinite(loss)) { *err = "기울기가 발산했습니다"; return false; }
-        adam_.step(*net, grad, float(norm > 1 ? 1 / norm : 1), zero_lr(cfg, opt_seconds_), cfg.wd, decay, threads);
+        adam_.step(*net, grad, float(norm > 1 ? 1 / norm : 1), zero_lr(cfg, adam_.t), cfg.wd, decay, threads);
         opt_seconds_ += std::max(1e-6, double(sw.elapsed_us()) / 1000000);
         return true;
     }
-    void log_pretrain(const char* name, std::ostream& out) const {
-        std::ostringstream row;
-        row << name << ',' << adam_.t << ',' << opt_seconds_ << ',' << puzzle_seconds_ << ',' << gw_.known << ',' << gw_.distance_known
-            << ',' << gw_.wdl_loss << ',' << gw_.progress_loss << ',' << double(gw_.correct) / std::max(1, gw_.known) << ',' << zero_lr(cfg, opt_seconds_)
-            << ',' << gw_.policy_known << ',' << gw_.policy_loss;
-        append("pretrain.csv", "phase,step,optimizer_sec,phase_sec,known_wdl,known_progress,wdl_ce,progress_mse,wdl_accuracy,next_lr,known_policy,policy_ce", row.str());
-        out << name << " 사전학습 step " << adam_.t << ", WDL CE " << gw_.wdl_loss << ", 진척도 MSE " << gw_.progress_loss << ", Policy CE " << gw_.policy_loss << " (" << gw_.policy_known << ")\n" << std::flush;
+    void log_eval_step(const char* phase,std::ostream& out) const {
+        std::ostringstream row;row<<cycle_<<','<<phase<<','<<phase_steps_<<','<<adam_.t<<','<<gw_.wdl_loss<<','<<gw_.progress_loss<<','<<gw_.policy_loss<<','<<zero_lr(cfg,adam_.t);
+        append("correction.csv","cycle,phase,phase_step,eval_step,wdl_ce,progress_mse,policy_ce,next_lr",row.str());
+        out<<"  "<<phase<<" step "<<phase_steps_<<", WDL CE "<<gw_.wdl_loss<<", Progress MSE "<<gw_.progress_loss<<", Policy CE "<<gw_.policy_loss<<"\n"<<std::flush;
+    }
+    bool load_puzzles(int threads,const std::function<bool()>& stop,std::vector<ZeroSample>& rows,std::vector<ZeroSample>& val,std::string* err) {
+        const auto kind=PretrainKind::PUZZLE;PretrainData data;
+        const std::string path=dir_+"/puzzle.d4data";const uint64_t seed=cfg.seed^0xD04A1002ULL;
+        if(util::file_exists(path)){if(!load_pretrain_data(path,kind,data,err))return false;}
+        else{
+            PretrainConfig pc;pc.seed=seed;pc.samples=cfg.puzzle_samples;pc.validation=cfg.validation_samples;pc.max_mate=cfg.pretrain_mate;pc.threads=threads;pc.puzzle_import=cfg.puzzle_import;
+            if(!generate_pretrain_data(kind,pc,data,err,stop)||!save_pretrain_data(path,kind,data,err))return false;
+        }
+        if(data.train.size()!=size_t(cfg.puzzle_samples)||data.validation.size()!=size_t(cfg.validation_samples)||data.seed!=seed){*err="퍼즐 자료 설정 불일치";return false;}
+        if(!prepare_puzzle_policy(path,dir_+"/puzzle.policy",data,cfg.puzzle_policy_nodes,threads,stop,rows,val,err))return false;
+        rows.erase(std::remove_if(rows.begin(),rows.end(),[](const auto& x){return x.policy.empty();}),rows.end());
+        if(rows.empty()){*err="증명된 최선수 퍼즐이 없습니다";return false;}
+        return true;
+    }
+    static bool best_move(const ZeroSample& row,Move m){return std::any_of(row.policy.begin(),row.policy.end(),[&](const auto& x){return x.first==m;});}
+    static Move chosen_move(Agent& a){int i=a.pick();return i<0?MOVE_NONE:a.scores()[size_t(i)].move;}
+    bool train_search(const std::vector<ZeroSample>& rows,int threads,const std::function<bool()>& stop,std::ostream& out,std::string* err) {
+        // 평가망은 읽기 전용이다. 퍼즐의 증명된 최선수로 최종 선택을 채점하고 동일 예산 PUCT를 기준선으로 사용한다.
+        const std::shared_ptr<const Net> frozen=net;
+        SearchConfig sc=cfg.search_config(),bc=sc;bc.learned=false;
+        struct Work {
+            bool complete=false;
+            int hit=0,base=0,initial=0;
+            size_t puzzle=0;
+            std::vector<float> grad=std::vector<float>(SearchNet::COUNT);
+            std::string trace;
+        };
+        std::vector<Work> jobs(static_cast<size_t>(cfg.search_batch));
+        std::atomic<int> next{0};
+        auto work=[&](){
+            Agent learner(frozen,sc), baseline(frozen,bc);
+            for(int i;!(stop&&stop())&&(i=next++)<cfg.search_batch;){
+                Work& job=jobs[size_t(i)];
+                util::Rng rng(cfg.seed^(0x544145ULL+search_adam_.t*7919+uint64_t(i)*1000003));
+                job.puzzle=rng.uniform(rows.size());const auto& row=rows[job.puzzle];Position pos;StateInfo si;
+                if(!train::unpack(row.sample,pos,si))return;
+                baseline.new_game();learner.new_game();
+                baseline.evaluate(pos,nullptr,stop);if(stop&&stop())return;
+                job.base=best_move(row,chosen_move(baseline));
+                std::vector<SearchChoice> trace;learner.evaluate(pos,nullptr,stop,&rng,&trace);if(stop&&stop())return;
+                const Move final=chosen_move(learner);job.hit=best_move(row,final);
+                Move initial=MOVE_NONE;float prior=-1;
+                for(const auto& m:learner.scores())if(m.prior>prior){prior=m.prior;initial=m.move;}
+                job.initial=best_move(row,initial);
+                // 동일 예산 기준선 대비 최종 정답 적중에 대한 정책 기울기.
+                const float adv=float(job.hit-job.base);
+                for(const auto& c:trace){
+                    const float weight=1.f/float(std::max<size_t>(1,trace.size())*cfg.search_batch);
+                    int optimal=0;
+                    if(c.depth==0&&!job.hit)for(Move m:c.moves)optimal+=best_move(row,m);
+                    for(size_t k=0;k<c.input.size();++k){
+                        float dy=2*weight*adv*(c.prob[k]-float(k==c.chosen));
+                        // 최종 선택 실패시 해당 루트의 증명 최선수로 탐색 방향을 교정한다.
+                        if(optimal)dy+=.5f*weight*(c.prob[k]-(best_move(row,c.moves[k])?1.f/optimal:0.f));
+                        if(dy!=0)net->search.backward(c.input[k],dy,job.grad);
+                    }
+                }
+                std::ostringstream tr;
+                tr<<cycle_<<','<<search_adam_.t+1<<','<<job.puzzle<<','<<uint16_t(initial)<<','<<uint16_t(final)<<','<<job.initial<<','<<job.hit<<','<<job.base<<','<<learner.nodes()<<','<<learner.max_depth();
+                const auto& v0=learner.root_estimate();
+                for(double p:v0.p)tr<<','<<p;
+                tr<<','<<(v0.pt[0]+v0.pt[1]+v0.pt[2])<<','<<int(row.sample.result)<<','<<row.sample.plies_to_end;
+                bool found=false;for(const auto& m:learner.scores())if(m.move==final){
+                    tr<<','<<m.hasWDL;for(float p:m.wdl)tr<<','<<p;
+                    tr<<','<<m.wdl[0]*m.progress[0]+m.wdl[1]*m.progress[1]+m.wdl[2]*m.progress[2];found=true;break;
+                }
+                if(!found)tr<<",0,0,0,0,0";
+                job.trace=tr.str();job.complete=true;
+            }
+        };
+        run_threads(std::min(threads,cfg.search_batch),work);
+        std::vector<float> grad(SearchNet::COUNT,0.f);int hits=0,base_hits=0,initial_hits=0;
+        for(const Work& job:jobs){
+            if(!job.complete){if(!(stop&&stop()))*err="퍼즐 탐색/복원 실패";return false;}
+            hits+=job.hit;base_hits+=job.base;initial_hits+=job.initial;
+            for(size_t k=0;k<grad.size();++k)grad[k]+=job.grad[k];
+        }
+        double g2=0;for(float g:grad)g2+=double(g)*g;
+        if(!std::isfinite(g2)){*err="탐색망 기울기 발산";return false;}
+        std::vector<uint8_t> decay(SearchNet::COUNT,1);
+        std::fill_n(decay.begin()+SearchNet::B1,SEARCH_H1,0);std::fill_n(decay.begin()+SearchNet::B2,SEARCH_H2,0);decay[SearchNet::B3]=0;
+        const double lr=zero_lr(cfg,search_adam_.t)*cfg.search_lr/cfg.lr;
+        search_adam_.step(net->search,grad,float(g2>1?1/std::sqrt(g2):1),lr,cfg.wd,decay,1);
+        net->search.steps=search_adam_.t;
+        for(const Work& job:jobs){
+            // 이 단계에서 실제로 탐색한 퍼즐만 교정 자료로 저장한다. 실패 사례는 중복 표집한다.
+            corrected_.push_back(rows[job.puzzle]);if(!job.initial||!job.hit)corrected_.push_back(rows[job.puzzle]);
+            append("search_trace.csv","cycle,step,puzzle_index,prior_move,final_move,prior_correct,final_correct,puct_correct,nodes,depth,initial_win,initial_draw,initial_loss,initial_progress,exact_wdl,exact_remaining_plies,final_known,final_win,final_draw,final_loss,final_progress",job.trace);
+        }
+        while(corrected_.size()>size_t(cfg.buffer))corrected_.pop_front();
+        std::ostringstream result;result<<cycle_<<','<<search_adam_.t<<','<<cfg.search_batch<<','<<initial_hits<<','<<hits<<','<<base_hits<<','<<std::sqrt(g2)<<','<<corrected_.size()<<','<<lr;
+        append("search.csv","cycle,search_step,puzzles,prior_correct,search_correct,puct_correct,grad_norm,correction_rows,next_lr",result.str());
+        if((phase_steps_+1)%50==0||phase_steps_+1==uint64_t(cfg.search_steps))out<<"  탐색 step "<<phase_steps_+1<<": 최선수 "<<hits<<"/"<<cfg.search_batch<<", PUCT "<<base_hits<<", 최초 "<<initial_hits<<"\n"<<std::flush;
+        return true;
+    }
+    void validate_search(const std::vector<ZeroSample>& rows,const std::function<bool()>& stop,std::ostream& out) {
+        SearchConfig sc=cfg.search_config(),bc=sc;bc.learned=false;Agent a(net,sc),b(net,bc);
+        int n=0,hits=0,base=0;uint64_t an=0,bn=0;
+        for(const auto& row:rows){if(row.policy.empty())continue;if(stop&&stop())return;Position pos;StateInfo si;if(!train::unpack(row.sample,pos,si))continue;
+            a.new_game();b.new_game();a.evaluate(pos,nullptr,stop);b.evaluate(pos,nullptr,stop);if(stop&&stop())return;
+            ++n;hits+=best_move(row,chosen_move(a));base+=best_move(row,chosen_move(b));an+=a.nodes();bn+=b.nodes();
+        }
+        std::ostringstream row;row<<cycle_<<','<<search_adam_.t<<','<<n<<','<<hits<<','<<base<<','<<an<<','<<bn;
+        append("search_validation.csv","cycle,step,proved_puzzles,tae_correct,puct_correct,tae_nodes,puct_nodes",row.str());
+        out<<"  탐색 검증: TAE "<<hits<<"/"<<n<<", PUCT "<<base<<"/"<<n<<"\n"<<std::flush;
     }
     void validation(const std::vector<ZeroSample>& data, const char* name, std::ostream& out, const std::function<bool()>& stop) const {
         double mse = 0, ce = 0, pe = 0;
@@ -875,7 +966,7 @@ private:
                 correct += int(std::max_element(pp, pp + 3) - pp) == label;
                 if (known_progress(x)) {
                     ++dist;
-                    const double e = prog[3 * i + label] - progress_target(x.plies_to_end, cfg.progress_tau);
+                    const double e = prog[3 * i + label] - progress_target(x.plies_to_end);
                     mse += e * e;
                 }
             }
@@ -913,7 +1004,10 @@ private:
     int phase_ = 0, best_score_ = -1, best_gen_ = 0;
     uint64_t games_ = 0, samples_ = 0, capped_ = 0, pending_steps_ = 0;
     double seconds_ = 0, opt_seconds_ = 0, self_seconds_ = 0, last_eval_self_ = 0, last_keep_ = 0;
-    double puzzle_seconds_ = 0;
+    double search_seconds_ = 0;
+    uint64_t cycle_=0,phase_steps_=0;
+    ZeroAdam search_adam_;
+    std::deque<ZeroSample> corrected_;
     ZeroAdam adam_;
     std::deque<ZeroSample> buf_;
     GradWorker gw_;
