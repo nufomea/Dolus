@@ -21,7 +21,6 @@
 
 #include "eval_net.h"
 #include "../util/timer.h"
-#include "policy.h"
 #include "../core/movegen.h"
 
 namespace dolus::zero {
@@ -206,7 +205,7 @@ public:
         feature_cache_.clear();
         first_cache_.clear();
         feature_hits_ = feature_misses_ = 0;
-        ms_.clear(); target_.clear(); prob_.clear();
+        ms_.clear(); prob_.clear();
     }
 
     // tokenScale 을 바꿀 때에는 기존 트리와 임베딩 캐시의 결과를 사용하지 않는다.
@@ -214,11 +213,11 @@ public:
     const std::vector<MoveScore>& evaluate(Position& pos, const float* tokenScale = nullptr,
                                            const std::function<bool()>& stop = {}, util::Rng* learning_rng=nullptr, std::vector<SearchChoice>* trace=nullptr) {
         using namespace mcts_detail;
-        ms_.clear(); target_.clear(); prob_.clear();
+        ms_.clear(); prob_.clear();
         Node root;
         nodes_=0; max_depth_=0; root_=&root; timer_=util::Stopwatch();
         stop_ = stop; learning_rng_=learning_rng; trace_=trace;
-        // 루트는 합법수/기본 정책을 확보한다. 이후 새 노드 평가 전마다 제한을 검사한다.
+        // 루트는 합법수/균등 사전확률을 확보한다. 이후 새 노드 평가 전마다 제한을 검사한다.
         expand(root, pos, tokenScale, 0);
         if (!root.terminal) while(root.proof==ProofStatus::UNKNOWN && !root.exhausted && !limited()) {
             LeafValue value;
@@ -281,7 +280,6 @@ public:
     int nodes() const {return nodes_;}
     int max_depth() const {return max_depth_;}
     const std::vector<MoveScore>& scores() const { return ms_; }
-    const PolicyTarget& policy_target() const { return target_; }
 
 private:
     using Node = mcts_detail::Node;
@@ -290,9 +288,6 @@ private:
 
     void build_policy(double temperature) {
         mcts_detail::final_policy(ms_, cfg_.score_gap, temperature, prob_);
-        target_.clear();
-        for (size_t i = 0; i < prob_.size(); ++i)
-            if (prob_[i] > 0) target_.emplace_back(ms_[i].move, float(prob_[i]));
     }
 
     bool limited() const {
@@ -307,21 +302,20 @@ private:
             n.proof=!list.size()&&pos.checkers()?ProofStatus::LOSS:ProofStatus::DRAW;
             return n.estimate=LeafValue::known(n.proof,1.0);
         }
-        std::vector<Move> legal;
+
         const bool canExpand=!cfg_.depth||depth<cfg_.depth;
         if(canExpand) for(const ExtMove& m:list) {
-            legal.push_back(m.move); n.edges.emplace_back(); n.edges.back().move=m.move;
+            n.edges.emplace_back(); n.edges.back().move=m.move;
         }
         else n.exhausted=true;
         const bool cached=cfg_.use_cache&&!tokenScale;
         extract(board_of(pos),feats_,net_->cfg.kind,net_->cfg.tokens,false,cached?&feature_cache_:nullptr);
         if(cached){feature_hits_+=uint64_t(feature_cache_.hits);feature_misses_+=uint64_t(feature_cache_.misses);}
         const Features* f=&feats_;
-        pass_.forward(*net_,&f,1,nullptr,tokenScale,nullptr,nullptr,nullptr,&legal,cached?&first_cache_:nullptr);
+        pass_.forward(*net_,&f,1,nullptr,tokenScale,nullptr,nullptr,nullptr,cached?&first_cache_:nullptr);
         const auto* wdl=pass_.wdl_prob(0); const float t=pass_.progress_prob(0)[0];
-        const auto& priors=pass_.policy_prob(0);
         for(int k=0;k<3;++k){n.estimate.p[k]=wdl[k];n.estimate.pt[k]=wdl[k]*t;}
-        for(size_t i=0;i<n.edges.size();++i)n.edges[i].prior=priors[i];
+        for (auto& edge : n.edges) edge.prior = 1.f / n.edges.size();
         // 직접 종국 검사에서 증명된 노드는 예산에 포함한다. 시간·노드 제한을 넘겨 확장하지 않는다.
         if(depth==0) for(Edge& e:n.edges) {
             if(limited())break;
@@ -372,6 +366,11 @@ private:
         x[26]=e.visits?float(std::max(0.0,e.q2/e.visits-cur.q()*cur.q())):0;
         x[27]=float(e.lastq-cur.q());x[28]=float(best-cur.q());x[29]=e.visits?1.f:0.f;
         x[30]=float(depth)/32.f;x[31]=float(e.visits)/std::max(1,n.visits);
+        // 균등 prior에서도 방문 전 형제 수를 구분한다. 같은 출발·도착의 승격도 분리한다.
+        const int from = from_sq(e.move), to = to_sq(e.move);
+        x[32] = (from & 7) / 7.f; x[33] = (from >> 3) / 7.f;
+        x[34] = (to & 7) / 7.f; x[35] = (to >> 3) / 7.f;
+        x[36] = move_flags(e.move) / 15.f;
         return x;
     }
     bool simulate(Node& n,Position& pos,const float* tokenScale,int depth,LeafValue& result) {
@@ -444,7 +443,6 @@ private:
     uint64_t feature_hits_ = 0, feature_misses_ = 0;
     std::vector<MoveScore> ms_;
     std::vector<double> prob_;
-    PolicyTarget target_;
 };
 
 }  // namespace dolus::zero

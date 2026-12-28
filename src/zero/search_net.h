@@ -1,7 +1,7 @@
 // ======================================================================
 // Dolus TAE — src/zero/search_net.h
 // 책임: 노드 통계에서 탐색 우선순위 잔차를 계산하는 32→8 MLP와 역전파.
-// 탐색 점수는 대국의 수 평가와 다르며, 증명된 퍼즐의 수 선택 보상으로 학습한다.
+// 탐색 점수는 대국의 수 평가와 다르며, 실제 종국과 증명된 퍼즐의 보상으로 학습한다.
 // ======================================================================
 #pragma once
 #include <array>
@@ -12,7 +12,7 @@
 #include "../core/types.h"
 
 namespace dolus::zero {
-constexpr int SEARCH_INPUTS = 32, SEARCH_H1 = 32, SEARCH_H2 = 8;
+constexpr int SEARCH_INPUTS = 37, SEARCH_H1 = 32, SEARCH_H2 = 8;
 using SearchInput = std::array<float, SEARCH_INPUTS>;
 struct SearchNet {
     static constexpr size_t B1=SEARCH_INPUTS*SEARCH_H1, W2=B1+SEARCH_H1,

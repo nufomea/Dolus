@@ -1,7 +1,6 @@
 // ======================================================================
 // Dolus TAE — src/zero/eval_net.h
-// 책임: 희소 기물·규칙 특징 → 증분 누산 256 → 은닉 128 → WDL·Progress·Policy.
-// Progress는 단일 sigmoid, Policy는 출발·도착·승격/캐슬링 공유 투영 + 수별 저차원 보정.
+// 책임: 희소 기물·규칙 특징 → 증분 누산 256 → 은닉 128 → WDL·Progress.
 // 평가망·탐색망을 하나의 CRC 파일에 보존하여 서로 다른 시점의 망을 혼합하지 않는다.
 // ======================================================================
 #pragma once
@@ -13,7 +12,6 @@
 #include <memory>
 #include <vector>
 #include "features.h"
-#include "policy.h"
 #include "search_net.h"
 #include "../util/fileio.h"
 #include "../util/rng.h"
@@ -35,24 +33,17 @@ struct NetConfig {
     bool valid() const {return d>=8&&d<=1024&&mlp>=8&&mlp<=512&&kind==TK_PIECE&&tokens&&!(tokens&~FEATURE_MASK);}
     bool operator==(const NetConfig& o) const {return d==o.d&&mlp==o.mlp&&tokens==o.tokens&&kind==o.kind;}
 };
-constexpr int POLICY_SHARED=64+64+7, POLICY_RANK=8, POLICY_CHANNELS=POLICY_SHARED+POLICY_RANK;
-inline int move_tag(Move m) {
-    if(is_castle(m)) return move_flags(m)==FLAG_QUEEN_CASTLE ? 6:5;
-    return is_promotion(m)?1+int(promotion_type(m))-int(KNIGHT):0;
-}
 class Net {
 public:
     NetConfig cfg;
     std::vector<float> w;
     SearchNet search;
-    size_t emb[TOKEN_NB]={}, accB, hiddenW, hiddenB, wdlW, wdlB, progressW, progressB, policyW, policyB, moveW, moveB;
+    size_t emb[TOKEN_NB]={}, accB, hiddenW, hiddenB, wdlW, wdlB, progressW, progressB;
     explicit Net(const NetConfig& c=NetConfig()):cfg(c) {
         size_t n=0; auto take=[&](size_t k){auto o=n;n+=k;return o;};
         for(int t=0;t<TOKEN_NB;++t) emb[t]=take(size_t(token_feats(t))*c.d);
         accB=take(c.d); hiddenW=take(size_t(c.d)*c.mlp); hiddenB=take(c.mlp);
         wdlW=take(3*c.mlp); wdlB=take(3); progressW=take(c.mlp); progressB=take(1);
-        policyW=take(size_t(POLICY_CHANNELS)*c.mlp); policyB=take(POLICY_CHANNELS);
-        moveW=take(size_t(POLICY_NB)*POLICY_RANK); moveB=take(POLICY_NB);
         w.resize(n);
     }
     void init(uint64_t seed) {
@@ -64,17 +55,16 @@ public:
         fill(hiddenW,size_t(cfg.d)*cfg.mlp,float(std::sqrt(6.0/cfg.d)));
         std::fill_n(w.data()+hiddenB,cfg.mlp,.2f);
         fill(wdlW,3*cfg.mlp,.05f); fill(progressW,cfg.mlp,.05f);
-        fill(policyW,size_t(POLICY_CHANNELS)*cfg.mlp,.05f); fill(moveW,size_t(POLICY_NB)*POLICY_RANK,.1f);
         search.init(seed^0x544145ULL);
     }
     void write(util::BinWriter& b) const {
-        b.bytes("TAEN",4); b.u32(1); b.u32(cfg.d); b.u32(cfg.mlp); b.u32(cfg.tokens);
+        b.bytes("TAEN",4); b.u32(2); b.u32(cfg.d); b.u32(cfg.mlp); b.u32(cfg.tokens);
         b.u64(w.size()); b.f32_array(w.data(),w.size());
         b.u64(search.steps); b.u64(search.w.size()); b.f32_array(search.w.data(),search.w.size());
     }
     static std::shared_ptr<Net> read(util::BinReader& r,std::string* err=nullptr) {
         auto fail=[&](const char* m)->std::shared_ptr<Net>{if(err)*err=m;return {};};
-        char magic[4]={};r.bytes(magic,4);if(std::memcmp(magic,"TAEN",4)||r.u32()!=1) return fail("TAE 망 형식이 아닙니다 (새 실행 필요)");
+        char magic[4]={};r.bytes(magic,4);if(std::memcmp(magic,"TAEN",4)||r.u32()!=2) return fail("TAE 망 형식이 아닙니다 (새 실행 필요)");
         NetConfig c;c.d=int(r.u32());c.mlp=int(r.u32());c.tokens=r.u32();uint64_t n=r.u64();
         if(!r.ok()||!c.valid())return fail("TAE 망 구조 오류");
         auto net=std::make_shared<Net>(c);
@@ -120,8 +110,7 @@ struct FirstLayerCache {
 };
 class Pass {
     struct Row{
-        std::vector<float> a,h,ca,ch,y,prob,logp,dy,da;
-        std::vector<Move> legal;
+        std::vector<float> a,h,ca,ch,da;
         std::vector<std::pair<size_t,float>> active;
         std::array<float,3> wdl{},wdllog{},progress{};
     };
@@ -133,7 +122,7 @@ class Pass {
     }
 public:
     void forward(const Net& net,const Features* const* fs,int B,float* out=nullptr,const float* scale=nullptr,
-                 const int* slotOff=nullptr,float* wdlOut=nullptr,float* tOut=nullptr,const std::vector<Move>* legal=nullptr,FirstLayerCache* cache=nullptr){
+                 const int* slotOff=nullptr,float* wdlOut=nullptr,float* tOut=nullptr,FirstLayerCache* cache=nullptr){
         rows_.resize(B);int d=net.cfg.d,h=net.cfg.mlp;const float* w=net.w.data();
         for(int b=0;b<B;++b){
             Row& r=rows_[b];const Features& f=*fs[b];r.active.clear();r.a.resize(d);r.ca.resize(d);r.h.resize(h);r.ch.resize(h);
@@ -158,25 +147,16 @@ public:
             if(out)out[b]=(p[0]-p[2])*t;
             if(wdlOut)std::copy_n(p.data(),3,wdlOut+b*3);
             if(tOut)std::fill_n(tOut+b*3,3,t);
-            r.legal=legal?legal[b]:std::vector<Move>{};r.logp.resize(r.legal.size());r.y.resize(POLICY_CHANNELS);
-            if(!r.legal.empty()){
-                for(int k=0;k<POLICY_CHANNELS;++k)r.y[k]=w[net.policyB+k]+dot(w+net.policyW+size_t(k)*h,r.ch.data(),h);
-                for(size_t k=0;k<r.legal.size();++k){Move m=r.legal[k];int id=policy_index(m);assert(id>=0);
-                    r.logp[k]=r.y[from_sq(m)]+r.y[64+to_sq(m)]+r.y[128+move_tag(m)]+w[net.moveB+id]+dot(w+net.moveW+size_t(id)*POLICY_RANK,r.y.data()+POLICY_SHARED,POLICY_RANK);}
-            }
-            softmax(r.logp,r.prob);
         }
     }
-    const std::vector<float>& policy_prob(int b)const{return rows_[b].prob;}
-    float policy_nll(int b,int j)const{return -rows_[b].logp[j];}
     const float* wdl_prob(int b)const{return rows_[b].wdl.data();}
     const float* progress_prob(int b)const{return rows_[b].progress.data();}
     float wdl_nll(int b,int j)const{return -rows_[b].wdllog[j];}
     const float* input_grad(const Net&,int b,int)const{return rows_[b].da.data();}
-    void backward(const Net& net,const Features* const*,const float* dOut,float* g,const float* dWdl=nullptr,const float* dProg=nullptr,const std::vector<float>* dPol=nullptr){
+    void backward(const Net& net,const Features* const*,const float* dOut,float* g,const float* dWdl=nullptr,const float* dProg=nullptr){
         int d=net.cfg.d,h=net.cfg.mlp;const float* w=net.w.data();
         for(size_t b=0;b<rows_.size();++b){
-            Row& r=rows_[b];std::vector<float> dh(h,0.f),dy(POLICY_CHANNELS,0.f);
+            Row& r=rows_[b];std::vector<float> dh(h,0.f);
             auto linear=[&](size_t wo,size_t bo,float dz){g[bo]+=dz;axpy(h,dz,r.ch.data(),g+wo);axpy(h,dz,w+wo,dh.data());};
             float q=r.wdl[0]-r.wdl[2],t=r.progress[0],dv=dOut?dOut[b]:0.f,dt=dv*q;
             for(int k=0;k<3;++k){
@@ -185,14 +165,6 @@ public:
                 if(dProg)dt+=dProg[b*3+k];
             }
             linear(net.progressW,net.progressB,dt*t*(1-t));
-            if(dPol&&!dPol[b].empty()){
-                for(size_t k=0;k<r.legal.size();++k){
-                    const Move m=r.legal[k];const int id=policy_index(m);float dz=dPol[b][k];
-                    dy[from_sq(m)]+=dz;dy[64+to_sq(m)]+=dz;dy[128+move_tag(m)]+=dz;g[net.moveB+id]+=dz;
-                    for(int j=0;j<POLICY_RANK;++j){auto o=net.moveW+size_t(id)*POLICY_RANK+j;g[o]+=dz*r.y[POLICY_SHARED+j];dy[POLICY_SHARED+j]+=dz*w[o];}
-                }
-                for(int k=0;k<POLICY_CHANNELS;++k)linear(net.policyW+size_t(k)*h,net.policyB+k,dy[k]);
-            }
             r.da.assign(d,0.f);
             for(int k=0;k<h;++k){const float dz=dh[k]*clip_grad(r.h[k]);g[net.hiddenB+k]+=dz;auto o=net.hiddenW+size_t(k)*d;axpy(d,dz,r.ca.data(),g+o);axpy(d,dz,w+o,r.da.data());}
             for(int k=0;k<d;++k){r.da[k]*=clip_grad(r.a[k]);g[net.accB+k]+=r.da[k];}

@@ -82,14 +82,13 @@ inline bool zero_mcts_tests(std::string& msg) {
     int visits = 0;
     for (const auto& m : a.scores()) {
         visits += m.visits;
-        if (!check(pos.is_pseudo_legal(m.move) && pos.is_legal(m.move), "Policy 합법수")) return false;
+        if (!check(close(m.prior, 1.0 / a.scores().size()), "균등 사전확률")) return false;
+        if (!check(pos.is_pseudo_legal(m.move) && pos.is_legal(m.move), "탐색 합법수")) return false;
         if (m.hasWDL && !check(close(m.wdl[0] + m.wdl[1] + m.wdl[2], 1), "탐색 WDL 합")) return false;
     }
-    if (!check(visits == sc.nodes-1 && a.nodes()==sc.nodes && !a.policy_target().empty(), "PUCT 방문/정책")) return false;
+    if (!check(visits == sc.nodes-1 && a.nodes()==sc.nodes, "PUCT 방문")) return false;
     util::Rng rng(7);
     if (!check(a.pick(&rng, .03) >= 0, "표본 수 선택")) return false;
-    double prob = 0; for (const auto& e : a.policy_target()) prob += e.second;
-    if (!check(close(prob, 1), "정책 지도 분포 합")) return false;
 
     // 실제 같은 탐색 경로·수 선택 분포에서 캐시 사용 여부를 비교한다.
     SearchConfig noCache = sc; noCache.use_cache = false;
@@ -102,11 +101,6 @@ inline bool zero_mcts_tests(std::string& msg) {
         if (!check(x.move == y.move && x.visits == y.visits && x.proof == y.proof && close(x.q, y.q)
                    && close(x.r, y.r) && close(x.score, y.score), "캐시 적용 탐색 통계")) return false;
     }
-    const auto& cp = a.policy_target(); const auto& np = uncached.policy_target();
-    if (!check(cp.size() == np.size() && a.cache_stats().qkv_hits > 0 && a.cache_stats().feature_hits > 0
-               && uncached.cache_stats().qkv_hits == 0, "캐시 적용 정책/재사용")) return false;
-    for (size_t i = 0; i < cp.size(); ++i)
-        if (!check(cp[i].first == np[i].first && close(cp[i].second, np[i].second), "캐시 정책 분포 일치")) return false;
 
     sc.nodes=128;a.set_search_config(sc);
     if (!check(pos.set("6k1/5ppp/8/8/8/8/8/3R2K1 w - - 99 1", si), "메이트 FEN")) return false;
@@ -119,6 +113,10 @@ inline bool zero_mcts_tests(std::string& msg) {
     if (!check(a.proof() == ProofStatus::WIN && a.backed().p[0] == 1 && trace.size() == 1
                && trace.front().supervised && trace.front().moves.size() == a.scores().size(),
                "즉시 메이트 학습 신호 및 루트 증명 우선")) return false;
+    if (!check(trace[0].input.size() > 1 && trace[0].input[0] != trace[0].input[1],
+               "균등 prior에서도 미방문 수 구분")) return false;
+    if (!check(a.cache_stats().qkv_hits > 0 && a.cache_stats().feature_hits > 0
+               && uncached.cache_stats().qkv_hits == 0, "캐시 재사용")) return false;
     StateInfo after;
     pos.do_move(m, after);
     float score = 0;

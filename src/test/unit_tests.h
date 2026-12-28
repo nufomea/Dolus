@@ -2084,29 +2084,6 @@ inline std::vector<TestCase> all_tests() {
     // ------------------------------------------------------------ Dolus 4 예비 (zero)
     t.push_back({"zero", "합법 이동·공격 특징, 증분 특징 캐시", zero_feature_tests});
     t.push_back({"zero", "MCTS PUCT·확정수·역전파·확률 선택", zero_mcts_tests});
-    t.push_back({"zero", "정책 클래스와 승격·반전", [](std::string& msg) {
-        DOLUS_CHECK(zero::PolicyIndices().count == zero::POLICY_GEOMETRY_NB);
-        std::set<int> classes;
-        for (int i = 0; i < 64; ++i) for (int j = 0; j < 64; ++j)
-            for (int p = 0; p <= 4; ++p) {
-                Move m = make_move(Square(i), Square(j), p ? FLAG_PROMO + p - 1 : FLAG_QUIET);
-                int k = zero::policy_index(m);
-                if (k >= 0) {
-                    DOLUS_CHECK(k < zero::POLICY_NB && classes.insert(k).second);
-                    DOLUS_CHECK(zero::mirror_move(zero::mirror_move(m)) == m);
-                    DOLUS_CHECK(zero::policy_index(zero::mirror_move(m)) >= 0);
-                }
-            }
-        DOLUS_CHECK(classes.size() == zero::POLICY_GEOMETRY_NB);
-        for (int r : {0, 7}) for (int from = 0; from < 8; ++from)
-            for (int flag : {FLAG_KING_CASTLE, FLAG_QUEEN_CASTLE}) {
-                Move m = make_move(Square(r * 8 + from), Square(r * 8 + (flag == FLAG_KING_CASTLE ? 6 : 2)), flag);
-                DOLUS_CHECK(classes.insert(zero::policy_index(m)).second);
-            }
-        DOLUS_CHECK(classes.size() == zero::POLICY_NB);
-        return true;
-    }});
-
     t.push_back({"zero", "TAE 평가·탐색망 수치 미분 및 증분 캐시", zero_progress_tests});
     t.push_back({"zero", "규칙 증명 및 퍼즐 정책·데이터 파일", [](std::string& msg) {
         std::ostringstream out;
@@ -2183,27 +2160,27 @@ inline std::vector<TestCase> all_tests() {
             int sync() override{if(str().find(key)!=std::string::npos)stop=true;return 0;}
         };
         const int rc=std::system("rm -rf runs/.tae-test");(void)rc;
-        zero::ZeroConfig c;c.eval_hidden1=c.eval_hidden2=16;c.selfplay_steps=2;c.search_steps=2;c.correction_steps=2;c.search_batch=5;
+        zero::ZeroConfig c;c.eval_hidden1=c.eval_hidden2=16;c.buffer=13;c.epochs=2;c.search_steps=2;c.search_batch=5;
         c.puzzle_samples=24;c.validation_samples=12;c.pretrain_mate=1;c.games_per_gen=8;c.max_plies=300;c.batch=8;c.search_nodes=8;
         c.eval_minutes=0;c.keep_minutes=0;
         zero::ZeroRun r(".tae-test");DOLUS_CHECK_MSG(r.create(c,&msg),msg);
-        const auto search0=r.net->search.w;std::atomic<bool> stop{false};
-        StopAt sb(stop,"자가대국 단계 완료");std::ostream sink(&sb);
+        const auto eval0=r.net->w;const auto search0=r.net->search.w;std::atomic<bool> stop{false};
+        StopAt sb(stop,"수집 완료");std::ostream sink(&sb);
         DOLUS_CHECK_MSG(r.train(1,10,sink,&stop,&msg),msg);
-        DOLUS_CHECK(r.phase()==1&&r.optimizer_steps()==2&&r.net->search.w==search0);
+        DOLUS_CHECK(r.phase()==1&&r.optimizer_steps()==0&&r.net->search.w==search0&&r.net->w==eval0);
         zero::ZeroRun q(".tae-test");DOLUS_CHECK_MSG(q.open(&msg),msg);const auto eval=q.net->w;
-        stop=false;StopAt sb2(stop,"탐색망 단계 완료");std::ostream sink2(&sb2);
-        DOLUS_CHECK_MSG(q.train(1,20,sink2,&stop,&msg),msg);DOLUS_CHECK(q.phase()==2&&q.search_optimizer_steps()==2&&q.net->w==eval);
+        stop=false;StopAt sb2(stop,"평가망 학습 완료");std::ostream sink2(&sb2);
+        DOLUS_CHECK_MSG(q.train(1,20,sink2,&stop,&msg),msg);DOLUS_CHECK(q.phase()==2&&q.search_optimizer_steps()==0&&q.optimizer_steps()==4&&q.net->w!=eval&&q.net->search.w==search0);
+        zero::ZeroRun again(".tae-test");DOLUS_CHECK_MSG(again.open(&msg),msg);const auto fixed=again.net->w;
+        stop=false;StopAt sb3(stop,"사이클 완료");std::ostream sink3(&sb3);
+        DOLUS_CHECK_MSG(again.train(1,10,sink3,&stop,&msg),msg);
+        DOLUS_CHECK(again.phase()==0&&again.cycle()==1&&again.optimizer_steps()==4&&again.search_optimizer_steps()==2&&again.net->w==fixed);
         std::ifstream stats(q.dir()+"/search.csv");
         std::string line;
         std::getline(stats,line);
         std::getline(stats,line); DOLUS_CHECK(line.find("0,1,5,0,")==0);
         std::getline(stats,line); DOLUS_CHECK(line.find("0,2,4,1,")==0);
         DOLUS_CHECK(util::file_exists(q.dir()+"/search_validation.csv"));
-        zero::ZeroRun again(".tae-test");DOLUS_CHECK_MSG(again.open(&msg),msg);const auto search=again.net->search.w;
-        stop=false;StopAt sb3(stop,"사이클 완료");std::ostream sink3(&sb3);
-        DOLUS_CHECK_MSG(again.train(1,10,sink3,&stop,&msg),msg);
-        DOLUS_CHECK(again.phase()==0&&again.cycle()==1&&again.optimizer_steps()==4&&again.net->search.w==search&&again.net->w!=eval);
         DOLUS_CHECK(util::file_exists(again.best_path())&&util::file_exists(again.net_path())&&util::file_exists(again.dir()+"/puzzle.d4data"));
         const int rc2=std::system("rm -rf runs/.tae-test");(void)rc2;return true;
     }});

@@ -11,18 +11,16 @@ inline bool zero_progress_tests(std::string& msg) {
     NetConfig c;c.d=24;c.mlp=16;Net net(c);net.init(3);
     Position pos;StateInfo si;if(!pos.set(StartFEN,si))return false;
     Features f;extract(board_of(pos),f);const Features* ptr=&f;
-    std::vector<Move> legal;for(const auto& e:MoveList<LEGAL>(pos))legal.push_back(e.move);
     Pass p;float wdl[3],t[3],val;
     auto loss=[&](){
-        p.forward(net,&ptr,1,&val,nullptr,nullptr,wdl,t,&legal);
-        return .7*p.wdl_nll(0,0)+.4*p.policy_nll(0,0)+.3*double(t[0]-.75f)*(t[0]-.75f)+.2*val;
+        p.forward(net,&ptr,1,&val,nullptr,nullptr,wdl,t);
+        return .7*p.wdl_nll(0,0)+.3*double(t[0]-.75f)*(t[0]-.75f)+.2*val;
     };
     loss();float dw[3],dt[3]={.6f*(t[0]-.75f),0,0},dv=.2f;
     for(int k=0;k<3;++k)dw[k]=.7f*(wdl[k]-float(k==0));
-    std::vector<float> dp=p.policy_prob(0);for(size_t i=0;i<dp.size();++i)dp[i]=.4f*(dp[i]-float(i==0));
-    std::vector<float> g(net.w.size());p.backward(net,&ptr,&dv,g.data(),dw,dt,&dp);
+    std::vector<float> g(net.w.size());p.backward(net,&ptr,&dv,g.data(),dw,dt);
     const std::vector<float> keep=net.w;
-    for(auto range: {std::pair<size_t,size_t>{0,net.hiddenW},{net.hiddenW,net.wdlW},{net.wdlW,net.progressW},{net.progressW,net.policyW},{net.policyW,net.moveW},{net.moveW,net.w.size()}}){
+    for(auto range: {std::pair<size_t,size_t>{0,net.hiddenW},{net.hiddenW,net.wdlW},{net.wdlW,net.progressW},{net.progressW,net.w.size()}}){
         double norm=0;for(size_t i=range.first;i<range.second;++i)norm+=double(g[i])*g[i];norm=std::sqrt(norm);
         if(!check(norm>0,"평가망 미분 0"))return false;
         for(size_t i=range.first;i<range.second;++i)net.w[i]=float(keep[i]+.0005*g[i]/norm);
@@ -50,13 +48,11 @@ inline bool zero_progress_tests(std::string& msg) {
     FirstLayerCache cache;Pass cached,plain;
     auto compare=[&](){
         Features f;extract(board_of(pos),f);const Features* fp=&f;
-        std::vector<Move> l;for(const auto& e:MoveList<LEGAL>(pos))l.push_back(e.move);
         float a,b,w1[3],w2[3],t1[3],t2[3];
-        cached.forward(net,&fp,1,&a,nullptr,nullptr,w1,t1,&l,&cache);
-        plain.forward(net,&fp,1,&b,nullptr,nullptr,w2,t2,&l);
+        cached.forward(net,&fp,1,&a,nullptr,nullptr,w1,t1,&cache);
+        plain.forward(net,&fp,1,&b,nullptr,nullptr,w2,t2);
         if(!check(std::abs(a-b)<1e-6,"증분 누산 값"))return false;
         for(int k=0;k<3;++k)if(!check(std::abs(w1[k]-w2[k])<1e-6&&std::abs(t1[k]-t2[k])<1e-6,"증분 누산 WDL Progress"))return false;
-        for(size_t k=0;k<l.size();++k)if(!check(std::abs(cached.policy_prob(0)[k]-plain.policy_prob(0)[k])<1e-6,"증분 누산 Policy"))return false;
         return true;
     };
     for(const char* fen:{StartFEN,"r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1","7k/8/8/3pP3/8/8/8/K7 w - d6 0 1","7k/P7/8/8/8/8/8/K7 w - - 0 1"}){
