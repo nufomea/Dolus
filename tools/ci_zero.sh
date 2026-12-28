@@ -2,7 +2,7 @@
 # Dolus TAE — GitHub Actions 시간 기반 학습
 #
 # tae-net 릴리스: <run>-state.tar.gz (이어하기 상태·퍼즐·교차 학습 자료), <run>.d4 (최신 망),
-# <run>-best.d4 (평가 최고 망), <run>-log.csv/-eval.csv/-pretrain.csv/-wdl.csv/-validation.csv 및 평가/해석 결과.
+# <run>-best.d4 (평가 최고 망), <run>-log.csv/-eval.csv/-search.csv/-wdl.csv 및 평가/해석 결과.
 # 사용: ci_zero.sh prepare
 #       ci_zero.sh stage <run> <"k=v k=v"> <limit_sec> <puzzle_asset>
 #       ci_zero.sh resume <run> <limit_sec>  (상태가 없으면 실패; 새 실행을 만들지 않음)
@@ -49,12 +49,13 @@ fetch() {  # $1 실행 → runs/<run>. 상태가 없을 때만 1 (그 밖의 오
 publish() {
     local run=$1 k
     [[ -s "runs/$run/net.d4" && -s "runs/$run/best.d4" ]] || die "최신 또는 최고 망이 누락되었습니다"
+    printf '%s %s %s\n' "${GITHUB_SHA:-local}" "${GITHUB_RUN_ID:-local}" "${GITHUB_RUN_ATTEMPT:-1}" >> "runs/$run/revisions.log"
     # 퍼즐·교차 학습 자료·진행 시간·Adam/재생 버퍼 상태까지 통째로 보존한다.
     tar -czf "$WORK/$run-state.tar.gz" -C runs --exclude='nets/*' "$run"
     cp "runs/$run/net.d4" "$WORK/$run.d4"
     cp "runs/$run/best.d4" "$WORK/$run-best.d4"
     local files=("$WORK/$run-state.tar.gz" "$WORK/$run.d4" "$WORK/$run-best.d4")
-    for k in log eval search search_trace search_validation correction wdl validation; do
+    for k in log eval search search_trace search_validation wdl; do
         if [ -e "runs/$run/$k.csv" ]; then
             cp "runs/$run/$k.csv" "$WORK/$run-$k.csv"
             files+=("$WORK/$run-$k.csv")
@@ -66,7 +67,7 @@ publish() {
 
 case "${1:-}" in
 protocol)
-    echo 6
+    echo 7
     ;;
 prepare)
     gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "$DESC" --latest=false
@@ -78,7 +79,7 @@ stage)
     read -r -a kv <<< "$cfg"
     for opt in "${kv[@]}"; do
         case "$opt" in
-        puzzle_pretrain_minutes=*) die "TAE에는 별도 사전학습이 없습니다. selfplay_steps/search_steps/correction_steps를 지정하세요";;
+        puzzle_pretrain_minutes=*) die "TAE에는 별도 사전학습이 없습니다. buffer/epochs/search_steps를 지정하세요";;
         puzzle_import=*) die "외부 퍼즐은 workflow의 puzzle_asset 입력란에서 지정하세요";;
         esac
     done
