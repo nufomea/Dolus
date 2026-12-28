@@ -32,7 +32,7 @@ fetch() {  # $1 실행 → runs/<run>. 상태가 없을 때만 1 (그 밖의 오
     if ! grep -Fxq -- "$1-state.tar.gz" <<< "$names"; then
         # 상태가 없어도 일부 릴리스 자산이 남은 실행 이름은 새 실행에 재사용하지 않는다.
         local suffix
-        for suffix in .d4 -best.d4 -log.csv -eval.csv -search.csv -search_trace.csv -search_validation.csv -correction.csv -wdl.csv -validation.csv -stats.txt -stats.csv -vs3.txt; do
+        for suffix in .d4 -best.d4 -log.csv -eval.csv -search.csv -search_trace.csv -search_validation.csv -correction.csv -wdl.csv -validation.csv -stats.txt -stats.csv -vs3.txt -puct.txt; do
             if grep -Fxq -- "$1$suffix" <<< "$names"; then
                 die "상태 없는 기존 결과가 있습니다: $1 (새 이름을 사용하세요)"
             fi
@@ -49,7 +49,7 @@ fetch() {  # $1 실행 → runs/<run>. 상태가 없을 때만 1 (그 밖의 오
 publish() {
     local run=$1 k
     [[ -s "runs/$run/net.d4" && -s "runs/$run/best.d4" ]] || die "최신 또는 최고 망이 누락되었습니다"
-    printf '%s %s %s\n' "${GITHUB_SHA:-local}" "${GITHUB_RUN_ID:-local}" "${GITHUB_RUN_ATTEMPT:-1}" >> "runs/$run/revisions.log"
+    printf '%s %s %s\n' "$(git rev-parse HEAD 2>/dev/null || echo local)" "${GITHUB_RUN_ID:-local}" "${GITHUB_RUN_ATTEMPT:-1}" >> "runs/$run/revisions.log"
     # 퍼즐·교차 학습 자료·진행 시간·Adam/재생 버퍼 상태까지 통째로 보존한다.
     tar -czf "$WORK/$run-state.tar.gz" -C runs --exclude='nets/*' "$run"
     cp "runs/$run/net.d4" "$WORK/$run.d4"
@@ -67,7 +67,7 @@ publish() {
 
 case "${1:-}" in
 protocol)
-    echo 7
+    echo 8
     ;;
 prepare)
     gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "$DESC" --latest=false
@@ -77,8 +77,10 @@ stage)
     run=$2 cfg=$3 limit=$4 puzzle_asset=$5
     check_run "$run"; check_limit "$limit"; check_puzzle_asset "$puzzle_asset"
     read -r -a kv <<< "$cfg"
+    puzzles=0
     for opt in "${kv[@]}"; do
         case "$opt" in
+        puzzles=*) puzzles=${opt#*=};;
         puzzle_pretrain_minutes=*) die "TAE에는 별도 사전학습이 없습니다. buffer/epochs/search_steps를 지정하세요";;
         puzzle_import=*) die "외부 퍼즐은 workflow의 puzzle_asset 입력란에서 지정하세요";;
         esac
@@ -90,6 +92,7 @@ stage)
     else
         [[ ! -e "runs/$run" ]] || die "작업 디렉터리에 같은 실행이 이미 있습니다: $run"
         if [[ -n "$puzzle_asset" ]]; then
+            [[ "$puzzles" =~ ^(1|true|on)$ ]] || die "외부 퍼즐에는 puzzles=1 설정이 필요합니다"
             # 전용 릴리스에서만 내려받고 원본을 상태와 함께 보존한다. 데이터 생성이 중간에
             # 멈추더라도 이후 작업에서는 같은 TSV를 사용하며 릴리스에 다시 접근하지 않는다.
             gh release download zero-data -p "$puzzle_asset" -O "$WORK/puzzles.tsv" || die "퍼즐 자산 내려받기 실패: $puzzle_asset"
@@ -115,13 +118,12 @@ report)
     [[ $# -eq 5 ]] || die "report <run> <nnue> <판수> <ms>"
     run=$2 nnue=$3 games=$4 ms=$5
     check_run "$run"
-    [[ "$nnue" =~ ^[A-Za-z0-9_.-]+\.nnue$ && "$games" =~ ^[1-9][0-9]*$ && "$ms" =~ ^[1-9][0-9]*$ ]] || die "입력 오류"
+    [[ ( -z "$nnue" || "$nnue" =~ ^[A-Za-z0-9_.-]+\.nnue$ ) && "$games" =~ ^[1-9][0-9]*$ && "$ms" =~ ^[1-9][0-9]*$ ]] || die "입력 오류"
     fetch "$run" || die "실행이 없습니다: $run"
     [[ -s "runs/$run/best.d4" ]] || die "최고 망이 누락되었습니다"
-    gh release download latest-net -p "$nnue" -O "$WORK/net.nnue"
     net="runs/$run/best.d4"
-    ./dolus3 zero stats "$net" 100 "$WORK/$run-stats.csv" | tee "$WORK/$run-stats.txt"
-    echo "평가 기준: $run-best.d4 (최신 망은 $run.d4 로 별도 보존)" | tee "$WORK/$run-vs3.txt"
+    report="$WORK/$run-puct.txt"
+    echo "기준망 $run-best.d4, 최신 망 $run.d4" | tee "$report"
     config=$(./dolus3 zero config "$run")
     budget=""
     for field in nodes depth time_ms; do
@@ -132,12 +134,18 @@ report)
         fi
     done
     [[ -n "$budget" ]] || die "탐색 한도가 없습니다"
-    echo "Dolus TAE: 수당 제한 $budget (같은 평가망 PUCT 비교 포함)" | tee -a "$WORK/$run-vs3.txt"
+    echo "Dolus TAE: 수당 제한 $budget (같은 평가망 PUCT 비교 포함)" | tee -a "$report"
     ./dolus3 zero match "zero:$net$budget" "zero:$net$budget@p" games "$games" conc "$THREADS" \
-        | grep '^결과' | sed "s/^/TAE 대 동일 평가망 PUCT $budget /" | tee -a "$WORK/$run-vs3.txt"
+        | grep '^결과' | sed "s/^/TAE 대 동일 평가망 PUCT $budget /" | tee -a "$report"
     latest="runs/$run/net.d4"
     ./dolus3 zero match "zero:$latest$budget" "zero:$latest$budget@p" games "$games" conc "$THREADS" \
-        | grep '^결과' | sed "s/^/최신 TAE 대 동일 평가망 PUCT $budget /" | tee -a "$WORK/$run-vs3.txt"
+        | grep '^결과' | sed "s/^/최신 TAE 대 동일 평가망 PUCT $budget /" | tee -a "$report"
+    gh release upload "$TAG" "$report" --clobber
+    { echo "### $run 동일 평가망 PUCT 비교"; cat "$report"; } | summary
+    [[ -n "$nnue" ]] || exit 0
+    gh release download latest-net -p "$nnue" -O "$WORK/net.nnue"
+    ./dolus3 zero stats "$net" 100 "$WORK/$run-stats.csv" | tee "$WORK/$run-stats.txt"
+    cp "$report" "$WORK/$run-vs3.txt"
     for lim in d1 d2 d3 d4; do
         ./dolus3 zero match "zero:$net$budget" "nnue:$WORK/net.nnue@$lim" games "$games" conc "$THREADS" \
             | grep '^결과' | sed "s/^/Dolus 3 ($nnue) @$lim 상대 /" | tee -a "$WORK/$run-vs3.txt"
