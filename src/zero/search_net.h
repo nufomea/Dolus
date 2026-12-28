@@ -70,6 +70,7 @@ struct SearchChoice {
     std::vector<SearchInput> input;
     std::vector<core::Move> moves;
     std::vector<float> prob;
+    bool mate = false, supervised = false;
     size_t chosen=0;
     int depth=0;
 };

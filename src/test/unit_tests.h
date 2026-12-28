@@ -2152,6 +2152,30 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"zero", "TAE 롤아웃·누적 표집·퍼즐 중단", [](std::string& msg) {
+        util::Rng rng(7);
+        std::vector<zero::MoveScore> moves(3);
+        moves[1].wdl = {.6f,.3f,.1f};
+        moves[2].wdl = {.1f,.3f,.6f};
+        for (int i=0; i<64; ++i) DOLUS_CHECK(zero::rollout_pick(moves,rng)==1);
+        moves[2].proof = zero::ProofStatus::WIN;
+        DOLUS_CHECK(zero::rollout_pick(moves,rng)==2);
+        moves[2].proof = zero::ProofStatus::UNKNOWN;
+        moves[1].wdl = moves[2].wdl;
+        int seen = 0, puzzles = 0;
+        for (int i=0; i<100; ++i) {
+            seen |= 1 << zero::rollout_pick(moves,rng);
+            puzzles += zero::puzzle_slot(i);
+        }
+        DOLUS_CHECK(seen == 7 && puzzles == 10);
+        zero::PuzzleGuard g;
+        for (int x : {8,7,7,8,7,6}) g.observe(x);
+        DOLUS_CHECK(!g.stopped());
+        g.observe(7); g.observe(9);
+        DOLUS_CHECK(g.stopped());
+        return true;
+    }});
+
     t.push_back({"zero", "TAE 교차 학습 각 단계 저장·고정·재개", [](std::string& msg) {
         struct StopAt : std::stringbuf {
             std::atomic<bool>& stop; std::string key;
@@ -2159,7 +2183,7 @@ inline std::vector<TestCase> all_tests() {
             int sync() override{if(str().find(key)!=std::string::npos)stop=true;return 0;}
         };
         const int rc=std::system("rm -rf runs/.tae-test");(void)rc;
-        zero::ZeroConfig c;c.eval_hidden1=c.eval_hidden2=16;c.selfplay_steps=2;c.search_steps=2;c.correction_steps=2;c.search_batch=2;
+        zero::ZeroConfig c;c.eval_hidden1=c.eval_hidden2=16;c.selfplay_steps=2;c.search_steps=2;c.correction_steps=2;c.search_batch=5;
         c.puzzle_samples=24;c.validation_samples=12;c.pretrain_mate=1;c.games_per_gen=8;c.max_plies=300;c.batch=8;c.search_nodes=8;
         c.eval_minutes=0;c.keep_minutes=0;
         zero::ZeroRun r(".tae-test");DOLUS_CHECK_MSG(r.create(c,&msg),msg);
@@ -2170,6 +2194,12 @@ inline std::vector<TestCase> all_tests() {
         zero::ZeroRun q(".tae-test");DOLUS_CHECK_MSG(q.open(&msg),msg);const auto eval=q.net->w;
         stop=false;StopAt sb2(stop,"탐색망 단계 완료");std::ostream sink2(&sb2);
         DOLUS_CHECK_MSG(q.train(1,20,sink2,&stop,&msg),msg);DOLUS_CHECK(q.phase()==2&&q.search_optimizer_steps()==2&&q.net->w==eval);
+        std::ifstream stats(q.dir()+"/search.csv");
+        std::string line;
+        std::getline(stats,line);
+        std::getline(stats,line); DOLUS_CHECK(line.find("0,1,5,0,")==0);
+        std::getline(stats,line); DOLUS_CHECK(line.find("0,2,4,1,")==0);
+        DOLUS_CHECK(util::file_exists(q.dir()+"/search_validation.csv"));
         zero::ZeroRun again(".tae-test");DOLUS_CHECK_MSG(again.open(&msg),msg);const auto search=again.net->search.w;
         stop=false;StopAt sb3(stop,"사이클 완료");std::ostream sink3(&sb3);
         DOLUS_CHECK_MSG(again.train(1,10,sink3,&stop,&msg),msg);

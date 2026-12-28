@@ -224,6 +224,10 @@ public:
             LeafValue value;
             if(!simulate(root,pos,tokenScale,0,value)) break;
         }
+        // 모든 방문의 반수별 관점 반전 결과를 집계한다. 증명은 표본 평균에 우선한다.
+        proof_ = root.proof;
+        backed_ = proof_ != ProofStatus::UNKNOWN ? proven_value(proof_, root.distance)
+                  : root.visits ? root.sum.mean(root.visits) : root.estimate;
         root_estimate_=root.estimate;root_=nullptr; trace_=nullptr; learning_rng_=nullptr; stop_={};
         if(root.terminal) return ms_;
         ms_.reserve(root.edges.size());
@@ -271,6 +275,8 @@ public:
             if (prob_[i] > 0 && (r -= prob_[i]) < 0) return int(i);
         return last;
     }
+    ProofStatus proof() const { return proof_; }
+    const mcts_detail::Value& backed() const { return backed_; }
     const mcts_detail::Value& root_estimate() const {return root_estimate_;}
     int nodes() const {return nodes_;}
     int max_depth() const {return max_depth_;}
@@ -328,6 +334,25 @@ private:
             auto v=e.child->estimate.parent();e.backup(v);n.sum.add(v);++n.visits;
         }
         mcts_detail::update_proof(n);
+        if (trace_ && !depth && n.proof == ProofStatus::WIN) {
+            SearchChoice c;
+            Node start;
+            start.estimate = n.estimate;
+            double total = 0;
+            for (const auto& e : n.edges) {
+                Edge unvisited;
+                unvisited.move = e.move;
+                unvisited.prior = e.prior;
+                c.moves.push_back(e.move);
+                c.input.push_back(inputs(start, unvisited, 0, start.estimate, -1));
+                c.prob.push_back(2 * (cfg_.cpuct * e.prior + net_->search.forward(c.input.back())));
+            }
+            const float mx = *std::max_element(c.prob.begin(), c.prob.end());
+            for (float& x : c.prob) total += (x = std::exp(x - mx));
+            for (float& x : c.prob) x /= total;
+            c.supervised = true;
+            trace_->push_back(std::move(c));
+        }
         return n.proof!=ProofStatus::UNKNOWN?mcts_detail::proven_value(n.proof,n.distance):n.estimate;
     }
     static float progress(const LeafValue& v){return float(v.pt[0]+v.pt[1]+v.pt[2]);}
@@ -393,13 +418,17 @@ private:
             if(e.child->exhausted&&!limited())return simulate(n,pos,tokenScale,depth,result);
             return false;
         }
-        if(trace_&&!choice.prob.empty())trace_->push_back(std::move(choice));
+        if (trace_ && !choice.prob.empty()) {
+            choice.mate = e.proof() == ProofStatus::WIN;
+            trace_->push_back(std::move(choice));
+        }
         const LeafValue here=leaf.parent();e.backup(here);n.sum.add(here);++n.visits;
         update_proof(n);
         result=n.proof!=ProofStatus::UNKNOWN?proven_value(n.proof,n.distance):here;return true;
     }
 
-    mcts_detail::Value root_estimate_;
+    ProofStatus proof_ = ProofStatus::UNKNOWN;
+    mcts_detail::Value root_estimate_, backed_;
     int nodes_=0,max_depth_=0;
     util::Stopwatch timer_;
     Node* root_=nullptr;

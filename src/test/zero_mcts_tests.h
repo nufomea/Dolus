@@ -114,6 +114,11 @@ inline bool zero_mcts_tests(std::string& msg) {
     if (!check(mate >= 0 && a.scores()[size_t(mate)].proof == ProofStatus::WIN && a.scores()[size_t(mate)].exact,
                "직접 메이트 사전 확정")) return false;
     const Move m = a.scores()[size_t(mate)].move;
+    std::vector<SearchChoice> trace;
+    a.evaluate(pos, nullptr, {}, &rng, &trace);
+    if (!check(a.proof() == ProofStatus::WIN && a.backed().p[0] == 1 && trace.size() == 1
+               && trace.front().supervised && trace.front().moves.size() == a.scores().size(),
+               "즉시 메이트 학습 신호 및 루트 증명 우선")) return false;
     StateInfo after;
     pos.do_move(m, after);
     float score = 0;

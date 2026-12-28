@@ -1,6 +1,6 @@
 // ======================================================================
 // Dolus TAE — src/zero/trainer.h
-// 책임: 평가 자기대국 → 고정 평가망의 탐색 퍼즐 학습 → 고정 탐색망의 평가 교정.
+// 책임: 깊이 1 롤아웃 → 고정 평가망의 혼합 탐색 학습 → 탐색 자기대국.
 // 단계 길이·스케줄은 optimizer step, 실행 종료·저장은 벽시계 시간으로 관리한다.
 // 규칙 증명과 실제 종국만 목표로 사용하며 두 optimizer와 현재 단계·데이터를 저장한다.
 // ======================================================================
@@ -203,12 +203,37 @@ inline bool read_policy(util::BinReader& r, const train::PackedSample& s, Policy
     return r.ok() && valid_policy(s, target);
 }
 
+// 수를 두는 쪽 기준. 확정 승리, 승률 우세 후보, 나머지 합법수 순으로 균등 추출한다.
+inline int rollout_pick(const std::vector<MoveScore>& moves, util::Rng& rng) {
+    std::vector<int> pool;
+    int best = -1;
+    for (size_t i = 0; i < moves.size(); ++i) {
+        const auto& m = moves[i];
+        int rank = m.proof == ProofStatus::WIN ? 2 : int(m.wdl[0] > m.wdl[2]);
+        if (rank > best) { pool.clear(); best = rank; }
+        if (rank == best) pool.push_back(int(i));
+    }
+    return pool.empty() ? -1 : pool[rng.uniform(pool.size())];
+}
+
+struct PuzzleGuard {
+    int best = -1, declines = 0;
+    bool stopped() const { return declines >= 3; }
+    void observe(int hits) {
+        if (stopped()) return;
+        declines = hits < best ? declines + 1 : 0;
+        best = std::max(best, hits);
+    }
+};
+
+inline bool puzzle_slot(uint64_t index) { return index % 10 == 9; }
+
 struct GameStats {
     int plies = 0, result = 0;  // result: 백 기준
     bool mate = false, from_random = false, completed = false, capped = false;
 };
 inline GameStats play_selfplay_game(Agent& agent, const ZeroConfig& c, uint64_t seed, std::vector<ZeroSample>& out,
-                                     int material_start = -1, const std::function<bool()>& stop = {}, bool retain_unlabelled = false) {
+                                     int material_start = -1, const std::function<bool()>& stop = {}, bool retain_unlabelled = false, bool rollout = false) {
     util::Rng rng(seed);
     std::deque<StateInfo> st;
     Position pos;
@@ -222,11 +247,11 @@ inline GameStats play_selfplay_game(Agent& agent, const ZeroConfig& c, uint64_t 
         train::PackedSample s = train::pack(pos);
         s.trap = pos.state()->repetition != 0;
         s.ply = uint16_t(gs.plies);
-        const int i = agent.choose(pos, &rng, c.temp, nullptr, stop);
+        const int i = rollout ? rollout_pick(agent.evaluate(pos, nullptr, stop), rng) : agent.choose(pos, &rng, c.temp, nullptr, stop);
         if (i < 0 || (stop && stop())) { out.resize(first); return gs; }
-        PolicyTarget target = agent.policy_target();
+        PolicyTarget target = rollout ? PolicyTarget{} : agent.policy_target();
         target.erase(std::remove_if(target.begin(), target.end(), [](const auto& p) { return p.second == 0; }), target.end());
-        if (target.empty() || !valid_policy(s, target)) { out.resize(first); return gs; }
+        if ((!rollout && target.empty()) || !valid_policy(s, target)) { out.resize(first); return gs; }
         out.push_back({s, std::move(target)});
         const Move move = agent.scores()[size_t(i)].move;
         st.emplace_back();
@@ -553,7 +578,7 @@ public:
         if (!net) return false;
         char magic[4] = {};
         r.bytes(magic, 4);
-        if (std::memcmp(magic, "ZRUN", 4) || r.u32() != 3) { *err = "이전 학습 상태 형식입니다"; return false; }
+        if (std::memcmp(magic, "ZRUN", 4) || r.u32() != 4) { *err = "이전 학습 상태 형식입니다"; return false; }
         NetConfig nc;
         if (!cfg.valid(err) || !cfg.net_config(nc) || !(net->cfg == nc)) { *err = "설정과 저장된 망의 구조가 일치하지 않습니다"; return false; }
         gen=int(r.u32()); phase_=int(r.u32()); cycle_=r.u64(); phase_steps_=r.u64();
@@ -563,12 +588,12 @@ public:
         self_seconds_ = double(r.u64()) / 1000000;
         last_eval_self_ = double(r.u64()) / 1000000;
         last_keep_ = double(r.u64()) / 1000000;
-        best_score_ = int(r.u32()) - 1; best_gen_ = int(r.u32());
+        has_best_ = r.u32() != 0; best_gen_ = int(r.u32());
         adam_.reset(net->w.size()); adam_.t = r.u64();
         r.f32_array(adam_.m.data(), adam_.m.size()); r.f32_array(adam_.v.data(), adam_.v.size());
         search_adam_.reset(net->search.w.size()); search_adam_.t=r.u64(); r.f32_array(search_adam_.m.data(),search_adam_.m.size());r.f32_array(search_adam_.v.data(),search_adam_.v.size());
         const uint64_t n = r.u64();
-        if (!r.ok() || phase_ < 0 || phase_ > 2 || gen < 0 || best_score_ < -1 || best_score_ > 2 * cfg.eval_games
+        if (!r.ok() || phase_ < 0 || phase_ > 2 || gen < 0
             || n > r.remaining() / (train::PackedSample::BYTES + 2) || (pending_steps_ && n == 0)) {
             *err = "state.bin 이 잘렸거나 상태 값이 잘못되었습니다"; return false;
         }
@@ -583,21 +608,25 @@ public:
             for (int j = 0; pieces_ok && j < count; ++j)
                 pieces_ok = int(type_of(s.piece_at_index(j))) >= int(PAWN) && int(type_of(s.piece_at_index(j))) <= int(KING);
             if (!r.ok() || !pieces_ok || s.ep_file > 7 || !known_progress(s) || s.plies_to_end == 0
-                || !read_policy(r, s, row.policy) || row.policy.empty()) { *err = "재생 버퍼 정답 오류"; return false; }
+                || !read_policy(r, s, row.policy)) { *err = "재생 버퍼 정답 오류"; return false; }
             buf_.push_back(std::move(row));
         }
-        const uint64_t corrections=r.u64();
-        if(corrections>uint64_t(cfg.buffer)||corrections>r.remaining()/(train::PackedSample::BYTES+2)){*err="교정 자료 수 오류";return false;}
-        corrected_.clear();
-        for(uint64_t i=0;i<corrections;++i){
-            uint8_t b[train::PackedSample::BYTES];r.bytes(b,sizeof(b));ZeroSample x;x.sample.read(b);
-            if(!r.ok()||!known_result(x.sample)||!read_policy(r,x.sample,x.policy)||x.policy.empty()){*err="교정 자료 오류";return false;}
-            corrected_.push_back(std::move(x));
+        guard_.best = int(r.u32()) - 1;
+        guard_.declines = int(r.u32());
+        validated_ = r.u64();
+        slots_ = r.u64();
+        gate_pending_ = r.u32() != 0;
+        gate_.w = int(r.u32()); gate_.d = int(r.u32()); gate_.l = int(r.u32());
+        if (guard_.best < -1 || guard_.best > cfg.validation_samples || guard_.declines < 0 || guard_.declines > 3
+            || validated_ > search_adam_.t || (phase_ == 1 && buf_.empty())
+            || (gate_pending_ && (phase_ != 2 || phase_steps_ != uint64_t(cfg.correction_steps)))
+            || gate_.w < 0 || gate_.d < 0 || gate_.l < 0 || uint64_t(gate_.w)+gate_.d+gate_.l > uint64_t(cfg.eval_games)
+            || net->search.steps != search_adam_.t
+            || phase_steps_ > uint64_t(phase_==0 ? cfg.selfplay_steps : phase_==1 ? cfg.search_steps : cfg.correction_steps)) {
+            *err = "교차 학습 상태 오류"; return false;
         }
-        if(net->search.steps!=search_adam_.t||phase_steps_>uint64_t(phase_==0?cfg.selfplay_steps:phase_==1?cfg.search_steps:cfg.correction_steps)
-           ||(phase_==2&&corrected_.empty())){*err="교차 학습 상태 오류";return false;}
         if (!r.ok() || r.remaining()) { *err = "재생 버퍼 길이 오류"; return false; }
-        if (best_score_ >= 0) {
+        if (has_best_) {
             auto best = Net::load(best_path(), err);
             if (!best || !(best->cfg == net->cfg)) { *err = "최고 망 파일이 누락되었거나 구조가 다릅니다"; return false; }
         }
@@ -606,14 +635,14 @@ public:
     bool save(std::string* err) const {
         util::BinWriter b;
         net->write(b);
-        b.bytes("ZRUN", 4); b.u32(3);
+        b.bytes("ZRUN", 4); b.u32(4);
         b.u32(uint32_t(gen)); b.u32(uint32_t(phase_)); b.u64(cycle_); b.u64(phase_steps_);
         b.u64(games_); b.u64(samples_); b.u64(capped_); b.u64(pending_steps_);
         auto time = [&](double t) { b.u64(uint64_t(std::max(0.0, t) * 1000000)); };
         time(seconds_); time(opt_seconds_);
         time(search_seconds_);
         time(self_seconds_); time(last_eval_self_); time(last_keep_);
-        b.u32(uint32_t(best_score_ + 1)); b.u32(uint32_t(best_gen_));
+        b.u32(uint32_t(has_best_)); b.u32(uint32_t(best_gen_));
         b.u64(adam_.t); b.f32_array(adam_.m.data(), adam_.m.size()); b.f32_array(adam_.v.data(), adam_.v.size());
         b.u64(search_adam_.t);b.f32_array(search_adam_.m.data(),search_adam_.m.size());b.f32_array(search_adam_.v.data(),search_adam_.v.size());
         b.u64(buf_.size());
@@ -621,11 +650,12 @@ public:
             uint8_t o[train::PackedSample::BYTES]; row.sample.write(o); b.bytes(o, sizeof(o));
             write_policy(b, row.policy);
         }
-        b.u64(corrected_.size());
-        for(const auto& row:corrected_){uint8_t o[train::PackedSample::BYTES];row.sample.write(o);b.bytes(o,sizeof(o));write_policy(b,row.policy);}
+        b.u32(guard_.best + 1); b.u32(guard_.declines);
+        b.u64(validated_); b.u64(slots_);
+        b.u32(gate_pending_); b.u32(gate_.w); b.u32(gate_.d); b.u32(gate_.l);
         b.u32(util::crc32(b.data()));
         // 평가 전에는 별도 파일로 현재 망을 제공하지만 최고로 검증되었다고 표시하지 않는다.
-        if ((best_score_ < 0 && !net->save(best_path())) || !net->save(net_path()) || !util::atomic_save(dir_ + "/state.bin", b.data(), false)) {
+        if ((!has_best_ && !net->save(best_path())) || !net->save(net_path()) || !util::atomic_save(dir_ + "/state.bin", b.data(), false)) {
             if (err) *err = "저장 실패: " + dir_;
             return false;
         }
@@ -654,47 +684,47 @@ public:
         std::vector<ZeroSample> train_rows,val_rows;
         while (!expired()) {
             if(phase_==1) {
-                if(train_rows.empty()&&!load_puzzles(threads,expired,train_rows,val_rows,err)){
+                if (!guard_.stopped() && train_rows.empty() && !load_puzzles(threads,expired,train_rows,val_rows,err)) {
                     if (expired()) return checkpoint(true);
                     return false;
                 }
-                if(phase_steps_==0&&corrected_.empty()) out<<"TAE 사이클 "<<cycle_<<" 탐색망 퍼즐 학습: 평가망 고정, 정답 "<<train_rows.size()<<"개\n"<<std::flush;
-                if(phase_steps_<uint64_t(cfg.search_steps)){
+                // 학습과 검증 사이에 중단되면 같은 가중치로 검증부터 재개한다.
+                const bool finished = phase_steps_ == uint64_t(cfg.search_steps);
+                if (!guard_.stopped() && (guard_.best < 0 || validated_ != search_adam_.t) && (finished || phase_steps_ % 50 == 0)) {
+                    if (!validate_search(val_rows,expired,out,err)) return expired() ? checkpoint(true) : false;
+                    validated_ = search_adam_.t;
+                    if (!checkpoint(true)) return false;
+                }
+                if (finished) {
+                    phase_ = 2; phase_steps_ = 0;
+                    out << "TAE 탐색망 단계 완료: 탐색 자기대국 시작\n" << std::flush;
+                    if (!checkpoint(true)) return false;
+                } else {
                     util::Stopwatch sw;
-                    if(!train_search(train_rows,threads,expired,out,err)){
-                        if (expired()) return checkpoint(true);
-                        return false;
-                    }
-                    ++phase_steps_;search_seconds_+=double(sw.elapsed_us())/1000000;
-                    if(!checkpoint(false))return false;
-                }
-                if(phase_steps_>=uint64_t(cfg.search_steps)){
-                    if(corrected_.empty()){*err="검색망 학습 중 증명된 교정 자료를 얻지 못했습니다";return false;}
-                    if(!expired())validate_search(val_rows,expired,out);
-                    phase_=2;phase_steps_=0;
-                    out<<"TAE 탐색망 단계 완료: 교정 자료 "<<corrected_.size()<<"개\n"<<std::flush;
-                    if(!checkpoint(true))return false;
+                    if (!train_search(train_rows,threads,expired,out,err)) return expired() ? checkpoint(true) : false;
+                    ++phase_steps_;
+                    search_seconds_ += double(sw.elapsed_us()) / 1000000;
+                    if (!checkpoint(false)) return false;
                 }
                 continue;
             }
-            if(phase_==2){
-                if(!step(corrected_,threads,decay,grad,err))return false;
-                ++phase_steps_;
-                if(phase_steps_%100==0||phase_steps_==uint64_t(cfg.correction_steps))log_eval_step("correction",out);
-                if(phase_steps_>=uint64_t(cfg.correction_steps)){
-                    // 검증은 학습 자료에 쓰지 않는다. 다음 사이클에는 이전 교정 버퍼를 쓰지 않는다.
-                    if (train_rows.empty() && !expired() && !load_puzzles(threads,expired,train_rows,val_rows,err) && !expired()) return false;
-                    if(!val_rows.empty()&&!expired())validation(val_rows,"correction",out,expired);
-                    ++cycle_;phase_=0;phase_steps_=0;corrected_.clear();pending_steps_=0;
-                    out<<"TAE 교차 학습 사이클 완료: "<<cycle_<<"\n"<<std::flush;
-                    if(!checkpoint(true))return false;
+            const bool rollout = phase_ == 0;
+            const uint64_t goal = rollout ? cfg.selfplay_steps : cfg.correction_steps;
+            if (phase_steps_ >= goal) {
+                if (!rollout && (gate_pending_ || (cfg.eval_minutes > 0 &&
+                    (!has_best_ || self_seconds_ - last_eval_self_ >= 60 * cfg.eval_minutes)))) {
+                    if (!evaluate(threads,out,expired,err)) return false;
+                    if (gate_pending_) return checkpoint(true);
+                    last_eval_self_ = self_seconds_;
                 }
-                if(!checkpoint(false))return false;
-                continue;
-            }
-            if(phase_steps_>=uint64_t(cfg.selfplay_steps)){
-                phase_=1;phase_steps_=0;pending_steps_=0;
-                out<<"TAE 자가대국 단계 완료: 탐색망 학습으로 전환\n"<<std::flush;
+                phase_steps_ = pending_steps_ = 0;
+                if (rollout) {
+                    phase_ = 1;
+                    out << "TAE 자가대국 단계 완료: 탐색망 학습으로 전환\n" << std::flush;
+                } else {
+                    ++cycle_; phase_ = 0;
+                    out << "TAE 교차 학습 사이클 완료: " << cycle_ << "\n" << std::flush;
+                }
                 if (!checkpoint(true)) return false;
                 continue;
             }
@@ -706,10 +736,12 @@ public:
                 std::atomic<int> next{0};
                 const std::shared_ptr<const Net> snap = net;
                 auto play = [&]() {
-                    Agent a(snap, cfg.search_config());
+                    auto sc = cfg.search_config();
+                    if (rollout) { sc.depth = 1; sc.nodes = sc.time_ms = 0; sc.learned = false; }
+                    Agent a(snap, sc);
                     for (int i; !expired() && (i = next++) < cfg.games_per_gen;)
                         stats[size_t(i)] = play_selfplay_game(a, cfg, (cfg.seed * 1000003 + uint64_t(gen)) * 1000003 + uint64_t(i),
-                                                            got[size_t(i)], int((games_ + uint64_t(i)) % 5 < 3), expired);
+                                                            got[size_t(i)], int((games_ + uint64_t(i)) % 5 < 3), expired, false, rollout);
                 };
                 run_threads(threads, play);
                 int w = 0, d = 0, l = 0, capped = 0, n = 0, material = 0;
@@ -738,7 +770,7 @@ public:
                     << ", 정답 " << fresh << ", 남은 학습 " << pending_steps_ << " step\n" << std::flush;
             }
             double ce = 0, mse = 0, pe = 0; uint64_t known = 0, distance = 0, policy = 0, correct = 0, steps = 0;
-            while (pending_steps_ && !expired() && phase_steps_<uint64_t(cfg.selfplay_steps)) {
+            while (pending_steps_ && !expired() && phase_steps_ < goal) {
                 if (!step(buf_, threads, decay, grad, err)) return false;
                 --pending_steps_; ++steps; ++phase_steps_;
                 ce += gw_.wdl_loss * gw_.known; mse += gw_.progress_loss * gw_.distance_known;
@@ -754,12 +786,6 @@ public:
                 append("wdl.csv", "gen,optimizer_step,optimizer_sec,known_wdl,known_progress,wdl_ce,progress_mse,wdl_accuracy,next_lr,known_policy,policy_ce", row.str());
             }
             self_seconds_+=double(selfClock.elapsed_us())/1000000;
-            if (!expired() && (!pending_steps_||phase_steps_>=uint64_t(cfg.selfplay_steps)) && steps && cfg.eval_minutes > 0 &&
-                (best_score_ < 0 || self_seconds_ - last_eval_self_ >= 60 * cfg.eval_minutes)) {
-                if (!evaluate(threads, out, expired, err)) return false;
-                if (!expired()) last_eval_self_ = self_seconds_;
-                if (!checkpoint(true)) return false;
-            }
             if (!expired() && cfg.keep_minutes > 0 && self_seconds_ - last_keep_ >= 60 * cfg.keep_minutes) {
                 char f[80];
                 std::snprintf(f, sizeof(f), "/nets/step_%012llu.d4", static_cast<unsigned long long>(adam_.t));
@@ -772,16 +798,16 @@ public:
     }
 
     void status(std::ostream& out) const {
-        static const char* names[]={"selfplay","search_puzzle","correction"};
+        static const char* names[]={"rollout","mixed_search","search_selfplay"};
         const int goal=phase_==0?cfg.selfplay_steps:phase_==1?cfg.search_steps:cfg.correction_steps;
         out<<dir_<<": TAE 사이클 "<<cycle_<<", 단계 "<<names[phase_]<<" "<<phase_steps_<<"/"<<goal
            <<", 세대 "<<gen<<", 게임 "<<games_<<" (미확정 "<<capped_<<"), 포지션 "<<samples_<<", 버퍼 "<<buf_.size()
            <<", 학습 시간 "<<std::fixed<<std::setprecision(2)<<seconds_/3600<<"시간\n"
            <<"  평가망 "<<net->cfg.d<<"→"<<net->cfg.mlp<<" ("<<net->w.size()<<"개), 탐색망 32→8 ("<<net->search.w.size()<<"개)\n"
            <<"  노드 "<<cfg.search_nodes<<", 깊이 "<<cfg.search_depth<<", 시간 ms "<<cfg.search_time_ms<<", T "<<cfg.temp<<"\n"
-           <<"  평가 optimizer step "<<adam_.t<<", 탐색 optimizer step "<<search_adam_.t<<", 교정 자료 "<<corrected_.size()
+           <<"  평가 optimizer step "<<adam_.t<<", 탐색 optimizer step "<<search_adam_.t<<", 퍼즐 중단 "<<guard_.stopped()
            <<", 다음 lr "<<std::setprecision(8)<<zero_lr(cfg,adam_.t)<<", 남은 재생 step "<<pending_steps_<<"\n  최고: ";
-        if (best_score_ >= 0) out << "세대 " << best_gen_ << ", 고정 HCE@d1 점수율 " << std::setprecision(2) << 50.0 * best_score_ / cfg.eval_games << '%';
+        if (has_best_) out << "세대 " << best_gen_ << " (SPRT 기준망)";
         else out << "미평가 (최신 망 사본)";
         out << "\n";
     }
@@ -820,11 +846,6 @@ private:
         opt_seconds_ += std::max(1e-6, double(sw.elapsed_us()) / 1000000);
         return true;
     }
-    void log_eval_step(const char* phase,std::ostream& out) const {
-        std::ostringstream row;row<<cycle_<<','<<phase<<','<<phase_steps_<<','<<adam_.t<<','<<gw_.wdl_loss<<','<<gw_.progress_loss<<','<<gw_.policy_loss<<','<<zero_lr(cfg,adam_.t);
-        append("correction.csv","cycle,phase,phase_step,eval_step,wdl_ce,progress_mse,policy_ce,next_lr",row.str());
-        out<<"  "<<phase<<" step "<<phase_steps_<<", WDL CE "<<gw_.wdl_loss<<", Progress MSE "<<gw_.progress_loss<<", Policy CE "<<gw_.policy_loss<<"\n"<<std::flush;
-    }
     bool load_puzzles(int threads,const std::function<bool()>& stop,std::vector<ZeroSample>& rows,std::vector<ZeroSample>& val,std::string* err) {
         const auto kind=PretrainKind::PUZZLE;PretrainData data;
         const std::string path=dir_+"/puzzle.d4data";const uint64_t seed=cfg.seed^0xD04A1002ULL;
@@ -842,64 +863,69 @@ private:
     static bool best_move(const ZeroSample& row,Move m){return std::any_of(row.policy.begin(),row.policy.end(),[&](const auto& x){return x.first==m;});}
     static Move chosen_move(Agent& a){int i=a.pick();return i<0?MOVE_NONE:a.scores()[size_t(i)].move;}
     bool train_search(const std::vector<ZeroSample>& rows,int threads,const std::function<bool()>& stop,std::ostream& out,std::string* err) {
-        // 평가망은 읽기 전용이다. 퍼즐의 증명된 최선수로 최종 선택을 채점하고 동일 예산 PUCT를 기준선으로 사용한다.
-        const std::shared_ptr<const Net> frozen=net;
-        SearchConfig sc=cfg.search_config(),bc=sc;bc.learned=false;
+        const std::shared_ptr<const Net> frozen = net;
         struct Work {
-            bool complete=false;
-            int hit=0,base=0,initial=0;
-            size_t puzzle=0;
-            std::vector<float> grad=std::vector<float>(SearchNet::COUNT);
+            bool complete = false, puzzle = false;
+            int hit = 0;
+            double reward = 0;
+            std::vector<float> grad = std::vector<float>(SearchNet::COUNT);
             std::string trace;
         };
         std::vector<Work> jobs(static_cast<size_t>(cfg.search_batch));
         std::atomic<int> next{0};
-        auto work=[&](){
-            Agent learner(frozen,sc), baseline(frozen,bc);
-            for(int i;!(stop&&stop())&&(i=next++)<cfg.search_batch;){
-                Work& job=jobs[size_t(i)];
-                util::Rng rng(cfg.seed^(0x544145ULL+search_adam_.t*7919+uint64_t(i)*1000003));
-                job.puzzle=rng.uniform(rows.size());const auto& row=rows[job.puzzle];Position pos;StateInfo si;
-                if(!train::unpack(row.sample,pos,si))return;
-                baseline.new_game();learner.new_game();
-                baseline.evaluate(pos,nullptr,stop);if(stop&&stop())return;
-                job.base=best_move(row,chosen_move(baseline));
-                std::vector<SearchChoice> trace;learner.evaluate(pos,nullptr,stop,&rng,&trace);if(stop&&stop())return;
-                const Move final=chosen_move(learner);job.hit=best_move(row,final);
-                Move initial=MOVE_NONE;float prior=-1;
-                for(const auto& m:learner.scores())if(m.prior>prior){prior=m.prior;initial=m.move;}
-                job.initial=best_move(row,initial);
-                // 동일 예산 기준선 대비 최종 정답 적중에 대한 정책 기울기.
-                const float adv=float(job.hit-job.base);
-                for(const auto& c:trace){
-                    const float weight=1.f/float(std::max<size_t>(1,trace.size())*cfg.search_batch);
-                    int optimal=0;
-                    if(c.depth==0&&!job.hit)for(Move m:c.moves)optimal+=best_move(row,m);
-                    for(size_t k=0;k<c.input.size();++k){
-                        float dy=2*weight*adv*(c.prob[k]-float(k==c.chosen));
-                        // 최종 선택 실패시 해당 루트의 증명 최선수로 탐색 방향을 교정한다.
-                        if(optimal)dy+=.5f*weight*(c.prob[k]-(best_move(row,c.moves[k])?1.f/optimal:0.f));
-                        if(dy!=0)net->search.backward(c.input[k],dy,job.grad);
+        auto work = [&]() {
+            Agent learner(frozen, cfg.search_config());
+            for (int i; !(stop && stop()) && (i = next++) < cfg.search_batch;) {
+                Work& job = jobs[size_t(i)];
+                util::Rng rng(cfg.seed ^ (0x544145ULL + search_adam_.t * 7919 + uint64_t(i) * 1000003));
+                job.puzzle = !guard_.stopped() && puzzle_slot(slots_ + i);
+                const size_t index = rng.uniform(job.puzzle ? rows.size() : buf_.size());
+                const auto& row = job.puzzle ? rows[index] : buf_[index];
+                Position pos; StateInfo si;
+                if (!train::unpack(row.sample, pos, si)) return;
+                learner.new_game();
+                std::vector<SearchChoice> trace;
+                learner.evaluate(pos, nullptr, stop, &rng, &trace);
+                if (stop && stop()) return;
+                const auto proof = learner.proof();
+                const Move final = chosen_move(learner);
+                job.hit = job.puzzle && best_move(row, final);
+                // 실제 대국에서 실수로 진 경우에도 증명된 승리를 벌하지 않는다.
+                const int result = proof == ProofStatus::UNKNOWN ? row.sample.result : int(proof);
+                const int label = 1 - result;
+                const double prior = learner.root_estimate().p[label], backed = learner.backed().p[label];
+                job.reward = std::log(std::max(1e-6, backed)) - std::log(std::max(1e-6, prior));
+                auto optimal = [&](Move m) {
+                    if (proof == ProofStatus::WIN) {
+                        for (const auto& e : learner.scores()) if (e.move == m) return e.proof == ProofStatus::WIN;
+                        return false;
+                    }
+                    return job.puzzle && best_move(row, m);
+                };
+                const float weight = 2.f / (std::max<size_t>(1, trace.size()) * cfg.search_batch);
+                for (const auto& c : trace) {
+                    const int count = c.depth == 0 ? int(std::count_if(c.moves.begin(), c.moves.end(), optimal)) : 0;
+                    for (size_t k = 0; k < c.input.size(); ++k) {
+                        const float delta = c.prob[k] - float(k == c.chosen);
+                        float dy = c.supervised ? 0.f : float(job.reward) * delta;
+                        if (count) dy += c.prob[k] - (optimal(c.moves[k]) ? 1.f / count : 0.f);
+                        else if (c.mate) dy += delta;
+                        if (dy != 0) frozen->search.backward(c.input[k], weight * dy, job.grad);
                     }
                 }
                 std::ostringstream tr;
-                tr<<cycle_<<','<<search_adam_.t+1<<','<<job.puzzle<<','<<uint16_t(initial)<<','<<uint16_t(final)<<','<<job.initial<<','<<job.hit<<','<<job.base<<','<<learner.nodes()<<','<<learner.max_depth();
-                const auto& v0=learner.root_estimate();
-                for(double p:v0.p)tr<<','<<p;
-                tr<<','<<(v0.pt[0]+v0.pt[1]+v0.pt[2])<<','<<int(row.sample.result)<<','<<row.sample.plies_to_end;
-                bool found=false;for(const auto& m:learner.scores())if(m.move==final){
-                    tr<<','<<m.hasWDL;for(float p:m.wdl)tr<<','<<p;
-                    tr<<','<<m.wdl[0]*m.progress[0]+m.wdl[1]*m.progress[1]+m.wdl[2]*m.progress[2];found=true;break;
-                }
-                if(!found)tr<<",0,0,0,0,0";
-                job.trace=tr.str();job.complete=true;
+                tr << cycle_ << ',' << search_adam_.t+1 << ',' << job.puzzle << ',' << index << ','
+                   << int(row.sample.result) << ',' << int(proof) << ',' << prior << ',' << backed << ','
+                   << job.reward << ',' << learner.nodes() << ',' << uint16_t(final);
+                job.trace = tr.str();
+                job.complete = true;
             }
         };
         run_threads(std::min(threads,cfg.search_batch),work);
-        std::vector<float> grad(SearchNet::COUNT,0.f);int hits=0,base_hits=0,initial_hits=0;
+        std::vector<float> grad(SearchNet::COUNT,0.f);int hits=0, puzzles=0; double reward=0;
         for(const Work& job:jobs){
             if(!job.complete){if(!(stop&&stop()))*err="퍼즐 탐색/복원 실패";return false;}
-            hits+=job.hit;base_hits+=job.base;initial_hits+=job.initial;
+            hits += job.hit; puzzles += job.puzzle; reward += job.reward;
             for(size_t k=0;k<grad.size();++k)grad[k]+=job.grad[k];
         }
         double g2=0;for(float g:grad)g2+=double(g)*g;
@@ -909,105 +935,99 @@ private:
         const double lr=zero_lr(cfg,search_adam_.t)*cfg.search_lr/cfg.lr;
         search_adam_.step(net->search,grad,float(g2>1?1/std::sqrt(g2):1),lr,cfg.wd,decay,1);
         net->search.steps=search_adam_.t;
-        for(const Work& job:jobs){
-            // 이 단계에서 실제로 탐색한 퍼즐만 교정 자료로 저장한다. 실패 사례는 중복 표집한다.
-            corrected_.push_back(rows[job.puzzle]);if(!job.initial||!job.hit)corrected_.push_back(rows[job.puzzle]);
-            append("search_trace.csv","cycle,step,puzzle_index,prior_move,final_move,prior_correct,final_correct,puct_correct,nodes,depth,initial_win,initial_draw,initial_loss,initial_progress,exact_wdl,exact_remaining_plies,final_known,final_win,final_draw,final_loss,final_progress",job.trace);
-        }
-        while(corrected_.size()>size_t(cfg.buffer))corrected_.pop_front();
-        std::ostringstream result;result<<cycle_<<','<<search_adam_.t<<','<<cfg.search_batch<<','<<initial_hits<<','<<hits<<','<<base_hits<<','<<std::sqrt(g2)<<','<<corrected_.size()<<','<<lr;
-        append("search.csv","cycle,search_step,puzzles,prior_correct,search_correct,puct_correct,grad_norm,correction_rows,next_lr",result.str());
-        if((phase_steps_+1)%50==0||phase_steps_+1==uint64_t(cfg.search_steps))out<<"  탐색 step "<<phase_steps_+1<<": 최선수 "<<hits<<"/"<<cfg.search_batch<<", PUCT "<<base_hits<<", 최초 "<<initial_hits<<"\n"<<std::flush;
+        slots_ += jobs.size();
+        for (const Work& job : jobs)
+            append("search_trace.csv","cycle,step,puzzle,index,outcome,proof,prior_probability,backed_probability,reward,nodes,move",job.trace);
+        std::ostringstream result;
+        result << cycle_ << ',' << search_adam_.t << ',' << jobs.size()-puzzles << ',' << puzzles << ',' << hits
+               << ',' << reward/jobs.size() << ',' << std::sqrt(g2) << ',' << lr;
+        append("search.csv","cycle,step,selfplay,puzzles,puzzle_hits,mean_reward,grad_norm,lr",result.str());
+        if ((phase_steps_+1)%50 == 0) out << "탐색 step " << phase_steps_+1 << ", 평균 보상 " << reward/jobs.size() << "\n";
         return true;
     }
-    void validate_search(const std::vector<ZeroSample>& rows,const std::function<bool()>& stop,std::ostream& out) {
+    bool validate_search(const std::vector<ZeroSample>& rows, const std::function<bool()>& stop, std::ostream& out, std::string* err) {
         SearchConfig sc=cfg.search_config(),bc=sc;bc.learned=false;Agent a(net,sc),b(net,bc);
         int n=0,hits=0,base=0;uint64_t an=0,bn=0;
-        for(const auto& row:rows){if(row.policy.empty())continue;if(stop&&stop())return;Position pos;StateInfo si;if(!train::unpack(row.sample,pos,si))continue;
-            a.new_game();b.new_game();a.evaluate(pos,nullptr,stop);b.evaluate(pos,nullptr,stop);if(stop&&stop())return;
-            ++n;hits+=best_move(row,chosen_move(a));base+=best_move(row,chosen_move(b));an+=a.nodes();bn+=b.nodes();
+        for (const auto& row : rows) {
+            if (row.policy.empty()) continue;
+            if (stop && stop()) return false;
+            Position pos; StateInfo si;
+            if (!train::unpack(row.sample,pos,si)) { *err = "검증 퍼즐 복원 실패"; return false; }
+            a.new_game(); b.new_game();
+            a.evaluate(pos,nullptr,stop); b.evaluate(pos,nullptr,stop);
+            if (stop && stop()) return false;
+            ++n;
+            hits += best_move(row,chosen_move(a)); base += best_move(row,chosen_move(b));
+            an += a.nodes(); bn += b.nodes();
         }
-        std::ostringstream row;row<<cycle_<<','<<search_adam_.t<<','<<n<<','<<hits<<','<<base<<','<<an<<','<<bn;
-        append("search_validation.csv","cycle,step,proved_puzzles,tae_correct,puct_correct,tae_nodes,puct_nodes",row.str());
-        out<<"  탐색 검증: TAE "<<hits<<"/"<<n<<", PUCT "<<base<<"/"<<n<<"\n"<<std::flush;
-    }
-    void validation(const std::vector<ZeroSample>& data, const char* name, std::ostream& out, const std::function<bool()>& stop) const {
-        double mse = 0, ce = 0, pe = 0;
-        int correct = 0, known = 0, dist = 0, policy = 0;
-        Pass pass;
-        constexpr int CH = 32;
-        std::vector<Features> f(CH);
-        for (size_t lo = 0; lo < data.size(); lo += CH) {
-            if (stop && stop()) return;  // 부분 검증은 전체 검증으로 기록하지 않는다.
-            const int n = int(std::min<size_t>(CH, data.size() - lo));
-            const Features* p[CH];
-            float probs[CH * 3], prog[CH * 3];
-            std::vector<Move> legal[CH];
-            std::vector<float> target[CH];
-            for (int i = 0; i < n; ++i) {
-                const auto& row = data[lo + size_t(i)];
-                extract(board_of(row.sample), f[size_t(i)], net->cfg.kind, net->cfg.tokens);
-                p[i] = &f[size_t(i)];
-                if (!dense_policy(row, false, legal[i], target[i])) return;
-            }
-            pass.forward(*net, p, n, nullptr, nullptr, nullptr, probs, prog, legal);
-            for (int i = 0; i < n; ++i) {
-                if (!target[i].empty()) {
-                    ++policy;
-                    for (size_t j = 0; j < target[i].size(); ++j)
-                        if (target[i][j] > 0) pe += target[i][j] * pass.policy_nll(i, int(j));
-                }
-                const auto& x = data[lo + size_t(i)].sample;
-                if (!known_result(x)) continue;
-                ++known;
-                const int label = 1 - x.result;
-                ce += pass.wdl_nll(i, label);
-                const float* pp = probs + 3 * i;
-                correct += int(std::max_element(pp, pp + 3) - pp) == label;
-                if (known_progress(x)) {
-                    ++dist;
-                    const double e = prog[3 * i + label] - progress_target(x.plies_to_end);
-                    mse += e * e;
-                }
-            }
-        }
+        if (!n) { *err = "증명된 검증 퍼즐이 없습니다"; return false; }
+        guard_.observe(hits);
         std::ostringstream row;
-        row << name << ',' << adam_.t << ',' << known << ',' << dist << ',' << ce / std::max(1, known) << ','
-            << mse / std::max(1, dist) << ',' << double(correct) / std::max(1, known) << ',' << policy << ',' << pe / std::max(1, policy);
-        append("validation.csv", "phase,step,known_wdl,known_progress,wdl_ce,progress_mse,wdl_accuracy,known_policy,policy_ce", row.str());
-        out << "  " << name << " 검증: WDL CE " << ce / std::max(1, known) << ", 진척도 MSE " << mse / std::max(1, dist)
-            << ", 정확도 " << double(correct) / std::max(1, known) << ", Policy CE " << pe / std::max(1, policy) << " (" << policy << ")\n" << std::flush;
+        row << cycle_ << ',' << search_adam_.t << ',' << n << ',' << hits << ',' << base << ',' << an << ',' << bn
+            << ',' << guard_.declines << ',' << guard_.stopped();
+        append("search_validation.csv","cycle,step,proved_puzzles,tae_correct,puct_correct,tae_nodes,puct_nodes,declines,stopped",row.str());
+        out << "탐색 검증: TAE " << hits << "/" << n << ", PUCT " << base << "/" << n
+            << (guard_.stopped() ? " (퍼즐 학습 중단)" : "") << "\n" << std::flush;
+        return true;
     }
-    // 학습 정답은 사용하지 않고 동일한 고정 상대·오프닝과 색 반전 짝 대국으로 최고 모델을 선택한다.
+
     bool evaluate(int threads, std::ostream& out, const std::function<bool()>& stop, std::string* err) {
+        if (!has_best_) {
+            if (!net->save(best_path())) { *err = "초기 기준망 저장 실패"; return false; }
+            has_best_ = true; best_gen_ = gen;
+            return true;
+        }
         ZeroMatchConfig m;
-        std::string e;
-        m.a.kind = PlayerSpec::ZERO; m.a.net = net; m.a.search = cfg.search_config();
-        if (!parse_player("hce@d1", m.b, &e)) { *err = e; return false; }
-        m.games = cfg.eval_games; m.conc = threads; m.seed = 777;
-        const game::SprtState s = run_zero_match(m, {}, stop);
-        if (s.games() != cfg.eval_games) return true; // 시간 제한에 잘린 평가는 최고 선정에 사용하지 않는다.
-        const int score = 2 * s.w + s.d;
-        const bool best = score > best_score_;
-        if (best) {
+        m.a.kind = m.b.kind = PlayerSpec::ZERO;
+        m.a.net = net; m.b.net = Net::load(best_path(),err);
+        if (!m.b.net) return false;
+        m.a.search = m.b.search = cfg.search_config();
+        m.games = 2; m.conc = 1;
+        gate_pending_ = false;
+        gate_.elo1 = 20;
+        // 완결된 흑백 쌍만 순서대로 누적한다. 중단된 쌍은 같은 시드로 재시작한다.
+        while (gate_.games() < cfg.eval_games && !gate_.decide()) {
+            int n = std::min(threads, (cfg.eval_games - gate_.games()) / 2);
+            std::vector<game::SprtState> pairs(static_cast<size_t>(n));
+            std::atomic<int> next{0};
+            auto play = [&]() {
+                auto pair = m;
+                const int i = next++;
+                pair.seed = cfg.seed + cycle_ * 1000003 + gate_.games()/2 + i;
+                pairs[i] = run_zero_match(pair, {}, stop);
+            };
+            run_threads(n,play);
+            for (const auto& pair : pairs) {
+                if (pair.games() != 2) { gate_pending_ = true; return true; }
+                gate_.w += pair.w; gate_.l += pair.l; gate_.d += pair.d;
+                if (gate_.decide()) break;
+            }
+        }
+        const int decision = gate_.decide();
+        if (decision > 0) {
             if (!net->save(best_path())) { *err = "최고 망 저장 실패"; return false; }
-            best_score_ = score; best_gen_ = gen;
+            best_gen_ = gen;
         }
         std::ostringstream row;
-        row << gen << ",hce@d1," << s.w << ',' << s.d << ',' << s.l << ',' << best;
-        append("eval.csv", "gen,opponent,win,draw,loss,best", row.str());
-        out << "  평가 대 HCE@d1: +" << s.w << " =" << s.d << " -" << s.l << (best ? " (최고 갱신)" : "") << "\n" << std::flush;
+        row << gen << ',' << gate_.w << ',' << gate_.d << ',' << gate_.l << ',' << gate_.llr() << ',' << decision;
+        append("eval.csv","gen,win,draw,loss,llr,decision",row.str());
+        out << "SPRT " << row.str() << "\n";
+        gate_ = {};
         return true;
     }
 
     std::string dir_;
-    int phase_ = 0, best_score_ = -1, best_gen_ = 0;
+    int phase_ = 0, best_gen_ = 0;
+    bool has_best_ = false;
     uint64_t games_ = 0, samples_ = 0, capped_ = 0, pending_steps_ = 0;
     double seconds_ = 0, opt_seconds_ = 0, self_seconds_ = 0, last_eval_self_ = 0, last_keep_ = 0;
     double search_seconds_ = 0;
     uint64_t cycle_=0,phase_steps_=0;
     ZeroAdam search_adam_;
-    std::deque<ZeroSample> corrected_;
+    PuzzleGuard guard_;
+    uint64_t validated_ = 0, slots_ = 0;
+    game::SprtState gate_;
+    bool gate_pending_ = false;
     ZeroAdam adam_;
     std::deque<ZeroSample> buf_;
     GradWorker gw_;
