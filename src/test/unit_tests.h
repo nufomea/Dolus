@@ -2129,6 +2129,30 @@ inline std::vector<TestCase> all_tests() {
         return true;
     }});
 
+    t.push_back({"zero", "TAE 동일 국면의 WDL·진척도 평균과 기울기", [](std::string& msg) {
+        Position pos; StateInfo si; DOLUS_CHECK(pos.set(StartFEN, si));
+        auto a = train::pack(pos), b = a;
+        a.result = 1; a.plies_to_end = 20;
+        b.result = -1; b.plies_to_end = 120; b.ply = 10;
+        DOLUS_CHECK(zero::position_key(a) == zero::position_key(b));
+        auto other = b; other.rule50++;
+        DOLUS_CHECK(zero::position_key(a) != zero::position_key(other));
+        other = b; other.trap = 1;
+        DOLUS_CHECK(zero::position_key(a) != zero::position_key(other));
+        zero::ZeroSample merged{a,{}};
+        merged.record(a); merged.record(b); merged.record(b);
+        DOLUS_CHECK(merged.observations() == 3 && merged.target()[0] == 1.0/3 && merged.target()[2] == 2.0/3);
+        DOLUS_CHECK(std::abs(merged.progress() - .8/3) < 1e-6);
+        zero::NetConfig nc; nc.d = nc.mlp = 16;
+        zero::Net net(nc); net.init(1);
+        zero::GradWorker gw;
+        std::vector<float> g1, g2;
+        gw.run(net, std::vector<const train::PackedSample*>{&a,&b,&b}, {0,0,0}, 1, g1);
+        gw.run(net, std::vector<const zero::ZeroSample*>{&merged}, {0}, 1, g2);
+        for (size_t k=0; k<g1.size(); ++k) DOLUS_CHECK(std::abs(g1[k]-g2[k]) < 1e-6);
+        return true;
+    }});
+
     t.push_back({"zero", "TAE 롤아웃·누적 표집·퍼즐 중단", [](std::string& msg) {
         util::Rng rng(7);
         std::vector<zero::MoveScore> moves(3);
@@ -2146,10 +2170,15 @@ inline std::vector<TestCase> all_tests() {
         }
         DOLUS_CHECK(seen == 7 && puzzles == 10);
         zero::PuzzleGuard g;
-        for (int x : {8,7,7,8,7,6}) g.observe(x);
+        g.observe(32,34);
+        for (int i=0; i<6; ++i) g.observe(31,34);
+        DOLUS_CHECK(g.declines == 0);
+        for (int i=0; i<4; ++i) g.observe(30,34);
         DOLUS_CHECK(!g.stopped());
-        g.observe(7); g.observe(9);
+        g.observe(30,34);
         DOLUS_CHECK(g.stopped());
+        g.observe(31,34);
+        DOLUS_CHECK(!g.stopped() && g.declines == 0);
         return true;
     }});
 
@@ -2163,6 +2192,7 @@ inline std::vector<TestCase> all_tests() {
         zero::ZeroConfig c;c.eval_hidden1=c.eval_hidden2=16;c.buffer=13;c.epochs=2;c.search_steps=2;c.search_batch=5;
         c.puzzle_samples=24;c.validation_samples=12;c.pretrain_mate=1;c.games_per_gen=8;c.max_plies=300;c.batch=8;c.search_nodes=8;
         c.eval_minutes=0;c.keep_minutes=0;
+        DOLUS_CHECK(!c.puzzles);
         zero::ZeroRun r(".tae-test");DOLUS_CHECK_MSG(r.create(c,&msg),msg);
         const auto eval0=r.net->w;const auto search0=r.net->search.w;std::atomic<bool> stop{false};
         StopAt sb(stop,"수집 완료");std::ostream sink(&sb);
@@ -2179,9 +2209,9 @@ inline std::vector<TestCase> all_tests() {
         std::string line;
         std::getline(stats,line);
         std::getline(stats,line); DOLUS_CHECK(line.find("0,1,5,0,")==0);
-        std::getline(stats,line); DOLUS_CHECK(line.find("0,2,4,1,")==0);
-        DOLUS_CHECK(util::file_exists(q.dir()+"/search_validation.csv"));
-        DOLUS_CHECK(util::file_exists(again.best_path())&&util::file_exists(again.net_path())&&util::file_exists(again.dir()+"/puzzle.d4data"));
+        std::getline(stats,line); DOLUS_CHECK(line.find("0,2,5,0,")==0);
+        DOLUS_CHECK(!util::file_exists(q.dir()+"/search_validation.csv"));
+        DOLUS_CHECK(util::file_exists(again.best_path())&&util::file_exists(again.net_path())&&!util::file_exists(again.dir()+"/puzzle.d4data"));
         const int rc2=std::system("rm -rf runs/.tae-test");(void)rc2;return true;
     }});
 
