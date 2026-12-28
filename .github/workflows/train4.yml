@@ -1,9 +1,4 @@
-# Dolus TAE 교차 학습 (GitHub Actions). 코드는 dolus4 브랜치의 실행 시작 커밋으로 고정한다
-#  - Actions → train-tae → Run workflow. 같은 실행 이름이면 이어서 학습
-#  - 평가망 자기대국 → 탐색망 퍼즐 학습 → 평가 교정. 총 hours 시간(1~15)을 5시간 이하 작업으로 나눈다
-#  - 새 프로토콜 6 상태만 재개 가능하다. 이전 망을 덮어쓰지 않도록 새 실행 이름을 사용한다
-#  - 교차 학습 단계와 optimizer step을 재개하며 최고 망과 최신 망을 별도로 저장한다
-#  - 결과: 실행 요약과 릴리스 'tae-net'. 설명은 dolus4 브랜치의 docs/DOLUS4.md
+# main에서 검증된 TAE 프로토콜 8 코드를 고정해 실행한다.
 name: train-tae
 
 on:
@@ -12,27 +7,27 @@ on:
       run_name:
         description: "실행 이름 (영문·숫자·_·-). 같은 새 형식 실행이면 이어서 학습"
         required: true
-        default: "tae1"
+        default: "tae-selfplay-1"
       hours:
         description: "이번 실행의 최대 학습 시간 (1~15시간, 5시간 이하 작업으로 분할)"
         required: true
         default: "15"
       puzzle_asset:
-        description: "zero-data 릴리스의 퍼즐 TSV 파일명 (선택, 새 실행만; 재개 시 비움)"
+        description: "기본은 비움. puzzles=1인 새 실행만 외부 TSV 지정 가능"
         required: false
         default: ""
       config:
-        description: "설정 ('k=v k=v', 예: selfplay_steps=2000 search_steps=500 correction_steps=1000 search_nodes=128 search_depth=16; 재개 시 비움)"
+        description: "기본 자가대국 전용 (비움). 예: buffer=300000 epochs=1 search_steps=500"
         required: false
         default: ""
       net3:
-        description: "전적을 잴 Dolus 3 망 (릴리스 latest-net 의 파일 이름)"
-        required: true
-        default: "cmp3-h256-best.nnue"
+        description: "비우면 동일 평가망 PUCT만 비교. Dolus 3 비교 시 latest-net 파일 이름"
+        required: false
+        default: ""
       games:
-        description: "상대마다 대국 수"
+        description: "모델별 PUCT 비교 판수 (흑백 짝수 권장, 0이면 학습만 실행)"
         required: true
-        default: "100"
+        default: "0"
 
 permissions:
   contents: write
@@ -61,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dolus4
+          ref: 12f9687b637f0570916d7ca89e20cbd23698fad1
       - id: plan
         env:
           IN_HOURS: ${{ inputs.hours }}
@@ -69,9 +64,9 @@ jobs:
           [[ "$IN_RUN" =~ ^[A-Za-z0-9_-]+$ && "$IN_RUN" != *-best ]] || { echo "실행 이름은 영문·숫자·_·- 만 (-best 접미사 제외)"; exit 1; }
           [[ "$IN_HOURS" =~ ^([1-9]|1[0-5])$ ]] || { echo "시간은 1~15"; exit 1; }
           [[ -z "$IN_PUZZLE_ASSET" || "$IN_PUZZLE_ASSET" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*\.tsv$ ]] || { echo "퍼즐 자산 이름 입력 오류"; exit 1; }
-          [[ "$IN_GAMES" =~ ^[1-9][0-9]*$ ]] || { echo "대국 수 입력 오류"; exit 1; }
-          [[ "$IN_NET3" =~ ^[A-Za-z0-9_.-]+\.nnue$ ]] || { echo "Dolus 3 망 이름 입력 오류"; exit 1; }
-          [[ "$(tools/ci_zero.sh protocol)" == "6" ]] || { echo "TAE 학습 코드 프로토콜 6(dolus4)를 먼저 병합하세요"; exit 1; }
+          [[ "$IN_GAMES" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "대국 수 입력 오류"; exit 1; }
+          [[ -z "$IN_NET3" || "$IN_NET3" =~ ^[A-Za-z0-9_.-]+\.nnue$ ]] || { echo "Dolus 3 망 이름 입력 오류"; exit 1; }
+          [[ "$(tools/ci_zero.sh protocol)" == "8" ]] || { echo "TAE 학습 프로토콜 8이 필요합니다"; exit 1; }
           echo "code_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           stages=$(( (IN_HOURS + 4) / 5 ))
           echo "stages=$stages" >> "$GITHUB_OUTPUT"
@@ -127,7 +122,7 @@ jobs:
     # 계획된 모든 단계가 성공해야만 완성된 학습 결과를 평가한다.
     # 이미 완료된 단계의 상태는 실패·중단에도 릴리스에서 재개할 수 있다.
     if: >-
-      ${{ !cancelled()
+      ${{ !cancelled() && inputs.games != '0'
           && needs.prepare.result == 'success'
           && needs.stage1.result == 'success'
           && (fromJSON(needs.prepare.outputs.stages) < 2 || needs.stage2.result == 'success')
