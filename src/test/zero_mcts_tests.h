@@ -10,6 +10,7 @@
 #include <string>
 
 #include "../zero/agent.h"
+#include "../zero/trainer.h"
 
 namespace dolus::test {
 inline bool zero_mcts_tests(std::string& msg) {
@@ -99,6 +100,41 @@ inline bool zero_mcts_tests(std::string& msg) {
     const std::string fen = pos.fen(); const auto key = pos.key();
     const int chosen = a.choose(pos, nullptr, 0);
     if (!check(chosen >= 0 && pos.fen() == fen && pos.key() == key && pos.state() == &si && pos.pos_is_ok(), "탐색 do/undo")) return false;
+    // 깊이 1로 모든 후보를 한 번씩 방문시켜 최종 순위 학습을 확장 경로와 분리한다.
+    {
+        SearchConfig cfg;
+        cfg.nodes = 0; cfg.depth = 1;
+        auto model = std::make_shared<Net>(*net);
+        Agent student(model,cfg);
+        cfg.learned = false;
+        Agent replies(model,cfg);
+        student.evaluate(pos);
+        const auto moves = student.scores();
+        std::vector<double> exact(moves.size());
+        int cost = 0;
+        for (size_t i = 0; i < moves.size(); ++i)
+            if (!audit_move(pos,moves[i],replies,{},exact[i],cost)) return check(false,"전수 채점");
+        const int worst = int(std::min_element(exact.begin(),exact.end()) - exact.begin());
+        const double best = *std::max_element(exact.begin(),exact.end());
+        PvsTeacher teacher;
+        if (!check(teacher.find(pos,*model,moves,worst,exact[worst],{}) &&
+                   teacher.best != worst && close(teacher.value,best) && close(exact[teacher.best],best),
+                   "PVS 전수 검사 일치")) return false;
+        if (!check(!teacher.find(pos,*model,moves,worst,exact[worst],[]{return true;}) &&
+                   pos.key() == key && pos.state() == &si, "PVS 중단 시 복원")) return false;
+        int before = student.pick();
+        for (int step = 0; step < 500; ++step) {
+            const int b = student.choose(pos);
+            if (!teacher.find(pos,*model,student.scores(),b,exact[b],{})) return false;
+            if (teacher.best == b) break;
+            std::vector<float> grad(SearchNet::COUNT);
+            teach_choice(model->search,student.scores()[teacher.best],student.scores()[b],1,grad);
+            for (size_t k = 0; k < grad.size(); ++k) model->search.w[k] -= .1f * grad[k];
+        }
+        const int after = student.choose(pos);
+        if (!check(before != after && exact[after] == best && model->w == net->w,
+                   "PVS 교정 후 최종 선택과 평가망 고정")) return false;
+    }
     int visits = 0;
     for (const auto& m : a.scores()) {
         visits += m.visits;

@@ -276,6 +276,61 @@ inline bool audit_move(Position& pos, const MoveScore& move, Agent& replies,
     return true;
 }
 
+// 깊이 2 PVS. 기준 수는 전수 채점하고 나머지는 현재 최고 승률 초과 여부만 검사한다.
+// MIN 노드에서 한 응수라도 기준 이하면 탈락한다. 통과한 수는 이미 모든 잎을
+// 보았으므로 최솟값이 정확하며 더 깊은 PVS와 달리 재탐색이 필요 없다.
+struct PvsTeacher {
+    Pass pass;
+    Features features;
+    int best = -1, nodes = 0;
+    double value = 0;
+
+    bool find(Position& pos, const Net& net, const std::vector<MoveScore>& moves,
+              int base, double baseline, const std::function<bool()>& stop) {
+        best = base;
+        value = baseline;
+        nodes = 0;
+        for (int i = 0; i < int(moves.size()); ++i) {
+            const auto& m = moves[i];
+            if (i == base || m.proof != ProofStatus::UNKNOWN || value >= 1) continue;
+            StateInfo child;
+            pos.do_move(m.move,child);
+            float result = 0;
+            double low = 1;
+            if (terminal_after(pos,result)) low = result == 1 ? 1 : 0;
+            else for (const auto& reply : MoveList<LEGAL>(pos)) {
+                if (stop && stop()) { pos.undo_move(m.move); return false; }
+                StateInfo leaf;
+                pos.do_move(reply.move,leaf);
+                ++nodes;
+                // 두 반수 뒤 차례는 루트와 같다. 상대의 즉시 메이트와 무승부는 모두 승률 0.
+                if (terminal_after(pos,result)) low = 0;
+                else {
+                    extract(board_of(pos),features,net.cfg.kind,net.cfg.tokens);
+                    const Features* f = &features;
+                    pass.forward(net,&f,1);
+                    low = std::min(low,double(pass.wdl_prob(0)[WDL_WIN]));
+                }
+                pos.undo_move(reply.move);
+                if (low <= value) break;
+            }
+            pos.undo_move(m.move);
+            if (low > value) { value = low; best = i; }
+        }
+        return !(stop && stop());
+    }
+};
+
+// 실전과 동일한 트리에서 더 좋은 수의 최종 순위를 직접 올린다.
+// 미방문이면 첫 확장 지도도 함께 적용해 다음 탐색에서 선택 가능하게 한다.
+inline void teach_choice(const SearchNet& net, const MoveScore& target, const MoveScore& chosen,
+                         float scale, std::vector<float>& grad) {
+    const float dy = scale * sigmoid(chosen.rank - target.rank);
+    net.backward(target.decision,-dy,grad);
+    net.backward(chosen.decision,dy,grad);
+}
+
+
 struct PuzzleGuard {
     int best = -1, declines = 0;
     static constexpr int patience = 5;
@@ -926,7 +981,7 @@ private:
             int hit = 0;
             double reward = 0;
             std::vector<float> grad = std::vector<float>(SearchNet::COUNT);
-            std::string trace;
+            std::string trace, pvs;
         };
         std::vector<Work> jobs(static_cast<size_t>(cfg.search_batch));
         std::atomic<int> next{0};
@@ -938,8 +993,9 @@ private:
         auto work = [&]() {
             Agent learner(frozen, cfg.search_config()), greedy(frozen, cfg.search_config());
             SearchConfig audit;
-            audit.depth = 1; audit.nodes = audit.time_ms = 0;
+            audit.learned = false; audit.depth = 1; audit.nodes = audit.time_ms = 0;
             Agent replies(frozen,audit);
+            PvsTeacher teacher;
             for (int i; !(stop && stop()) && (i = next++) < cfg.search_batch;) {
                 Work& job = jobs[size_t(i)];
                 util::Rng rng(cfg.seed ^ (0x544145ULL + search_adam_.t * 7919 + uint64_t(i) * 1000003));
@@ -973,6 +1029,18 @@ private:
                     baseline = win;
                 } else if (!audit_move(pos,reference,replies,stop,baseline,audit_nodes)) return;
                 job.reward = win - baseline;
+                int better = -1;
+                if (!job.puzzle && proof == ProofStatus::UNKNOWN && greedy.proof() == ProofStatus::UNKNOWN) {
+                    if (!teacher.find(pos,*frozen,greedy.scores(),base,baseline,stop)) return;
+                    job.pvs = std::to_string(teacher.nodes) + "," + std::to_string(teacher.value) + ","
+                        + std::to_string(uint16_t(greedy.scores()[teacher.best].move)) + ","
+                        + std::to_string(teacher.best != base);
+                    if (teacher.best != base) {
+                        better = teacher.best;
+                        teach_choice(frozen->search,greedy.scores()[better],reference,
+                                     1.f / cfg.search_batch,job.grad);
+                    }
+                }
                 auto optimal = [&](Move m) {
                     if (proof == ProofStatus::WIN) {
                         for (const auto& e : learner.scores()) if (e.move == m) return e.proof == ProofStatus::WIN;
@@ -981,7 +1049,16 @@ private:
                     return job.puzzle && best_move(row, m);
                 };
                 const float weight = 2.f / (std::max<size_t>(1, trace.size()) * cfg.search_batch);
+                bool first_root = true;
                 for (const auto& c : trace) {
+                    if (better >= 0 && first_root && !c.depth && !c.supervised) {
+                        first_root = false;
+                        const Move target = greedy.scores()[better].move;
+                        if (std::find(c.moves.begin(),c.moves.end(),target) != c.moves.end())
+                            for (size_t k = 0; k < c.input.size(); ++k)
+                                frozen->search.backward(c.input[k], 2.f * (c.prob[k] - float(c.moves[k] == target))
+                                                        / cfg.search_batch,job.grad);
+                    }
                     const int count = c.depth == 0 ? int(std::count_if(c.moves.begin(), c.moves.end(), optimal)) : 0;
                     for (size_t k = 0; k < c.input.size(); ++k) {
                         const float delta = c.prob[k] - float(k == c.chosen);
@@ -1016,8 +1093,12 @@ private:
         net->search.steps=search_adam_.t;
         search_cursor_ = cursor;
         slots_ += jobs.size();
-        for (const Work& job : jobs)
+        for (const Work& job : jobs) {
+            if (!job.pvs.empty())
+                append("pvs.csv","cycle,step,nodes,best_win,best_move,corrected",
+                       std::to_string(cycle_) + "," + std::to_string(search_adam_.t) + "," + job.pvs);
             append("search_trace.csv","cycle,step,puzzle,index,proof,worst_win,baseline_win,audit_nodes,baseline_nodes,baseline_move,reward,nodes,move",job.trace);
+        }
         std::ostringstream result;
         result << cycle_ << ',' << search_adam_.t << ',' << jobs.size()-puzzles << ',' << puzzles << ',' << hits
                << ',' << reward/jobs.size() << ',' << std::sqrt(g2) << ',' << lr;

@@ -46,6 +46,8 @@ inline ProofStatus opposite(ProofStatus p) { return p == ProofStatus::UNKNOWN ? 
 
 struct MoveScore {
     Move move = MOVE_NONE;
+    float rank = 0;
+    SearchInput decision{};
     float score = 0;  // TAE는 미니맥스 승률, PUCT 비교 모드는 신뢰도 감점 점수
     bool exact = false; // 바로 이 수로 실제 대국이 끝나는 경우만 true
     std::array<float, WDL_NB> wdl{};
@@ -267,6 +269,12 @@ public:
                     m.progress[k] = v.p[k] > 0 ? float(v.pt[k] / v.p[k]) : 0;
                 }
             } else m.score = -2; // 미방문: 실제 값이 없어 최종 풀에 포함하지 않는다.
+            if (cfg_.learned) {
+                // 음수 깊이는 확장이 끝난 루트의 최종 선택을 뜻한다. 별도 출력층 없이 공유한다.
+                m.decision = inputs(root,e,0,backed_,backed_.q());
+                m.decision[30] = -1.f;
+                m.rank = net_->search.forward(m.decision);
+            }
             ms_.push_back(m);
         }
         build_policy(cfg_.temperature);
@@ -313,15 +321,16 @@ private:
             mcts_detail::final_policy(ms_, cfg_.score_gap, temperature, prob_);
             return;
         }
-        // 루트는 탐색망의 우선순위와 별개로 최악 응수 뒤 승률이 가장 높은 수를 둔다.
+        // 증명과 방문 필터를 지키고 탐색망 순위가 같을 때 미니맥스 승률로 결정한다.
         mcts_detail::final_policy(ms_, 1, 0, prob_);
         if (proof_ == ProofStatus::WIN) return;
         int best = -1;
         for (size_t i=0; i<ms_.size(); ++i) {
             const auto& m = ms_[i];
             if (!m.eligible || !m.hasWDL) continue;
-            if (best < 0 || m.wdl[0] > ms_[best].wdl[0] ||
-                (m.wdl[0] == ms_[best].wdl[0] && m.wdl[2] < ms_[best].wdl[2])) best = int(i);
+            if (best < 0 || m.rank > ms_[best].rank ||
+                (m.rank == ms_[best].rank && (m.wdl[0] > ms_[best].wdl[0] ||
+                (m.wdl[0] == ms_[best].wdl[0] && m.wdl[2] < ms_[best].wdl[2])))) best = int(i);
         }
         if (best >= 0) for (size_t i=0; i<ms_.size(); ++i) {
             ms_[i].eligible = int(i)==best;
