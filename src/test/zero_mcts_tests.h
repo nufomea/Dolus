@@ -135,6 +135,48 @@ inline bool zero_mcts_tests(std::string& msg) {
         if (!check(before != after && exact[after] == best && model->w == net->w,
                    "PVS 교정 후 최종 선택과 평가망 고정")) return false;
     }
+    {
+        Position board;
+        StateInfo initial;
+        if (!board.set("7k/8/8/8/8/8/P7/K7 w - - 0 1",initial)) return false;
+        const auto start = board.key();
+        SearchConfig cfg;
+        cfg.depth = 1; cfg.nodes = 0;
+        Agent root(net,cfg);
+        const auto moves = root.evaluate(board);
+        DeepTeacher deep;
+        if (!check(!deep.find(board,*net,moves,0,1,{},2,{}) && deep.exhausted &&
+                   deep.nodes == 2 && board.key() == start && board.state() == &initial,
+                   "깊이 4 예산 소진과 이력 복원")) return false;
+        Pass pass;
+        Features features;
+        std::function<float(int)> full = [&](int d) -> float {
+            float t;
+            if (terminal_after(board,t)) return (d%2 && t == 1) ? 1.f : 0.f;
+            if (!d) {
+                extract(board_of(board),features,net->cfg.kind,net->cfg.tokens);
+                const Features* f = &features;
+                pass.forward(*net,&f,1);
+                return pass.wdl_prob(0)[0];
+            }
+            float v = d%2 ? 1.f : 0.f;
+            for (auto m : MoveList<LEGAL>(board)) {
+                StateInfo st;
+                board.do_move(m.move,st);
+                const float x = full(d-1);
+                board.undo_move(m.move);
+                v = d%2 ? std::min(v,x) : std::max(v,x);
+            }
+            return v;
+        };
+        if (!check(deep.find(board,*net,moves,0,1,{},16384,{}) && close(deep.value,full(4)) &&
+                   deep.hits > 0 && board.key() == start, "깊이 4 PVS와 전수 미니맥스 일치")) return false;
+        StateInfo child;
+        board.do_move(moves[deep.best].move,child);
+        const float selected = full(3);
+        board.undo_move(moves[deep.best].move);
+        if (!check(close(selected,deep.value),"깊이 4 최선수 일치")) return false;
+    }
     int visits = 0;
     for (const auto& m : a.scores()) {
         visits += m.visits;

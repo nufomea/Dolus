@@ -15,6 +15,7 @@
 #include <sstream>
 
 #include "zero_match.h"
+#include "deep_teacher.h"
 #include "pretrain_data.h"
 #include "puzzle_policy.h"
 #include "../game/random_pos.h"
@@ -280,6 +281,7 @@ inline bool audit_move(Position& pos, const MoveScore& move, Agent& replies,
 // MIN 노드에서 한 응수라도 기준 이하면 탈락한다. 통과한 수는 이미 모든 잎을
 // 보았으므로 최솟값이 정확하며 더 깊은 PVS와 달리 재탐색이 필요 없다.
 struct PvsTeacher {
+    std::vector<Move> hints;
     Pass pass;
     Features features;
     int best = -1, nodes = 0;
@@ -288,6 +290,7 @@ struct PvsTeacher {
     bool find(Position& pos, const Net& net, const std::vector<MoveScore>& moves,
               int base, double baseline, const std::function<bool()>& stop) {
         best = base;
+        hints.assign(moves.size(),MOVE_NONE);
         value = baseline;
         nodes = 0;
         for (int i = 0; i < int(moves.size()); ++i) {
@@ -301,6 +304,7 @@ struct PvsTeacher {
             else for (const auto& reply : MoveList<LEGAL>(pos)) {
                 if (stop && stop()) { pos.undo_move(m.move); return false; }
                 StateInfo leaf;
+                const double previous = low;
                 pos.do_move(reply.move,leaf);
                 ++nodes;
                 // 두 반수 뒤 차례는 루트와 같다. 상대의 즉시 메이트와 무승부는 모두 승률 0.
@@ -311,6 +315,7 @@ struct PvsTeacher {
                     pass.forward(net,&f,1);
                     low = std::min(low,double(pass.wdl_prob(0)[WDL_WIN]));
                 }
+                if (low < previous) hints[i] = reply.move;
                 pos.undo_move(reply.move);
                 if (low <= value) break;
             }
@@ -981,7 +986,7 @@ private:
             int hit = 0;
             double reward = 0;
             std::vector<float> grad = std::vector<float>(SearchNet::COUNT);
-            std::string trace, pvs;
+            std::string trace, pvs, deep;
         };
         std::vector<Work> jobs(static_cast<size_t>(cfg.search_batch));
         std::atomic<int> next{0};
@@ -996,6 +1001,7 @@ private:
             audit.learned = false; audit.depth = 1; audit.nodes = audit.time_ms = 0;
             Agent replies(frozen,audit);
             PvsTeacher teacher;
+            DeepTeacher verifier;
             for (int i; !(stop && stop()) && (i = next++) < cfg.search_batch;) {
                 Work& job = jobs[size_t(i)];
                 util::Rng rng(cfg.seed ^ (0x544145ULL + search_adam_.t * 7919 + uint64_t(i) * 1000003));
@@ -1032,11 +1038,29 @@ private:
                 int better = -1;
                 if (!job.puzzle && proof == ProofStatus::UNKNOWN && greedy.proof() == ProofStatus::UNKNOWN) {
                     if (!teacher.find(pos,*frozen,greedy.scores(),base,baseline,stop)) return;
+                    const auto& moves = greedy.scores();
+                    int target = teacher.best;
+                    // 섞인 표본 20개마다 한 번, 교정 후보는 추가 한 번 검사한다.
+                    // 저장한 슬롯을 사용하므로 스레드 수와 재개 시점에 무관하다.
+                    const auto slot = (slots_ + i) % 20;
+                    if (slot == 0 || (slot == 10 && target != base)) {
+                        const bool done = verifier.find(pos,*frozen,moves,base,target,teacher.hints,16384,stop);
+                        if (stop && stop()) return;
+                        std::ostringstream log;
+                        log << index << ',' << verifier.nodes << ',' << verifier.evaluations << ','
+                            << verifier.hits << ',' << done << ',' << uint16_t(moves[target].move) << ',';
+                        if (done) {
+                            log << uint16_t(moves[verifier.best].move) << ',' << (target != verifier.best)
+                                << ',' << verifier.value;
+                            target = verifier.best;
+                        } else log << ",,"; // 중단한 깊이 4의 부분 결과는 폐기한다.
+                        job.deep = log.str();
+                    }
                     job.pvs = std::to_string(teacher.nodes) + "," + std::to_string(teacher.value) + ","
-                        + std::to_string(uint16_t(greedy.scores()[teacher.best].move)) + ","
+                        + std::to_string(uint16_t(moves[teacher.best].move)) + ","
                         + std::to_string(teacher.best != base);
-                    if (teacher.best != base) {
-                        better = teacher.best;
+                    if (target != base) {
+                        better = target;
                         teach_choice(frozen->search,greedy.scores()[better],reference,
                                      1.f / cfg.search_batch,job.grad);
                     }
@@ -1094,6 +1118,9 @@ private:
         search_cursor_ = cursor;
         slots_ += jobs.size();
         for (const Work& job : jobs) {
+            if (!job.deep.empty())
+                append("pvs4.csv","cycle,step,index,nodes,evals,tt_hits,complete,move2,move4,changed,win4",
+                       std::to_string(cycle_) + "," + std::to_string(search_adam_.t) + "," + job.deep);
             if (!job.pvs.empty())
                 append("pvs.csv","cycle,step,nodes,best_win,best_move,corrected",
                        std::to_string(cycle_) + "," + std::to_string(search_adam_.t) + "," + job.pvs);
