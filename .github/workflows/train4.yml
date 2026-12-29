@@ -8,7 +8,7 @@ on:
       run_name:
         description: "실행 이름 (영문·숫자·_·-). 같은 새 형식 실행이면 이어서 학습"
         required: true
-        default: "tae-selfplay-1"
+        default: "tae-minimax-1"
       hours:
         description: "이번 실행의 최대 학습 시간 (1~15시간, 5시간 이하 작업으로 분할)"
         required: true
@@ -67,7 +67,7 @@ jobs:
           [[ -z "$IN_PUZZLE_ASSET" || "$IN_PUZZLE_ASSET" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*\.tsv$ ]] || { echo "퍼즐 자산 이름 입력 오류"; exit 1; }
           [[ "$IN_GAMES" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "대국 수 입력 오류"; exit 1; }
           [[ -z "$IN_NET3" || "$IN_NET3" =~ ^[A-Za-z0-9_.-]+\.nnue$ ]] || { echo "Dolus 3 망 이름 입력 오류"; exit 1; }
-          [[ "$(tools/ci_zero.sh protocol)" == "8" ]] || { echo "TAE 학습 프로토콜 8이 필요합니다"; exit 1; }
+          [[ "$(tools/ci_zero.sh protocol)" == "9" ]] || { echo "TAE 학습 프로토콜 9이 필요합니다"; exit 1; }
           echo "code_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           stages=$(( (IN_HOURS + 4) / 5 ))
           echo "stages=$stages" >> "$GITHUB_OUTPUT"

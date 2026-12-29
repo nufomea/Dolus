@@ -248,6 +248,34 @@ inline int rollout_pick(const std::vector<MoveScore>& moves, util::Rng& rng) {
     return pool.empty() ? -1 : pool[rng.uniform(pool.size())];
 }
 
+// 학습 전용 채점. 선택을 마친 뒤에만 호출한다. 상대가 고를 수 있는 모든 즉시 응수
+// 중 원래 플레이어의 승률이 가장 낮은 값을 쓴다. 무승부와 패배는 모두 승률 0이다.
+inline bool audit_move(Position& pos, const MoveScore& move, Agent& replies,
+                       const std::function<bool()>& stop, double& win, int& cost) {
+    if (move.proof != ProofStatus::UNKNOWN) {
+        win = move.proof == ProofStatus::WIN ? 1.0 : 0.0;
+        return true;
+    }
+    StateInfo si;
+    pos.do_move(move.move,si);
+    replies.new_game();
+    const auto& responses = replies.evaluate(pos,nullptr,stop);
+    pos.undo_move(move.move);
+    cost += replies.nodes();
+    if (stop && stop()) return false;
+    if (replies.proof() != ProofStatus::UNKNOWN) {
+        win = replies.proof() == ProofStatus::LOSS ? 1.0 : 0.0;
+        return true;
+    }
+    if (responses.empty()) return false;
+    win = 1;
+    for (const auto& r : responses) {
+        if (!r.hasWDL) return false;
+        win = std::min(win,double(r.wdl[WDL_LOSS]));
+    }
+    return true;
+}
+
 struct PuzzleGuard {
     int best = -1, declines = 0;
     static constexpr int patience = 5;
@@ -577,7 +605,7 @@ public:
         if (!net) return false;
         char magic[4] = {};
         r.bytes(magic, 4);
-        if (std::memcmp(magic, "ZRUN", 4) || r.u32() != 6) { *err = "이전 학습 상태 형식입니다"; return false; }
+        if (std::memcmp(magic, "ZRUN", 4) || r.u32() != 7) { *err = "이전 학습 상태 형식입니다"; return false; }
         NetConfig nc;
         if (!cfg.valid(err) || !cfg.net_config(nc) || !(net->cfg == nc)) { *err = "설정과 저장된 망의 구조가 일치하지 않습니다"; return false; }
         gen=int(r.u32()); phase_=int(r.u32()); cycle_=r.u64(); phase_steps_=r.u64();
@@ -639,7 +667,7 @@ public:
     bool save(std::string* err) const {
         util::BinWriter b;
         net->write(b);
-        b.bytes("ZRUN", 4); b.u32(6);
+        b.bytes("ZRUN", 4); b.u32(7);
         b.u32(uint32_t(gen)); b.u32(uint32_t(phase_)); b.u64(cycle_); b.u64(phase_steps_);
         b.u64(games_); b.u64(samples_); b.u64(capped_); b.u64(search_cursor_);
         auto time = [&](double t) { b.u64(uint64_t(std::max(0.0, t) * 1000000)); };
@@ -908,7 +936,10 @@ private:
         for (size_t i = 0; i < jobs.size(); ++i)
             if (!cfg.puzzles || guard_.stopped() || !puzzle_slot(slots_ + i)) indices[i] = cursor++ % buf_.size();
         auto work = [&]() {
-            Agent learner(frozen, cfg.search_config());
+            Agent learner(frozen, cfg.search_config()), greedy(frozen, cfg.search_config());
+            SearchConfig audit;
+            audit.depth = 1; audit.nodes = audit.time_ms = 0;
+            Agent replies(frozen,audit);
             for (int i; !(stop && stop()) && (i = next++) < cfg.search_batch;) {
                 Work& job = jobs[size_t(i)];
                 util::Rng rng(cfg.seed ^ (0x544145ULL + search_adam_.t * 7919 + uint64_t(i) * 1000003));
@@ -922,22 +953,26 @@ private:
                 learner.evaluate(pos, nullptr, stop, &rng, &trace);
                 if (stop && stop()) return;
                 const auto proof = learner.proof();
-                const Move final = chosen_move(learner);
+                const int selected = learner.pick();
+                if (selected < 0) return;
+                const auto& action = learner.scores()[selected];
+                const Move final = action.move;
                 job.hit = job.puzzle && best_move(row, final);
-                // 실제 대국에서 실수로 진 경우에도 증명된 승리를 벌하지 않는다.
-                const auto observed = row.target();
-                auto y = observed;
-                if (proof != ProofStatus::UNKNOWN) {
-                    y = {};
-                    y[1 - int(proof)] = 1;
-                }
-                // 평균 WDL에 대한 교차 엔트로피 감소량. 로그를 취한 뒤 비율로 가중한다.
-                double prior = 0, backed = 0;
-                for (int k = 0; k < 3; ++k) {
-                    prior += y[k] * std::log(std::max(1e-6, learner.root_estimate().p[k]));
-                    backed += y[k] * std::log(std::max(1e-6, learner.backed().p[k]));
-                }
-                job.reward = backed - prior;
+                // 같은 예산에서 실전 선택을 독립적으로 구한다. 두 탐색은 서로의 트리를 공유하지 않는다.
+                greedy.new_game();
+                const int base = greedy.choose(pos,nullptr,0,nullptr,stop);
+                if (base < 0 || (stop && stop())) return;
+                const auto& reference = greedy.scores()[base];
+                double win = 0, baseline = 0;
+                int audit_nodes = 0;
+                if (!audit_move(pos,action,replies,stop,win,audit_nodes)) return;
+                if (reference.move == final) {
+                    // 같은 수라면 어느 쪽이든 발견한 확정 증명을 공유해 동일하게 채점한다.
+                    if (reference.proof != ProofStatus::UNKNOWN)
+                        win = reference.proof == ProofStatus::WIN ? 1.0 : 0.0;
+                    baseline = win;
+                } else if (!audit_move(pos,reference,replies,stop,baseline,audit_nodes)) return;
+                job.reward = win - baseline;
                 auto optimal = [&](Move m) {
                     if (proof == ProofStatus::WIN) {
                         for (const auto& e : learner.scores()) if (e.move == m) return e.proof == ProofStatus::WIN;
@@ -958,7 +993,8 @@ private:
                 }
                 std::ostringstream tr;
                 tr << cycle_ << ',' << search_adam_.t+1 << ',' << job.puzzle << ',' << index << ','
-                   << observed[0] << ',' << observed[1] << ',' << observed[2] << ',' << int(proof) << ',' << -prior << ',' << -backed << ','
+                   << int(proof) << ',' << win << ',' << baseline << ',' << audit_nodes << ','
+                   << greedy.nodes() << ',' << uint16_t(reference.move) << ','
                    << job.reward << ',' << learner.nodes() << ',' << uint16_t(final);
                 job.trace = tr.str();
                 job.complete = true;
@@ -981,7 +1017,7 @@ private:
         search_cursor_ = cursor;
         slots_ += jobs.size();
         for (const Work& job : jobs)
-            append("search_trace.csv","cycle,step,puzzle,index,win,draw,loss,proof,prior_ce,backed_ce,reward,nodes,move",job.trace);
+            append("search_trace.csv","cycle,step,puzzle,index,proof,worst_win,baseline_win,audit_nodes,baseline_nodes,baseline_move,reward,nodes,move",job.trace);
         std::ostringstream result;
         result << cycle_ << ',' << search_adam_.t << ',' << jobs.size()-puzzles << ',' << puzzles << ',' << hits
                << ',' << reward/jobs.size() << ',' << std::sqrt(g2) << ',' << lr;

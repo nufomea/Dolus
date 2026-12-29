@@ -67,7 +67,7 @@ publish() {
 
 case "${1:-}" in
 protocol)
-    echo 8
+    echo 9
     ;;
 prepare)
     gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "$DESC" --latest=false

@@ -28,6 +28,26 @@ inline bool zero_mcts_tests(std::string& msg) {
     sum.add(parent);
     if (!check(close(sum.mean(2).q(), 0) && close(sum.mean(2).r(), .0035), "MCTS 결과별 가중합")) return false;
 
+    // A는 협조 응수에 승률 95%, 최선 응수에 5%. B는 어느 쪽도 40% 이상.
+    Node tree;
+    tree.edges.resize(2);
+    for (int i=0; i<2; ++i) {
+        Edge& e = tree.edges[i];
+        e.visits = 2;
+        e.child = std::make_unique<Node>();
+        e.child->edges.resize(2);
+        for (int j=0; j<2; ++j) {
+            auto& reply = e.child->edges[j];
+            reply.visits = 1;
+            reply.child = std::make_unique<Node>();
+            const double win = i ? (j ? .4 : .5) : (j ? .05 : .95);
+            reply.child->minimax.p = {win, 1-win, 0};
+        }
+        e.child->minimax = minimax_value(*e.child,1);
+    }
+    if (!check(close(line_value(tree.edges[0]).p[0],.05) && close(minimax_value(tree,0).p[0],.4),
+               "협조 응수를 배제한 루트 승률 미니맥스")) return false;
+
     // 자식 결과는 차례를 바꾸어 얻고, 알려진 일부 승패로 전체 포지션을 확정하지 않는다.
     Node n;
     n.edges.resize(3);
@@ -91,6 +111,13 @@ inline bool zero_mcts_tests(std::string& msg) {
     if (!check(a.pick(&rng, .03) >= 0, "표본 수 선택")) return false;
 
     // 실제 같은 탐색 경로·수 선택 분포에서 캐시 사용 여부를 비교한다.
+    SearchConfig changed = sc;
+    changed.cpuct = 999; changed.kappa = 100; changed.lambda = 1;
+    Agent independent(net,changed);
+    independent.evaluate(pos);
+    for (size_t i=0; i<a.scores().size(); ++i)
+        if (!check(independent.scores()[i].visits == a.scores()[i].visits &&
+                   independent.scores()[i].score == a.scores()[i].score, "PUCT 계수 독립성")) return false;
     SearchConfig noCache = sc; noCache.use_cache = false;
     Agent uncached(net, noCache);
     util::Rng crng(21), nrng(21);

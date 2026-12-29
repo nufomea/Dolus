@@ -1,11 +1,11 @@
 // ======================================================================
 // Dolus TAE — src/zero/agent.h
 // ======================================================================
-// 책임: 평가망과 학습된 PUCT 잔차로 탐색하고 예산을 제한한다.
+// 책임: 평가망과 독립 탐색망으로 탐색하고 예산을 제한한다.
 //   - 간선 통계는 수를 두는 쪽 관점. WDL 의 승·패를 바꾸고, 결과별
 //     진척도는 매 반수 0.01씩 감소시키고 0에서 자른다.
 //   - 증명은 실제 규칙의 종국 및 자식 증명으로만 전파한다. 신경망은 증명하지 않는다.
-//   - 탐색 중에는 PUCT 보너스, 최종 수 선택에는 방문 수 신뢰도 감점을 사용한다.
+//   - 학습 모드에서는 탐색망만 확장 순위를 정하고, 최종 수는 루트 승률의 미니맥스로 정한다.
 // 정확한 종국과 탐색으로 알아낸 승패를 구별한다. 실제 대국은 종국까지 계속한다.
 // 구현 규칙: 헤더 구현, namespace dolus::zero, 상대 경로 include.
 // ======================================================================
@@ -46,7 +46,7 @@ inline ProofStatus opposite(ProofStatus p) { return p == ProofStatus::UNKNOWN ? 
 
 struct MoveScore {
     Move move = MOVE_NONE;
-    float score = 0;  // S (신뢰도 감점을 포함하는 수 선택 점수)
+    float score = 0;  // TAE는 미니맥스 승률, PUCT 비교 모드는 신뢰도 감점 점수
     bool exact = false; // 바로 이 수로 실제 대국이 끝나는 경우만 true
     std::array<float, WDL_NB> wdl{};
     std::array<float, WDL_NB> progress{};
@@ -115,7 +115,7 @@ struct Node {
     int distance = 0; // 증명된 수순의 거리(미탐색 최단 DTM 을 보장하지는 않음)
     int visits = 0; // 자식 간선을 지난 횟수
     float parent_prior=1.f;
-    Value estimate, sum;
+    Value estimate, sum, minimax;
     std::vector<Edge> edges;
 };
 inline ProofStatus Edge::proof() const { return child ? opposite(child->proof) : ProofStatus::UNKNOWN; }
@@ -144,6 +144,28 @@ inline Value proven_value(ProofStatus proof, int distance) {
 inline Value edge_value(const Edge& e) {
     if (e.proof() != ProofStatus::UNKNOWN) return proven_value(e.proof(), 1 + e.child->distance);
     return e.sum.mean(e.visits);
+}
+
+// 값은 항상 현재 차례 관점. 홀수 깊이에서는 현재 쪽의 패배율이 루트 승률이다.
+// 상대가 무승부를 택해도 루트의 승리를 막을 수 있으므로 1 - 상대 승률을 쓰지 않는다.
+inline bool improves(const Value& a, const Value& b, int depth) {
+    if (depth % 2) return a.p[2] != b.p[2] ? a.p[2] < b.p[2] : a.p[0] > b.p[0];
+    return a.p[0] != b.p[0] ? a.p[0] > b.p[0] : a.p[2] < b.p[2];
+}
+inline Value line_value(const Edge& e) {
+    return e.proof() == ProofStatus::UNKNOWN ? e.child->minimax.parent() : edge_value(e);
+}
+inline Value minimax_value(const Node& n, int depth) {
+    if (n.proof != ProofStatus::UNKNOWN) return proven_value(n.proof,n.distance);
+    Value best = n.estimate;
+    bool seen = false;
+    for (const auto& e : n.edges) {
+        if (!e.visits) continue;
+        const auto v = line_value(e);
+        if (!seen || improves(v,best,depth)) best = v;
+        seen = true;
+    }
+    return best;
 }
 
 // 루트 선택 분포. 확정 결과 우선 → 방문/신뢰도 → 최고점 차이 → softmax.
@@ -223,9 +245,9 @@ public:
             LeafValue value;
             if(!simulate(root,pos,tokenScale,0,value)) break;
         }
-        // 모든 방문의 반수별 관점 반전 결과를 집계한다. 증명은 표본 평균에 우선한다.
+        // 미니맥스는 탐색한 가지에만 적용한다. 미방문 응수까지 증명한 것은 아니다.
         proof_ = root.proof;
-        backed_ = proof_ != ProofStatus::UNKNOWN ? proven_value(proof_, root.distance)
+        backed_ = cfg_.learned ? minimax_value(root,0) : proof_ != ProofStatus::UNKNOWN ? proven_value(proof_, root.distance)
                   : root.visits ? root.sum.mean(root.visits) : root.estimate;
         root_estimate_=root.estimate;root_=nullptr; trace_=nullptr; learning_rng_=nullptr; stop_={};
         if(root.terminal) return ms_;
@@ -236,10 +258,10 @@ public:
             m.exact = e.child && e.child->terminal;
             m.hasWDL = e.visits > 0 || m.proof != ProofStatus::UNKNOWN;
             if (m.hasWDL) {
-                const Value v = edge_value(e);
+                const Value v = cfg_.learned ? line_value(e) : edge_value(e);
                 m.q = float(v.q()); m.r = float(v.r());
                 double penalty = m.proof == ProofStatus::UNKNOWN ? cfg_.kappa / std::sqrt(double(e.visits)) : 0.0;
-                m.score = float(v.utility(cfg_.lambda) - penalty);
+                m.score = cfg_.learned ? float(v.p[0]) : float(v.utility(cfg_.lambda) - penalty);
                 for (int k = 0; k < WDL_NB; ++k) {
                     m.wdl[k] = float(v.p[k]);
                     m.progress[k] = v.p[k] > 0 ? float(v.pt[k] / v.p[k]) : 0;
@@ -287,7 +309,24 @@ private:
     using LeafValue = mcts_detail::Value;
 
     void build_policy(double temperature) {
-        mcts_detail::final_policy(ms_, cfg_.score_gap, temperature, prob_);
+        if (!cfg_.learned) {
+            mcts_detail::final_policy(ms_, cfg_.score_gap, temperature, prob_);
+            return;
+        }
+        // 루트는 탐색망의 우선순위와 별개로 최악 응수 뒤 승률이 가장 높은 수를 둔다.
+        mcts_detail::final_policy(ms_, 1, 0, prob_);
+        if (proof_ == ProofStatus::WIN) return;
+        int best = -1;
+        for (size_t i=0; i<ms_.size(); ++i) {
+            const auto& m = ms_[i];
+            if (!m.eligible || !m.hasWDL) continue;
+            if (best < 0 || m.wdl[0] > ms_[best].wdl[0] ||
+                (m.wdl[0] == ms_[best].wdl[0] && m.wdl[2] < ms_[best].wdl[2])) best = int(i);
+        }
+        if (best >= 0) for (size_t i=0; i<ms_.size(); ++i) {
+            ms_[i].eligible = int(i)==best;
+            prob_[i] = int(i)==best ? 1.0 : 0.0;
+        }
     }
 
     bool limited() const {
@@ -339,7 +378,7 @@ private:
                 unvisited.prior = e.prior;
                 c.moves.push_back(e.move);
                 c.input.push_back(inputs(start, unvisited, 0, start.estimate, -1));
-                c.prob.push_back(2 * (cfg_.cpuct * e.prior + net_->search.forward(c.input.back())));
+                c.prob.push_back(2 * net_->search.forward(c.input.back()));
             }
             const float mx = *std::max_element(c.prob.begin(), c.prob.end());
             for (float& x : c.prob) total += (x = std::exp(x - mx));
@@ -354,7 +393,7 @@ private:
     SearchInput inputs(const Node& n,const Edge& e,int depth,const LeafValue& rootBest,double best) const {
         SearchInput x{};
         const LeafValue par=n.visits?n.sum.mean(n.visits):n.estimate;
-        const LeafValue cur=e.visits?e.sum.mean(e.visits):LeafValue{};
+        const LeafValue cur=e.visits?mcts_detail::line_value(e):LeafValue{};
         x[0]=count(nodes_);x[1]=cfg_.nodes?float(cfg_.nodes-nodes_)/cfg_.nodes:1.f;
         x[2]=cfg_.time_ms?std::max(0.f,1.f-float(timer_.elapsed_ms())/cfg_.time_ms):1.f;
         x[3]=float(rootBest.p[0]);x[4]=float(rootBest.p[1]);x[5]=float(rootBest.p[2]);
@@ -376,31 +415,38 @@ private:
     bool simulate(Node& n,Position& pos,const float* tokenScale,int depth,LeafValue& result) {
         using namespace mcts_detail;
         if(limited())return false;
-        if(!n.expanded){result=expand(n,pos,tokenScale,depth);return true;}
+        if (!n.expanded) {
+            result = n.minimax = expand(n,pos,tokenScale,depth);
+            return true;
+        }
         if(n.proof!=ProofStatus::UNKNOWN||n.exhausted)return false;
-        const double explore=cfg_.cpuct*std::sqrt(1.0+n.visits);
-        double localBest=-1;
-        LeafValue rootBest=root_->estimate; double rootQ=-2;
-        for(const Edge& e:root_->edges)if(e.visits&&e.sum.mean(e.visits).q()>rootQ){rootBest=e.sum.mean(e.visits);rootQ=rootBest.q();}
-        for(const Edge& e:n.edges)if(e.visits)localBest=std::max(localBest,e.sum.mean(e.visits).q());
+        const bool use = cfg_.learned;
+        const LeafValue rootBest = use ? minimax_value(*root_,0) : LeafValue{};
+        const double localBest = use ? minimax_value(n,depth).q() : 0;
         std::vector<Edge*> candidates; std::vector<double> scores;
         SearchChoice choice;choice.depth=depth;
-        bool use=cfg_.learned&&(net_->search.steps||learning_rng_);
         std::array<float,SEARCH_H1> common{};SearchInput commonInput{};bool first=true;
         for(Edge& e:n.edges){
             if(e.proof()!=ProofStatus::UNKNOWN||(e.child&&e.child->exhausted))continue;
-            const double exploitation=e.visits?e.sum.mean(e.visits).utility(cfg_.lambda):0;
-            double u=exploitation+explore*e.prior/(1+e.visits);
-            if(use){
+            double u;
+            if (!use) {
+                const double q = e.visits ? e.sum.mean(e.visits).utility(cfg_.lambda) : 0;
+                u = q + cfg_.cpuct * std::sqrt(1.0+n.visits) * e.prior / (1+e.visits);
+            } else {
                 auto x=inputs(n,e,depth,rootBest,localBest);
                 if(first){commonInput=x;common=net_->search.common(x);first=false;}else std::copy_n(commonInput.begin(),SearchNet::COMMON,x.begin());
-                u+=net_->search.forward(x,nullptr,&common);
+                u=net_->search.forward(x,nullptr,&common);
                 if(trace_){choice.input.push_back(x);choice.moves.push_back(e.move);}
             }
             candidates.push_back(&e);scores.push_back(u);
         }
         if(candidates.empty()){update_proof(n);n.exhausted=true;return false;}
         size_t selected=size_t(std::max_element(scores.begin(),scores.end())-scores.begin());
+        if (use && !learning_rng_) {
+            // 초기 출력처럼 완전히 같은 우선순위일 때만 덜 방문한 후보를 먼저 본다.
+            for (size_t i=0; i<scores.size(); ++i)
+                if (scores[i]==scores[selected] && candidates[i]->visits<candidates[selected]->visits) selected=i;
+        }
         if(learning_rng_&&use) {
             const double mx=scores[selected]; double total=0;
             choice.prob.resize(scores.size());
@@ -423,6 +469,7 @@ private:
         }
         const LeafValue here=leaf.parent();e.backup(here);n.sum.add(here);++n.visits;
         update_proof(n);
+        if (use) n.minimax = minimax_value(n,depth);
         result=n.proof!=ProofStatus::UNKNOWN?proven_value(n.proof,n.distance):here;return true;
     }
 
