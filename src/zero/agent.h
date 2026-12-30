@@ -5,7 +5,7 @@
 //   - 간선 통계는 수를 두는 쪽 관점. WDL 의 승·패를 바꾸고, 결과별
 //     진척도는 매 반수 0.01씩 감소시키고 0에서 자른다.
 //   - 증명은 실제 규칙의 종국 및 자식 증명으로만 전파한다. 신경망은 증명하지 않는다.
-//   - 학습 모드에서는 탐색망만 확장 순위를 정하고, 최종 수는 루트 승률의 미니맥스로 정한다.
+//   - 학습 모드에서는 탐색망만 확장 순위를 정하고, 미니맥스 통계를 반영한 최종 순위로 수를 정한다.
 // 정확한 종국과 탐색으로 알아낸 승패를 구별한다. 실제 대국은 종국까지 계속한다.
 // 구현 규칙: 헤더 구현, namespace dolus::zero, 상대 경로 include.
 // ======================================================================
@@ -46,7 +46,7 @@ inline ProofStatus opposite(ProofStatus p) { return p == ProofStatus::UNKNOWN ? 
 
 struct MoveScore {
     Move move = MOVE_NONE;
-    float rank = 0;
+    float rank = 0, initialWin = 0;
     SearchInput decision{};
     float score = 0;  // TAE는 미니맥스 승률, PUCT 비교 모드는 신뢰도 감점 점수
     bool exact = false; // 바로 이 수로 실제 대국이 끝나는 경우만 true
@@ -118,6 +118,7 @@ struct Node {
     int visits = 0; // 자식 간선을 지난 횟수
     float parent_prior=1.f;
     Value estimate, sum, minimax;
+    std::array<float,CONTEXT> context{};
     std::vector<Edge> edges;
 };
 inline ProofStatus Edge::proof() const { return child ? opposite(child->proof) : ProofStatus::UNKNOWN; }
@@ -235,7 +236,7 @@ public:
     // tokenScale 을 바꿀 때에는 기존 트리와 임베딩 캐시의 결과를 사용하지 않는다.
     // Position 의 실제 반복 이력을 보존하는 do/undo 만 사용하므로 같은 FEN 만으로 판정하지 않는다.
     const std::vector<MoveScore>& evaluate(Position& pos, const float* tokenScale = nullptr,
-                                           const std::function<bool()>& stop = {}, util::Rng* learning_rng=nullptr, std::vector<SearchChoice>* trace=nullptr) {
+                                           const std::function<bool()>& stop = {}, util::Rng* learning_rng=nullptr, std::vector<SearchChoice>* trace=nullptr, SearchChoice* defense=nullptr) {
         using namespace mcts_detail;
         ms_.clear(); prob_.clear();
         Node root;
@@ -243,6 +244,40 @@ public:
         stop_ = stop; learning_rng_=learning_rng; trace_=trace;
         // 루트는 합법수/균등 사전확률을 확보한다. 이후 새 노드 평가 전마다 제한을 검사한다.
         expand(root, pos, tokenScale, 0);
+        if (defense) *defense = {};
+        // 한도 안에서 모든 첫 수를 먼저 비교한다. 작은 예산에서는 원래의 선택적 확장을 유지한다.
+        if (cfg_.learned && (!cfg_.nodes || cfg_.nodes > int(root.edges.size()))) {
+            for (auto& e : root.edges) {
+                if (limited() || root.proof != ProofStatus::UNKNOWN) break;
+                if (e.child) continue;
+                e.child = std::make_unique<Node>();
+                e.child->parent_prior = e.prior;
+                StateInfo si;
+                pos.do_move(e.move,si);
+                auto& child = *e.child;
+                child.minimax = expand(child,pos,tokenScale,1);
+                pos.undo_move(e.move);
+                const auto v = child.minimax.parent();
+                e.backup(v); root.sum.add(v); ++root.visits;
+                update_proof(root);
+            }
+            // 첫 수의 예상 승률이 가장 높은 가지에서, 아직 응수를 보기 전의 입력을 보존한다.
+            if (defense && root.proof == ProofStatus::UNKNOWN) {
+                const auto best = minimax_value(root,0);
+                for (size_t i=0;i<root.edges.size();++i) {
+                    auto& e = root.edges[i];
+                    if (!e.child || e.initial.p[0] != best.p[0] || e.proof()!=ProofStatus::UNKNOWN) continue;
+                    defense->chosen = i;
+                    defense->depth = 1;
+                    const Node& n = *e.child;
+                    for (const auto& reply : n.edges) {
+                        defense->moves.push_back(reply.move);
+                        defense->input.push_back(inputs(n,reply,1,best,n.estimate.q()));
+                    }
+                    break;
+                }
+            }
+        }
         if (!root.terminal) while(root.proof==ProofStatus::UNKNOWN && !root.exhausted && !limited()) {
             LeafValue value;
             if(!simulate(root,pos,tokenScale,0,value)) break;
@@ -256,7 +291,7 @@ public:
         ms_.reserve(root.edges.size());
         for (const Edge& e : root.edges) {
             MoveScore m;
-            m.move = e.move; m.visits = e.visits; m.prior = e.prior; m.proof = e.proof();
+            m.initialWin = float(e.initial.p[0]); m.move = e.move; m.visits = e.visits; m.prior = e.prior; m.proof = e.proof();
             m.exact = e.child && e.child->terminal;
             m.hasWDL = e.visits > 0 || m.proof != ProofStatus::UNKNOWN;
             if (m.hasWDL) {
@@ -361,6 +396,12 @@ private:
         if(cached){feature_hits_+=uint64_t(feature_cache_.hits);feature_misses_+=uint64_t(feature_cache_.misses);}
         const Features* f=&feats_;
         pass_.forward(*net_,&f,1,nullptr,tokenScale,nullptr,nullptr,nullptr,cached?&first_cache_:nullptr);
+        // 기본 128차원은 그대로, 넓은 실험망은 같은 슬롯별 평균으로 투영한다.
+        if (cfg_.learned) {
+            const auto& h = pass_.hidden(0);
+            for (size_t k=0;k<h.size();++k)
+                n.context[k%CONTEXT] += h[k] / (1 + (h.size()-1-k%CONTEXT)/CONTEXT);
+        }
         const auto* wdl=pass_.wdl_prob(0); const float t=pass_.progress_prob(0)[0];
         for(int k=0;k<3;++k){n.estimate.p[k]=wdl[k];n.estimate.pt[k]=wdl[k]*t;}
         for (auto& edge : n.edges) edge.prior = 1.f / n.edges.size();
@@ -379,7 +420,7 @@ private:
         if (trace_ && !depth && n.proof == ProofStatus::WIN) {
             SearchChoice c;
             Node start;
-            start.estimate = n.estimate;
+            start.estimate = n.estimate; start.context = n.context;
             double total = 0;
             for (const auto& e : n.edges) {
                 Edge unvisited;
@@ -418,6 +459,7 @@ private:
         const int from = from_sq(e.move), to = to_sq(e.move);
         x[32] = (from & 7) / 7.f; x[33] = (from >> 3) / 7.f;
         x[34] = (to & 7) / 7.f; x[35] = (to >> 3) / 7.f;
+        std::copy(n.context.begin(),n.context.end(),x.begin()+37);
         x[36] = move_flags(e.move) / 15.f;
         return x;
     }

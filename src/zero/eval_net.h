@@ -58,13 +58,13 @@ public:
         search.init(seed^0x544145ULL);
     }
     void write(util::BinWriter& b) const {
-        b.bytes("TAEN",4); b.u32(3); b.u32(cfg.d); b.u32(cfg.mlp); b.u32(cfg.tokens);
+        b.bytes("TAEN",4); b.u32(4); b.u32(cfg.d); b.u32(cfg.mlp); b.u32(cfg.tokens);
         b.u64(w.size()); b.f32_array(w.data(),w.size());
         b.u64(search.steps); b.u64(search.w.size()); b.f32_array(search.w.data(),search.w.size());
     }
     static std::shared_ptr<Net> read(util::BinReader& r,std::string* err=nullptr) {
         auto fail=[&](const char* m)->std::shared_ptr<Net>{if(err)*err=m;return {};};
-        char magic[4]={};r.bytes(magic,4);if(std::memcmp(magic,"TAEN",4)||r.u32()!=3) return fail("TAE 망 형식이 아닙니다 (새 실행 필요)");
+        char magic[4]={};r.bytes(magic,4);if(std::memcmp(magic,"TAEN",4)||r.u32()!=4) return fail("TAE 망 형식이 아닙니다 (새 실행 필요)");
         NetConfig c;c.d=int(r.u32());c.mlp=int(r.u32());c.tokens=r.u32();uint64_t n=r.u64();
         if(!r.ok()||!c.valid())return fail("TAE 망 구조 오류");
         auto net=std::make_shared<Net>(c);
@@ -149,6 +149,7 @@ public:
             if(tOut)std::fill_n(tOut+b*3,3,t);
         }
     }
+    const std::vector<float>& hidden(int b) const { return rows_[b].ch; }
     const float* wdl_prob(int b)const{return rows_[b].wdl.data();}
     const float* progress_prob(int b)const{return rows_[b].progress.data();}
     float wdl_nll(int b,int j)const{return -rows_[b].wdllog[j];}

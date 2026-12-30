@@ -236,17 +236,22 @@ inline bool read_policy(util::BinReader& r, const train::PackedSample& s, Policy
     return r.ok() && valid_policy(s, target);
 }
 
-// 수를 두는 쪽 기준. 확정 승리, 승률 우세 후보, 나머지 합법수 순으로 균등 추출한다.
+// 확정 승리는 우선한다. 그 외에는 90% 최고 승률(동률 무작위), 10% 균등 탐색.
 inline int rollout_pick(const std::vector<MoveScore>& moves, util::Rng& rng) {
-    std::vector<int> pool;
-    int best = -1;
-    for (size_t i = 0; i < moves.size(); ++i) {
+    std::vector<int> pool, top, wins;
+    float best = -1;
+    for (int i=0;i<int(moves.size());++i) {
         const auto& m = moves[i];
-        int rank = m.proof == ProofStatus::WIN ? 2 : int(m.wdl[0] > m.wdl[2]);
-        if (rank > best) { pool.clear(); best = rank; }
-        if (rank == best) pool.push_back(int(i));
+        if (m.proof == ProofStatus::WIN) wins.push_back(i);
+        if (m.proof == ProofStatus::LOSS) continue;
+        pool.push_back(i);
+        if (m.wdl[0] > best) { best = m.wdl[0]; top.clear(); }
+        if (m.wdl[0] == best) top.push_back(i);
     }
-    return pool.empty() ? -1 : pool[rng.uniform(pool.size())];
+    if (!wins.empty()) return wins[rng.uniform(wins.size())];
+    if (pool.empty()) return moves.empty() ? -1 : int(rng.uniform(moves.size()));
+    const auto& choices = rng.real01() < .1 ? pool : top;
+    return choices[rng.uniform(choices.size())];
 }
 
 // 학습 전용 채점. 선택을 마친 뒤에만 호출한다. 상대가 고를 수 있는 모든 즉시 응수
@@ -277,54 +282,20 @@ inline bool audit_move(Position& pos, const MoveScore& move, Agent& replies,
     return true;
 }
 
-// 깊이 2 PVS. 기준 수는 전수 채점하고 나머지는 현재 최고 승률 초과 여부만 검사한다.
-// MIN 노드에서 한 응수라도 기준 이하면 탈락한다. 통과한 수는 이미 모든 잎을
-// 보았으므로 최솟값이 정확하며 더 깊은 PVS와 달리 재탐색이 필요 없다.
-struct PvsTeacher {
-    std::vector<Move> hints;
-    Pass pass;
-    Features features;
-    int best = -1, nodes = 0;
-    double value = 0;
-
-    bool find(Position& pos, const Net& net, const std::vector<MoveScore>& moves,
-              int base, double baseline, const std::function<bool()>& stop) {
-        best = base;
-        hints.assign(moves.size(),MOVE_NONE);
-        value = baseline;
-        nodes = 0;
-        for (int i = 0; i < int(moves.size()); ++i) {
-            const auto& m = moves[i];
-            if (i == base || m.proof != ProofStatus::UNKNOWN || value >= 1) continue;
-            StateInfo child;
-            pos.do_move(m.move,child);
-            float result = 0;
-            double low = 1;
-            if (terminal_after(pos,result)) low = result == 1 ? 1 : 0;
-            else for (const auto& reply : MoveList<LEGAL>(pos)) {
-                if (stop && stop()) { pos.undo_move(m.move); return false; }
-                StateInfo leaf;
-                const double previous = low;
-                pos.do_move(reply.move,leaf);
-                ++nodes;
-                // 두 반수 뒤 차례는 루트와 같다. 상대의 즉시 메이트와 무승부는 모두 승률 0.
-                if (terminal_after(pos,result)) low = 0;
-                else {
-                    extract(board_of(pos),features,net.cfg.kind,net.cfg.tokens);
-                    const Features* f = &features;
-                    pass.forward(net,&f,1);
-                    low = std::min(low,double(pass.wdl_prob(0)[WDL_WIN]));
-                }
-                if (low < previous) hints[i] = reply.move;
-                pos.undo_move(reply.move);
-                if (low <= value) break;
-            }
-            pos.undo_move(m.move);
-            if (low > value) { value = low; best = i; }
-        }
-        return !(stop && stop());
-    }
-};
+// 반박 수는 상대 노드에서만 지도한다. 자식이 하나뿐이면 순위를 바꿀 수 없다.
+inline bool teach_reply(const SearchNet& net, const SearchChoice& node, Move reply,
+                        float scale, std::vector<float>& grad) {
+    if (node.moves.size() < 2 || std::find(node.moves.begin(),node.moves.end(),reply)==node.moves.end())
+        return false;
+    std::vector<float> scores;
+    for (const auto& x : node.input) scores.push_back(net.forward(x));
+    const float mx = *std::max_element(scores.begin(),scores.end());
+    double total = 0;
+    for (float& x : scores) total += (x = std::exp(x-mx));
+    for (size_t i=0;i<scores.size();++i)
+        net.backward(node.input[i],scale*(float(scores[i]/total)-float(node.moves[i]==reply)),grad);
+    return true;
+}
 
 // 실전과 동일한 트리에서 더 좋은 수의 최종 순위를 직접 올린다.
 // 미방문이면 첫 확장 지도도 함께 적용해 다음 탐색에서 선택 가능하게 한다.
@@ -908,7 +879,7 @@ public:
         out<<dir_<<": TAE 사이클 "<<cycle_<<", 단계 "<<names[phase_]<<" "<<phase_steps_<<"/"<<goal()
            <<", 세대 "<<gen<<", 게임 "<<games_<<" (미확정 "<<capped_<<"), 포지션 "<<samples_<<", 버퍼 "<<buf_.size()
            <<", 학습 시간 "<<std::fixed<<std::setprecision(2)<<seconds_/3600<<"시간\n"
-           <<"  평가망 "<<net->cfg.d<<"→"<<net->cfg.mlp<<" ("<<net->w.size()<<"개), 탐색망 32→8 ("<<net->search.w.size()<<"개)\n"
+           <<"  평가망 "<<net->cfg.d<<"→"<<net->cfg.mlp<<" ("<<net->w.size()<<"개), 탐색망 64→32 ("<<net->search.w.size()<<"개)\n"
            <<"  노드 "<<cfg.search_nodes<<", 깊이 "<<cfg.search_depth<<", 시간 ms "<<cfg.search_time_ms<<", T "<<cfg.temp<<"\n"
            <<"  평가 optimizer step "<<adam_.t<<", 탐색 optimizer step "<<search_adam_.t<<", 퍼즐 "<<(!cfg.puzzles ? "꺼짐" : guard_.stopped() ? "중단" : "학습")
            <<", 다음 lr "<<std::setprecision(8)<<zero_lr(cfg,adam_.t)<<", 탐색 자가대국 표본 수 "<<search_cursor_<<"\n  최고: ";
@@ -986,7 +957,7 @@ private:
             int hit = 0;
             double reward = 0;
             std::vector<float> grad = std::vector<float>(SearchNet::COUNT);
-            std::string trace, pvs, deep;
+            std::string trace, pvs, deep, signal;
         };
         std::vector<Work> jobs(static_cast<size_t>(cfg.search_batch));
         std::atomic<int> next{0};
@@ -1000,7 +971,7 @@ private:
             SearchConfig audit;
             audit.learned = false; audit.depth = 1; audit.nodes = audit.time_ms = 0;
             Agent replies(frozen,audit);
-            PvsTeacher teacher;
+            DeepTeacher teacher;
             DeepTeacher verifier;
             for (int i; !(stop && stop()) && (i = next++) < cfg.search_batch;) {
                 Work& job = jobs[size_t(i)];
@@ -1022,7 +993,9 @@ private:
                 job.hit = job.puzzle && best_move(row, final);
                 // 같은 예산에서 실전 선택을 독립적으로 구한다. 두 탐색은 서로의 트리를 공유하지 않는다.
                 greedy.new_game();
-                const int base = greedy.choose(pos,nullptr,0,nullptr,stop);
+                SearchChoice defense;
+                greedy.evaluate(pos,nullptr,stop,nullptr,nullptr,&defense);
+                const int base = greedy.pick();
                 if (base < 0 || (stop && stop())) return;
                 const auto& reference = greedy.scores()[base];
                 double win = 0, baseline = 0;
@@ -1037,14 +1010,16 @@ private:
                 job.reward = win - baseline;
                 int better = -1;
                 if (!job.puzzle && proof == ProofStatus::UNKNOWN && greedy.proof() == ProofStatus::UNKNOWN) {
-                    if (!teacher.find(pos,*frozen,greedy.scores(),base,baseline,stop)) return;
+                    const int leader = defense.moves.empty() ? -1 : int(defense.chosen);
+                    if (!teacher.find(pos,*frozen,greedy.scores(),base,leader,{},std::numeric_limits<int>::max(),stop,2,leader)) return;
+                    const DeepTeacher* active = &teacher;
                     const auto& moves = greedy.scores();
                     int target = teacher.best;
                     // 섞인 표본 20개마다 한 번, 교정 후보는 추가 한 번 검사한다.
                     // 저장한 슬롯을 사용하므로 스레드 수와 재개 시점에 무관하다.
                     const auto slot = (slots_ + i) % 20;
                     if (slot == 0 || (slot == 10 && target != base)) {
-                        const bool done = verifier.find(pos,*frozen,moves,base,target,teacher.hints,16384,stop);
+                        const bool done = verifier.find(pos,*frozen,moves,base,target,teacher.replies,16384,stop,4,leader);
                         if (stop && stop()) return;
                         std::ostringstream log;
                         log << index << ',' << verifier.nodes << ',' << verifier.evaluations << ','
@@ -1052,13 +1027,30 @@ private:
                         if (done) {
                             log << uint16_t(moves[verifier.best].move) << ',' << (target != verifier.best)
                                 << ',' << verifier.value;
+                            active = &verifier;
                             target = verifier.best;
                         } else log << ",,"; // 중단한 깊이 4의 부분 결과는 폐기한다.
                         job.deep = log.str();
                     }
+                    bool taught = false;
+                    if (leader >= 0 && active->leaderWin < moves[leader].initialWin)
+                        taught = teach_reply(frozen->search,defense,active->replies[leader],
+                                             1.f/cfg.search_batch,job.grad);
+                    std::ostringstream detail;
+                    detail << index << ',' << (active == &teacher ? 2 : 4) << ',' << active->qnodes << ','
+                           << (leader < 0 ? 0 : uint16_t(moves[leader].move)) << ','
+                           << (leader < 0 ? -1.f : moves[leader].initialWin) << ',' << active->leaderWin << ','
+                           << (leader < 0 ? 0 : uint16_t(active->replies[leader])) << ',' << taught << ','
+                           << uint16_t(moves[target].move) << ',' << active->value << ',' << active->baseWin;
+                    job.signal = detail.str();
                     job.pvs = std::to_string(teacher.nodes) + "," + std::to_string(teacher.value) + ","
                         + std::to_string(uint16_t(moves[teacher.best].move)) + ","
                         + std::to_string(teacher.best != base);
+                    // 이미 실전에서 대안을 선택한 경우에도 깊이 1 선두보다 나은 근거를 보존한다.
+                    if (leader >= 0 && leader != base && active->value > active->leaderWin) {
+                        better = target;
+                        teach_choice(frozen->search,moves[target],moves[leader],1.f/cfg.search_batch,job.grad);
+                    }
                     if (target != base) {
                         better = target;
                         teach_choice(frozen->search,greedy.scores()[better],reference,
@@ -1118,6 +1110,9 @@ private:
         search_cursor_ = cursor;
         slots_ += jobs.size();
         for (const Work& job : jobs) {
+            if (!job.signal.empty())
+                append("signals.csv","cycle,step,index,depth,qnodes,leader,initial,verified,reply,taught,target,win,base_win",
+                       std::to_string(cycle_) + "," + std::to_string(search_adam_.t) + "," + job.signal);
             if (!job.deep.empty())
                 append("pvs4.csv","cycle,step,index,nodes,evals,tt_hits,complete,move2,move4,changed,win4",
                        std::to_string(cycle_) + "," + std::to_string(search_adam_.t) + "," + job.deep);

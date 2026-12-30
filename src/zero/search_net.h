@@ -1,6 +1,6 @@
 // ======================================================================
 // Dolus TAE — src/zero/search_net.h
-// 책임: 노드 통계에서 탐색 우선순위를 계산하는 32→8 MLP와 역전파.
+// 책임: 노드 통계에서 탐색 우선순위를 계산하는 64→32 MLP와 역전파.
 // 탐색 점수는 대국의 수 평가와 다르며, 최악 응수 뒤 승률 차이와 증명된 수으로 학습한다.
 // ======================================================================
 #pragma once
@@ -12,7 +12,7 @@
 #include "../core/types.h"
 
 namespace dolus::zero {
-constexpr int SEARCH_INPUTS = 37, SEARCH_H1 = 32, SEARCH_H2 = 8;
+constexpr int CONTEXT = 128, SEARCH_INPUTS = 37 + CONTEXT, SEARCH_H1 = 64, SEARCH_H2 = 32;
 using SearchInput = std::array<float, SEARCH_INPUTS>;
 struct SearchNet {
     static constexpr size_t B1=SEARCH_INPUTS*SEARCH_H1, W2=B1+SEARCH_H1,
@@ -34,6 +34,7 @@ struct SearchNet {
         std::array<float,SEARCH_H1> a{};
         for(int j=0;j<SEARCH_H1;++j) {
             float z=w[B1+j]; for(int k=0;k<COMMON;++k) z+=w[size_t(j)*SEARCH_INPUTS+k]*x[k];
+            for(int k=37;k<SEARCH_INPUTS;++k) z+=w[size_t(j)*SEARCH_INPUTS+k]*x[k];
             a[j]=z;
         }
         return a;
@@ -42,7 +43,7 @@ struct SearchNet {
         Cache local; Cache& c=cache?*cache:local;
         auto p=prefix?*prefix:common(x);
         for(int j=0;j<SEARCH_H1;++j) {
-            float z=p[j]; for(int k=COMMON;k<SEARCH_INPUTS;++k) z+=w[size_t(j)*SEARCH_INPUTS+k]*x[k];
+            float z=p[j]; for(int k=COMMON;k<37;++k) z+=w[size_t(j)*SEARCH_INPUTS+k]*x[k];
             c.a[j]=(z>=0?z:.1f*z);
         }
         for(int j=0;j<SEARCH_H2;++j) {

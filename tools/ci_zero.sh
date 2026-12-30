@@ -32,7 +32,7 @@ fetch() {  # $1 실행 → runs/<run>. 상태가 없을 때만 1 (그 밖의 오
     if ! grep -Fxq -- "$1-state.tar.gz" <<< "$names"; then
         # 상태가 없어도 일부 릴리스 자산이 남은 실행 이름은 새 실행에 재사용하지 않는다.
         local suffix
-        for suffix in .d4 -best.d4 -log.csv -eval.csv -search.csv -search_trace.csv -search_validation.csv -correction.csv -wdl.csv -validation.csv -stats.txt -stats.csv -vs3.txt -puct.txt; do
+        for suffix in .d4 -best.d4 -log.csv -eval.csv -search.csv -search_trace.csv -search_validation.csv -pvs.csv -pvs4.csv -signals.csv -correction.csv -wdl.csv -validation.csv -stats.txt -stats.csv -vs3.txt -puct.txt; do
             if grep -Fxq -- "$1$suffix" <<< "$names"; then
                 die "상태 없는 기존 결과가 있습니다: $1 (새 이름을 사용하세요)"
             fi
@@ -55,7 +55,7 @@ publish() {
     cp "runs/$run/net.d4" "$WORK/$run.d4"
     cp "runs/$run/best.d4" "$WORK/$run-best.d4"
     local files=("$WORK/$run-state.tar.gz" "$WORK/$run.d4" "$WORK/$run-best.d4")
-    for k in log eval search search_trace search_validation wdl; do
+    for k in log eval search search_trace search_validation pvs pvs4 signals wdl; do
         if [ -e "runs/$run/$k.csv" ]; then
             cp "runs/$run/$k.csv" "$WORK/$run-$k.csv"
             files+=("$WORK/$run-$k.csv")
@@ -67,7 +67,7 @@ publish() {
 
 case "${1:-}" in
 protocol)
-    echo 9
+    echo 10
     ;;
 prepare)
     gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "$DESC" --latest=false

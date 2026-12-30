@@ -2158,11 +2158,14 @@ inline std::vector<TestCase> all_tests() {
         std::vector<zero::MoveScore> moves(3);
         moves[1].wdl = {.6f,.3f,.1f};
         moves[2].wdl = {.1f,.3f,.6f};
-        for (int i=0; i<64; ++i) DOLUS_CHECK(zero::rollout_pick(moves,rng)==1);
+        moves[0].wdl = {.5f,.4f,.1f};
+        int top = 0;
+        for (int i=0; i<1000; ++i) top += zero::rollout_pick(moves,rng)==1;
+        DOLUS_CHECK(top > 880 && top < 990);
         moves[2].proof = zero::ProofStatus::WIN;
         DOLUS_CHECK(zero::rollout_pick(moves,rng)==2);
         moves[2].proof = zero::ProofStatus::UNKNOWN;
-        moves[1].wdl = moves[2].wdl;
+        moves[0].wdl = moves[1].wdl = moves[2].wdl;
         int seen = 0, puzzles = 0;
         for (int i=0; i<100; ++i) {
             seen |= 1 << zero::rollout_pick(moves,rng);

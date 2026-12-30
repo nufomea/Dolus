@@ -116,16 +116,16 @@ inline bool zero_mcts_tests(std::string& msg) {
             if (!audit_move(pos,moves[i],replies,{},exact[i],cost)) return check(false,"전수 채점");
         const int worst = int(std::min_element(exact.begin(),exact.end()) - exact.begin());
         const double best = *std::max_element(exact.begin(),exact.end());
-        PvsTeacher teacher;
-        if (!check(teacher.find(pos,*model,moves,worst,exact[worst],{}) &&
+        DeepTeacher teacher;
+        if (!check(teacher.find(pos,*model,moves,worst,-1,{},16384,{},2,-1,0) &&
                    teacher.best != worst && close(teacher.value,best) && close(exact[teacher.best],best),
                    "PVS 전수 검사 일치")) return false;
-        if (!check(!teacher.find(pos,*model,moves,worst,exact[worst],[]{return true;}) &&
+        if (!check(!teacher.find(pos,*model,moves,worst,-1,{},16384,[]{return true;}) &&
                    pos.key() == key && pos.state() == &si, "PVS 중단 시 복원")) return false;
         int before = student.pick();
         for (int step = 0; step < 500; ++step) {
             const int b = student.choose(pos);
-            if (!teacher.find(pos,*model,student.scores(),b,exact[b],{})) return false;
+            if (!teacher.find(pos,*model,student.scores(),b,-1,{},16384,{},2,-1,0)) return false;
             if (teacher.best == b) break;
             std::vector<float> grad(SearchNet::COUNT);
             teach_choice(model->search,student.scores()[teacher.best],student.scores()[b],1,grad);
@@ -169,13 +169,43 @@ inline bool zero_mcts_tests(std::string& msg) {
             }
             return v;
         };
-        if (!check(deep.find(board,*net,moves,0,1,{},16384,{}) && close(deep.value,full(4)) &&
+        if (!check(deep.find(board,*net,moves,0,1,{},16384,{},4,-1,0) && close(deep.value,full(4)) &&
                    deep.hits > 0 && board.key() == start, "깊이 4 PVS와 전수 미니맥스 일치")) return false;
         StateInfo child;
         board.do_move(moves[deep.best].move,child);
         const float selected = full(3);
         board.undo_move(moves[deep.best].move);
         if (!check(close(selected,deep.value),"깊이 4 최선수 일치")) return false;
+    }
+    {
+        Agent survey(net,SearchConfig{});
+        SearchChoice defense;
+        const auto& root = survey.evaluate(pos,nullptr,{},nullptr,nullptr,&defense);
+        if (!check(!defense.moves.empty() && survey.nodes() <= 128, "첫 수 조사와 반박 표본")) return false;
+        const int leader = int(defense.chosen);
+        for (const auto& m : root)
+            if (!check(m.visits && m.initialWin <= root[leader].initialWin, "깊이 1 최고 승률")) return false;
+        Features features;
+        extract(board_of(pos),features,net->cfg.kind,net->cfg.tokens);
+        const Features* f = &features;
+        Pass pass;
+        pass.forward(*net,&f,1);
+        if (!check(std::equal(pass.hidden(0).begin(),pass.hidden(0).end(),root[0].decision.begin()+37),
+                   "평가망 출력 직전 특징 전달")) return false;
+        DeepTeacher teacher;
+        if (!check(teacher.find(pos,*net,root,survey.pick(),leader,{},100000,{},2,leader) &&
+                   teacher.leaderWin >= 0 && teacher.value >= teacher.leaderWin &&
+                   teacher.value >= teacher.baseWin, "선두 반박과 개선 수 동시 채점")) return false;
+        std::vector<float> grad(SearchNet::COUNT);
+        if (!check(teach_reply(net->search,defense,teacher.replies[leader],1,grad) &&
+                   std::any_of(grad.begin(),grad.end(),[](float g){ return g != 0; }),
+                   "상대 응수에서 반박 기울기")) return false;
+        Position tactic;
+        StateInfo state;
+        if (!tactic.set("7k/6p1/5KQ1/8/8/8/8/8 w - - 0 1",state)) return false;
+        const auto key0 = tactic.key();
+        if (!check(teacher.search(tactic,*net,0,-1,2,100000,{}) == 1 &&
+                   tactic.key() == key0 && tactic.state() == &state, "정적 탐색 체크 회피와 잡는 메이트")) return false;
     }
     int visits = 0;
     for (const auto& m : a.scores()) {
