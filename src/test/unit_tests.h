@@ -2192,7 +2192,7 @@ inline std::vector<TestCase> all_tests() {
             int sync() override{if(str().find(key)!=std::string::npos)stop=true;return 0;}
         };
         const int rc=std::system("rm -rf runs/.tae-test");(void)rc;
-        zero::ZeroConfig c;c.eval_hidden1=c.eval_hidden2=16;c.buffer=13;c.epochs=2;c.eval_buffers=2;c.search_steps=0;c.search_batch=5;
+        zero::ZeroConfig c;c.eval_hidden1=c.eval_hidden2=16;c.buffer=13;c.epochs=2;c.search_steps=2;c.search_batch=5;
         c.puzzle_samples=24;c.validation_samples=12;c.pretrain_mate=1;c.games_per_gen=8;c.max_plies=300;c.batch=8;c.search_nodes=8;
         c.eval_minutes=0;c.keep_minutes=0;
         DOLUS_CHECK(!c.puzzles);
@@ -2202,26 +2202,32 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK_MSG(r.train(1,10,sink,&stop,&msg),msg);
         DOLUS_CHECK(r.phase()==1&&r.optimizer_steps()==0&&r.net->search.w==search0&&r.net->w==eval0);
         zero::ZeroRun q(".tae-test");DOLUS_CHECK_MSG(q.open(&msg),msg);const auto eval=q.net->w;
-        stop=false;StopAt sb2(stop,"평가망 학습 완료");std::ostream sink2(&sb2);
-        DOLUS_CHECK_MSG(q.train(1,20,sink2,&stop,&msg),msg);DOLUS_CHECK(q.phase()==2&&q.search_optimizer_steps()==0&&q.optimizer_steps()==8&&q.net->w!=eval&&q.net->search.w!=search0&&q.cycle()==1);
-        zero::ZeroRun again(".tae-test");DOLUS_CHECK_MSG(again.open(&msg),msg);const auto fixed=again.net->w;
+        stop=false;StopAt sb2(stop,"평가망 버퍼 완료 2");std::ostream sink2(&sb2);
+        DOLUS_CHECK_MSG(q.train(1,20,sink2,&stop,&msg),msg);
+        DOLUS_CHECK(q.phase()==0 && q.optimizer_steps()==8 && q.search_optimizer_steps()==0);
+        DOLUS_CHECK(q.net->w!=eval && q.net->search.w==search0);
+        const auto fixed=q.net->w;
+        zero::ZeroRun search(".tae-test/search");
+        c.eval_source=q.net_path();
+        c.eval_hidden1=c.eval_hidden2=128;
+        DOLUS_CHECK_MSG(search.create(c,&msg),msg);
+        DOLUS_CHECK(search.net->w==fixed && search.net->search.w!=search0 && search.optimizer_steps()==0);
         stop=false;StopAt sb3(stop,"사이클 완료");std::ostream sink3(&sb3);
-        DOLUS_CHECK_MSG(again.train(1,10,sink3,&stop,&msg),msg);
-        DOLUS_CHECK(again.phase()==0&&again.cycle()==2&&again.optimizer_steps()==8&&again.search_optimizer_steps()==6&&again.net->w==fixed);
-        zero::ZeroRun reused(".tae-test");
+        DOLUS_CHECK_MSG(search.train(1,10,sink3,&stop,&msg),msg);
+        DOLUS_CHECK(search.net->w==fixed && search.search_optimizer_steps()==2);
+        // 원본이 변경되어도 탐색 실행은 자신의 사본으로 재개한다.
+        q.net->w[0]+=1.f;
+        DOLUS_CHECK(q.net->save(q.net_path()));
+        zero::ZeroRun reused(".tae-test/search");
         DOLUS_CHECK_MSG(reused.open(&msg),msg);
-        DOLUS_CHECK(reused.net->search.w==again.net->search.w && reused.net->w==fixed);
+        DOLUS_CHECK(reused.net->search.w==search.net->search.w && reused.net->w==fixed);
         stop=false;StopAt sb4(stop,"사이클 완료");std::ostream sink4(&sb4);
         DOLUS_CHECK_MSG(reused.train(1,15,sink4,&stop,&msg),msg);
-        DOLUS_CHECK(reused.cycle()==3 && reused.optimizer_steps()==8 && reused.search_optimizer_steps()==12);
-        DOLUS_CHECK(reused.net->w==fixed && reused.net->search.steps==12);
-        std::ifstream stats(q.dir()+"/search.csv");
-        std::string line;
-        std::getline(stats,line);
-        std::getline(stats,line); DOLUS_CHECK(line.find("1,1,5,0,")==0);
-        std::getline(stats,line); DOLUS_CHECK(line.find("1,2,5,0,")==0);
-        DOLUS_CHECK(!util::file_exists(q.dir()+"/search_validation.csv"));
-        DOLUS_CHECK(util::file_exists(again.best_path())&&util::file_exists(again.net_path())&&!util::file_exists(again.dir()+"/puzzle.d4data"));
+        DOLUS_CHECK(reused.cycle()==2 && reused.optimizer_steps()==0 && reused.search_optimizer_steps()==4);
+        DOLUS_CHECK(reused.net->w==fixed && !util::file_exists(reused.dir()+"/wdl.csv"));
+        DOLUS_CHECK(!util::file_exists(q.dir()+"/search.csv"));
+        DOLUS_CHECK(!util::file_exists(reused.dir()+"/search_validation.csv"));
+        DOLUS_CHECK(util::file_exists(reused.best_path()) && util::file_exists(reused.net_path()));
         const int rc2=std::system("rm -rf runs/.tae-test");(void)rc2;return true;
     }});
 

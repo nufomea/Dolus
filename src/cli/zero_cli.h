@@ -18,7 +18,7 @@ namespace dolus::cli {
 
 inline int zero_usage(std::ostream& out) {
     out << "Dolus TAE: 증분 평가망 + 인공 탐색망 (docs/DOLUS4.md)\n"
-           "  zero new <실행> [키=값 ...]            새 학습 실행 만들기 (키는 zero config <실행>)\n"
+           "  zero new <실행> [키=값 ...]            평가망 학습 생성 (탐색 전용은 eval_source=<망.d4> 지정)\n"
            "  zero train <실행> [sec N] [threads N]  시간 기반 학습 시작/이어하기. 실행 중 stop: 안전하게 저장\n"
            "  zero config <실행> [키=값 ...]         설정 보기 / 바꾸기 (망 구조는 바꿀 수 없음)\n"
            "  zero status <실행>\n"

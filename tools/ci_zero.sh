@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dolus TAE — GitHub Actions 시간 기반 학습
 #
-# tae-net 릴리스: <run>-state.tar.gz (이어하기 상태·퍼즐·교차 학습 자료), <run>.d4 (최신 망),
+# tae-net 릴리스: <run>-state.tar.gz (이어하기 상태·퍼즐·분리 학습 자료), <run>.d4 (최신 망),
 # <run>-best.d4 (평가 최고 망), <run>-log.csv/-eval.csv/-search.csv/-wdl.csv 및 평가/해석 결과.
 # 사용: ci_zero.sh prepare
 #       ci_zero.sh stage <run> <"k=v k=v"> <limit_sec> <puzzle_asset>
@@ -50,7 +50,7 @@ publish() {
     local run=$1 k
     [[ -s "runs/$run/net.d4" && -s "runs/$run/best.d4" ]] || die "최신 또는 최고 망이 누락되었습니다"
     printf '%s %s %s\n' "$(git rev-parse HEAD 2>/dev/null || echo local)" "${GITHUB_RUN_ID:-local}" "${GITHUB_RUN_ATTEMPT:-1}" >> "runs/$run/revisions.log"
-    # 퍼즐·교차 학습 자료·진행 시간·Adam/재생 버퍼 상태까지 통째로 보존한다.
+    # 퍼즐·분리 학습 자료·진행 시간·Adam/재생 버퍼 상태까지 통째로 보존한다.
     tar -czf "$WORK/$run-state.tar.gz" -C runs --exclude='nets/*' "$run"
     cp "runs/$run/net.d4" "$WORK/$run.d4"
     cp "runs/$run/best.d4" "$WORK/$run-best.d4"
@@ -67,25 +67,66 @@ publish() {
 
 case "${1:-}" in
 protocol)
-    echo 11
+    echo 12
+    ;;
+plan)
+    check_run "$IN_RUN"
+    for hours in "$EVAL_HOURS" "$SEARCH_HOURS"; do
+        [[ "$hours" =~ ^([0-9]|1[0-5])$ ]] || die "단계별 시간은 0~15"
+    done
+    (( EVAL_HOURS + SEARCH_HOURS > 0 && EVAL_HOURS + SEARCH_HOURS <= 15 )) || die "합계는 1~15시간"
+    if (( EVAL_HOURS == 0 )); then
+        [[ "$EVAL_ASSET" =~ ^[A-Za-z0-9_-]+\.d4$ ]] || die "탐색 전용 실행에 평가망 .d4 자산을 지정하세요"
+    else
+        [[ -z "$EVAL_ASSET" ]] || die "평가 학습을 함께 실행하면 자동으로 해당 망을 사용합니다"
+    fi
+    [[ "$IN_CFG" != *eval_source=* ]] || die "평가망은 eval_asset으로 지정하세요"
+    echo "stages=$(( (EVAL_HOURS+4)/5 + (SEARCH_HOURS+4)/5 ))"
+    ;;
+timed)
+    # 각 학습의 첫 구간만 새 실행을 만들 수 있다. 후속 구간은 저장된 상태가 필수다.
+    slot=$2
+    split=$(( (EVAL_HOURS+4)/5 ))
+    if (( slot <= split )); then
+        run="$IN_RUN-eval"; hours=$EVAL_HOURS; asset=""; puzzle=""
+    else
+        slot=$((slot-split))
+        run=$IN_RUN; hours=$SEARCH_HOURS; asset=${EVAL_ASSET:-$IN_RUN-eval.d4}; puzzle=$IN_PUZZLE_ASSET
+    fi
+    left=$((hours - 5*(slot-1)))
+    limit=$(( (left > 5 ? 5 : left) * 3600 ))
+    if (( slot == 1 )); then
+        "$0" stage "$run" "$IN_CFG" "$limit" "$puzzle" "$asset"
+    else
+        "$0" resume "$run" "$limit"
+    fi
     ;;
 prepare)
     gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "$DESC" --latest=false
+    if (( EVAL_HOURS > 0 && SEARCH_HOURS > 0 )); then
+        names=$(assets)
+        if grep -Fxq -- "$IN_RUN-state.tar.gz" <<< "$names"; then die "기존 탐색망이 있습니다. 새 이름을 지정하세요"; fi
+    fi
     ;;
 stage)
-    [[ $# -eq 5 ]] || die "stage <run> <설정> <초> <퍼즐 자산>"
-    run=$2 cfg=$3 limit=$4 puzzle_asset=$5
+    [[ $# -eq 6 ]] || die "stage <run> <설정> <초> <퍼즐 자산> <평가망>"
+    run=$2 cfg=$3 limit=$4 puzzle_asset=$5 asset=$6
     check_run "$run"; check_limit "$limit"; check_puzzle_asset "$puzzle_asset"
     read -r -a kv <<< "$cfg"
     puzzles=0
     for opt in "${kv[@]}"; do
         case "$opt" in
+        eval_source=*) die "eval_asset을 사용하세요";;
         puzzles=*) puzzles=${opt#*=};;
         puzzle_pretrain_minutes=*) die "TAE에는 별도 사전학습이 없습니다. buffer/epochs/search_steps를 지정하세요";;
         puzzle_import=*) die "외부 퍼즐은 workflow의 puzzle_asset 입력란에서 지정하세요";;
         esac
     done
     if fetch "$run"; then
+        [[ -z "$asset" || "${EVAL_HOURS:-0}" == 0 ]] || die "새 평가망에는 새 탐색 실행 이름을 사용하세요"
+        expected=""
+        if [[ -n "$asset" ]]; then expected="runs/$run/source-$asset"; fi
+        kv+=("eval_source=$expected")
         [[ -z "$puzzle_asset" ]] || die "기존 실행은 저장된 퍼즐을 사용합니다. puzzle_asset 입력을 비우세요"
         # 같은 이름의 실행은 저장된 사이클과 단계·옵티마이저부터 재개한다.
         if [ "${#kv[@]}" -gt 0 ]; then ./dolus3 zero config "$run" "${kv[@]}"; fi
@@ -100,6 +141,12 @@ stage)
             mkdir -p "runs/$run"
             cp "$WORK/puzzles.tsv" "runs/$run/puzzles.tsv"
             kv+=("puzzle_import=runs/$run/puzzles.tsv")
+        fi
+        if [[ -n "$asset" ]]; then
+            [[ "$asset" =~ ^[A-Za-z0-9_-]+\.d4$ && "$asset" != "$run.d4" ]] || die "평가망 자산 이름 오류"
+            mkdir -p "runs/$run"
+            gh release download "$TAG" -p "$asset" -O "runs/$run/source-$asset"
+            kv+=("eval_source=runs/$run/source-$asset")
         fi
         ./dolus3 zero new "$run" "${kv[@]}"
     fi

@@ -8,17 +8,25 @@ on:
       run_name:
         description: "실행 이름 (영문·숫자·_·-). 같은 새 형식 실행이면 이어서 학습"
         required: true
-        default: "tae-frozen-1"
-      hours:
-        description: "이번 실행의 최대 학습 시간 (1~15시간, 5시간 이하 작업으로 분할)"
+        default: "tae-timed-1"
+      eval_hours:
+        description: "평가망 시간 (0이면 외부 평가망 사용, 합계 1~15시간)"
         required: true
-        default: "15"
+        default: "10"
+      search_hours:
+        description: "전용 탐색망 시간 (0이면 평가망만 학습)"
+        required: true
+        default: "5"
+      eval_asset:
+        description: "평가 0시간일 때 tae-net의 평가망 파일 이름 (예: tae-timed-1-eval.d4)"
+        required: false
+        default: ""
       puzzle_asset:
         description: "기본은 비움. puzzles=1인 새 실행만 외부 TSV 지정 가능"
         required: false
         default: ""
       config:
-        description: "기본 자가대국 전용 (비움). 예: buffer=300000 eval_buffers=4 epochs=1 search_steps=0"
+        description: "기본 자가대국 전용 (비움). 예: buffer=300000 epochs=1 search_steps=500"
         required: false
         default: ""
       net3:
@@ -40,6 +48,9 @@ concurrency:
 env:
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
+  EVAL_HOURS: ${{ inputs.eval_hours }}
+  SEARCH_HOURS: ${{ inputs.search_hours }}
+  EVAL_ASSET: ${{ inputs.eval_asset }}
   IN_RUN: ${{ inputs.run_name }}
   IN_CFG: ${{ inputs.config }}
   IN_PUZZLE_ASSET: ${{ inputs.puzzle_asset }}
@@ -52,26 +63,20 @@ jobs:
     timeout-minutes: 30
     outputs:
       stages: ${{ steps.plan.outputs.stages }}
-      limit: ${{ steps.plan.outputs.limit }}
       code_sha: ${{ steps.plan.outputs.code_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
       - id: plan
-        env:
-          IN_HOURS: ${{ inputs.hours }}
         run: |
           [[ "$IN_RUN" =~ ^[A-Za-z0-9_-]+$ && "$IN_RUN" != *-best ]] || { echo "실행 이름은 영문·숫자·_·- 만 (-best 접미사 제외)"; exit 1; }
-          [[ "$IN_HOURS" =~ ^([1-9]|1[0-5])$ ]] || { echo "시간은 1~15"; exit 1; }
           [[ -z "$IN_PUZZLE_ASSET" || "$IN_PUZZLE_ASSET" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*\.tsv$ ]] || { echo "퍼즐 자산 이름 입력 오류"; exit 1; }
           [[ "$IN_GAMES" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "대국 수 입력 오류"; exit 1; }
           [[ -z "$IN_NET3" || "$IN_NET3" =~ ^[A-Za-z0-9_.-]+\.nnue$ ]] || { echo "Dolus 3 망 이름 입력 오류"; exit 1; }
-          [[ "$(tools/ci_zero.sh protocol)" == "11" ]] || { echo "TAE 학습 프로토콜 11이 필요합니다"; exit 1; }
+          [[ "$(tools/ci_zero.sh protocol)" == "12" ]] || { echo "TAE 학습 프로토콜 12가 필요합니다"; exit 1; }
+          tools/ci_zero.sh plan >> "$GITHUB_OUTPUT"
           echo "code_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          stages=$(( (IN_HOURS + 4) / 5 ))
-          echo "stages=$stages" >> "$GITHUB_OUTPUT"
-          echo "limit=$(( IN_HOURS * 3600 / stages ))" >> "$GITHUB_OUTPUT"
       - run: make -j"$(nproc)"
       - run: ./dolus3 test unit zero
       - run: tools/ci_zero.sh prepare
@@ -86,9 +91,7 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.code_sha }}
       - run: make -j"$(nproc)"
-      - env:
-          LIMIT: ${{ needs.prepare.outputs.limit }}
-        run: tools/ci_zero.sh stage "$IN_RUN" "$IN_CFG" "$LIMIT" "$IN_PUZZLE_ASSET"
+      - run: tools/ci_zero.sh timed 1
 
   stage2:
     needs: [prepare, stage1]
@@ -100,9 +103,7 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.code_sha }}
       - run: make -j"$(nproc)"
-      - env:
-          LIMIT: ${{ needs.prepare.outputs.limit }}
-        run: tools/ci_zero.sh resume "$IN_RUN" "$LIMIT"
+      - run: tools/ci_zero.sh timed 2
 
   stage3:
     needs: [prepare, stage2]
@@ -114,20 +115,31 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.code_sha }}
       - run: make -j"$(nproc)"
-      - env:
-          LIMIT: ${{ needs.prepare.outputs.limit }}
-        run: tools/ci_zero.sh resume "$IN_RUN" "$LIMIT"
+      - run: tools/ci_zero.sh timed 3
+
+  stage4:
+    needs: [prepare, stage3]
+    if: ${{ fromJSON(needs.prepare.outputs.stages) >= 4 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.code_sha }}
+      - run: make -j"$(nproc)"
+      - run: tools/ci_zero.sh timed 4
 
   report:
-    needs: [prepare, stage1, stage2, stage3]
+    needs: [prepare, stage1, stage2, stage3, stage4]
     # 계획된 모든 단계가 성공해야만 완성된 학습 결과를 평가한다.
     # 이미 완료된 단계의 상태는 실패·중단에도 릴리스에서 재개할 수 있다.
     if: >-
-      ${{ !cancelled() && inputs.games != '0'
+      ${{ !cancelled() && inputs.games != '0' && inputs.search_hours != '0'
           && needs.prepare.result == 'success'
           && needs.stage1.result == 'success'
           && (fromJSON(needs.prepare.outputs.stages) < 2 || needs.stage2.result == 'success')
-          && (fromJSON(needs.prepare.outputs.stages) < 3 || needs.stage3.result == 'success') }}
+          && (fromJSON(needs.prepare.outputs.stages) < 3 || needs.stage3.result == 'success')
+          && (fromJSON(needs.prepare.outputs.stages) < 4 || needs.stage4.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
