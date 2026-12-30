@@ -1,6 +1,6 @@
 // ======================================================================
 // Dolus TAE — src/zero/trainer.h
-// 책임: 고정된 두 망으로 자가대국 수집 → 섞은 동일 자료로 평가망과 탐색망 순차 학습.
+// 책임: 평가망 선학습 → 가중치 고정 → 전용 탐색망만 반복 학습.
 // 단계 길이·스케줄은 optimizer step, 실행 종료·저장은 벽시계 시간으로 관리한다.
 // 규칙 증명과 실제 종국만 목표로 사용하며 두 optimizer와 현재 단계·데이터를 저장한다.
 // ======================================================================
@@ -32,7 +32,7 @@ struct ZeroConfig {
     int games_per_gen = 128, max_plies = 300, random_plies_min = 2, random_plies_max = 10;
     double temp = 0.03;
     int search_nodes = 128, search_depth = 16, search_time_ms = 0;
-    int epochs = 1, search_steps = 500, search_percent = 10, search_batch = 8;
+    int epochs = 1, eval_buffers = 4, search_steps = 0, search_percent = 10, search_batch = 8;
     double search_lr = 3e-4;
     bool mcts_cache = true;
     double mcts_lambda = 0.05, mcts_cpuct = 1.5, mcts_kappa = 0.1, mcts_gap = 0.1;
@@ -60,7 +60,7 @@ struct ZeroConfig {
         f("eval_hidden1", eval_hidden1); f("eval_hidden2", eval_hidden2); f("tokens_off", tokens_off);
         f("games_per_gen", games_per_gen); f("max_plies", max_plies); f("random_plies_min", random_plies_min); f("random_plies_max", random_plies_max);
         f("temp", temp); f("search_nodes", search_nodes); f("search_depth", search_depth); f("search_time_ms", search_time_ms);
-        f("epochs", epochs); f("search_steps", search_steps); f("search_percent", search_percent); f("search_batch", search_batch); f("search_lr", search_lr); f("mcts_cache", mcts_cache); f("mcts_lambda", mcts_lambda);
+        f("epochs", epochs); f("eval_buffers", eval_buffers); f("search_steps", search_steps); f("search_percent", search_percent); f("search_batch", search_batch); f("search_lr", search_lr); f("mcts_cache", mcts_cache); f("mcts_lambda", mcts_lambda);
         f("mcts_cpuct", mcts_cpuct); f("mcts_kappa", mcts_kappa); f("mcts_gap", mcts_gap);
         f("wdl_weight", wdl_weight); f("progress_weight", progress_weight);
         f("train_minutes", train_minutes);
@@ -82,7 +82,7 @@ struct ZeroConfig {
     static bool structural(const std::string& k) {
         return k=="eval_hidden1"||k=="eval_hidden2"||k=="tokens_off"||k=="seed"||k=="puzzle_import"
             ||k=="puzzles"||k=="puzzle_samples"||k=="validation_samples"||k=="pretrain_mate"||k=="puzzle_policy_nodes"
-            ||k=="epochs"||k=="search_steps"||k=="search_percent"||k=="search_batch"
+            ||k=="eval_buffers"||k=="epochs"||k=="search_steps"||k=="search_percent"||k=="search_batch"
             ||k=="eval_games"||k=="buffer"||k=="batch"||k=="warmup_steps"||k=="lr_cycle_steps";
     }
     bool set(const std::string& key, const std::string& val) {
@@ -104,14 +104,14 @@ struct ZeroConfig {
             s << std::setprecision(std::numeric_limits<double>::max_digits10) << v;
             kv.set(k, s.str());
         });
-        return kv.save(path, "Dolus TAE 교차 학습 설정 (docs/DOLUS4.md)");
+        return kv.save(path, "Dolus TAE 평가망 선학습 설정 (docs/DOLUS4.md)");
     }
     bool valid(std::string* why) const {
         auto bad = [&](const char* m) { if (why) *why = m; return false; };
         NetConfig n;
         if (!net_config(n) || !n.valid()) return bad("망 구조 값 오류");
         if (games_per_gen < 1 || games_per_gen > 100000 || max_plies < 1 || max_plies > 60000
-            || random_plies_min < 0 || random_plies_max < random_plies_min || random_plies_max > 500 || !search_config().valid() || search_nodes > 100000 || epochs < 1 || search_steps < 1 || search_percent < 0 || search_percent > 100 || search_batch < 1 || search_batch > 256
+            || random_plies_min < 0 || random_plies_max < random_plies_min || random_plies_max > 500 || !search_config().valid() || search_nodes > 100000 || epochs < 1 || eval_buffers < 1 || search_steps < 0 || search_percent < 0 || search_percent > 100 || search_batch < 1 || search_batch > 256
             || !std::isfinite(temp) || temp < 0 || !std::isfinite(mcts_lambda) || mcts_lambda < 0 || mcts_lambda > 1
             || !std::isfinite(mcts_cpuct) || mcts_cpuct <= 0 || !std::isfinite(mcts_kappa) || mcts_kappa < 0
             || !std::isfinite(mcts_gap) || mcts_gap < 0 || mcts_gap > 2) return bad("자기대국 값 오류");
@@ -636,15 +636,21 @@ public:
         if (!net) return false;
         char magic[4] = {};
         r.bytes(magic, 4);
-        if (std::memcmp(magic, "ZRUN", 4) || r.u32() != 7) { *err = "이전 학습 상태 형식입니다"; return false; }
+        if (std::memcmp(magic, "ZRUN", 4) || r.u32() != 8) { *err = "이전 학습 상태 형식입니다"; return false; }
         NetConfig nc;
         if (!cfg.valid(err) || !cfg.net_config(nc) || !(net->cfg == nc)) { *err = "설정과 저장된 망의 구조가 일치하지 않습니다"; return false; }
+        if (r.u32() != uint32_t(cfg.eval_buffers) || r.u32() != uint32_t(cfg.buffer)
+            || r.u32() != uint32_t(cfg.batch) || r.u32() != uint32_t(cfg.epochs)
+            || r.u32() != uint32_t(cfg.search_batch) || r.u64() != search_goal()) {
+            *err = "저장된 학습 계획과 설정이 다릅니다"; return false;
+        }
+        best_step_ = r.u64();
         gen=int(r.u32()); phase_=int(r.u32()); cycle_=r.u64(); phase_steps_=r.u64();
         games_ = r.u64(); samples_ = r.u64(); capped_ = r.u64(); search_cursor_ = r.u64();
         seconds_ = double(r.u64()) / 1000000; opt_seconds_ = double(r.u64()) / 1000000;
         search_seconds_=double(r.u64())/1000000;
         self_seconds_ = double(r.u64()) / 1000000;
-        last_eval_self_ = double(r.u64()) / 1000000;
+        last_eval_search_ = double(r.u64()) / 1000000;
         last_keep_ = double(r.u64()) / 1000000;
         has_best_ = r.u32() != 0; best_gen_ = int(r.u32());
         adam_.reset(net->w.size()); adam_.t = r.u64();
@@ -682,29 +688,38 @@ public:
         if (guard_.best < -1 || guard_.best > cfg.validation_samples || guard_.declines < 0 || guard_.declines > PuzzleGuard::patience
             || validated_ > search_adam_.t || (phase_ != 0 && buf_.size() != size_t(cfg.buffer))
             || (phase_ == 0 && phase_steps_ != buf_.size())
-            || (gate_pending_ && (phase_ != 2 || phase_steps_ != uint64_t(cfg.search_steps)))
+            || (gate_pending_ && phase_ != 2) || best_step_ > search_adam_.t
+            || (phase_ == 1 && frozen()) || (phase_ == 2 && cycle_+1 < uint64_t(cfg.eval_buffers))
+            || (!frozen() && (search_adam_.t || has_best_))
+            || (frozen() && adam_.t != uint64_t(cfg.eval_buffers)*batches()*cfg.epochs)
+            || (frozen() && search_adam_.t != (cycle_ + 1 - cfg.eval_buffers)*search_goal()
+                                             + (phase_ == 2 ? phase_steps_ : 0))
+            || slots_ != search_adam_.t * cfg.search_batch
             || gate_.w < 0 || gate_.d < 0 || gate_.l < 0 || uint64_t(gate_.w)+gate_.d+gate_.l > uint64_t(cfg.eval_games)
             || net->search.steps != search_adam_.t
             || phase_steps_ > goal()) {
-            *err = "교차 학습 상태 오류"; return false;
+            *err = "단계별 학습 상태 오류"; return false;
         }
         if (!r.ok() || r.remaining()) { *err = "재생 버퍼 길이 오류"; return false; }
         if (has_best_) {
             auto best = Net::load(best_path(), err);
-            if (!best || !(best->cfg == net->cfg)) { *err = "최고 망 파일이 누락되었거나 구조가 다릅니다"; return false; }
+            if (!best || !(best->cfg == net->cfg) || best->w != net->w || best->search.steps != best_step_) { *err = "최고 망이 누락되었거나 평가망 또는 탐색 스텝이 다릅니다"; return false; }
         }
         return true;
     }
     bool save(std::string* err) const {
         util::BinWriter b;
         net->write(b);
-        b.bytes("ZRUN", 4); b.u32(7);
+        b.bytes("ZRUN", 4); b.u32(8);
+        b.u32(uint32_t(cfg.eval_buffers)); b.u32(uint32_t(cfg.buffer));
+        b.u32(uint32_t(cfg.batch)); b.u32(uint32_t(cfg.epochs));
+        b.u32(uint32_t(cfg.search_batch)); b.u64(search_goal()); b.u64(best_step_);
         b.u32(uint32_t(gen)); b.u32(uint32_t(phase_)); b.u64(cycle_); b.u64(phase_steps_);
         b.u64(games_); b.u64(samples_); b.u64(capped_); b.u64(search_cursor_);
         auto time = [&](double t) { b.u64(uint64_t(std::max(0.0, t) * 1000000)); };
         time(seconds_); time(opt_seconds_);
         time(search_seconds_);
-        time(self_seconds_); time(last_eval_self_); time(last_keep_);
+        time(self_seconds_); time(last_eval_search_); time(last_keep_);
         b.u32(uint32_t(has_best_)); b.u32(uint32_t(best_gen_));
         b.u64(adam_.t); b.f32_array(adam_.m.data(), adam_.m.size()); b.f32_array(adam_.v.data(), adam_.v.size());
         b.u64(search_adam_.t);b.f32_array(search_adam_.m.data(),search_adam_.m.size());b.f32_array(search_adam_.v.data(),search_adam_.v.size());
@@ -760,19 +775,21 @@ public:
                     return false;
                 }
                 // 학습과 검증 사이에 중단되면 같은 가중치로 검증부터 재개한다.
-                const bool finished = phase_steps_ == uint64_t(cfg.search_steps);
+                const bool finished = phase_steps_ == search_goal();
                 if (cfg.puzzles && (guard_.best < 0 || validated_ != search_adam_.t) && (finished || phase_steps_ % 100 == 0)) {
                     if (!validate_search(val_rows,expired,out,err)) return expired() ? checkpoint(true) : false;
                     validated_ = search_adam_.t;
                     if (!checkpoint(true)) return false;
                 }
+                // 긴 탐색 전용 단계에서도 수집 시간과 무관하게 같은 평가망끼리 비교한다.
+                if (gate_pending_ || (cfg.eval_minutes > 0 &&
+                    (!has_best_ || search_seconds_ - last_eval_search_ >= 60 * cfg.eval_minutes))) {
+                    if (!evaluate(threads,out,expired,err)) return false;
+                    if (gate_pending_) return checkpoint(true);
+                    last_eval_search_ = search_seconds_;
+                    if (!checkpoint(true)) return false;
+                }
                 if (finished) {
-                    if (gate_pending_ || (cfg.eval_minutes > 0 &&
-                        (!has_best_ || self_seconds_ - last_eval_self_ >= 60 * cfg.eval_minutes))) {
-                        if (!evaluate(threads,out,expired,err)) return false;
-                        if (gate_pending_) return checkpoint(true);
-                        last_eval_self_ = self_seconds_;
-                    }
                     ++cycle_; phase_ = 0; phase_steps_ = search_cursor_ = 0;
                     buf_.clear();
                     out << "TAE 사이클 완료: " << cycle_ << "\n" << std::flush;
@@ -801,7 +818,7 @@ public:
                     Agent shallow(snap, sc);
                     for (int i; !expired() && (i = next++) < count;) {
                         const uint64_t id = games_ + uint64_t(i);
-                        const bool rollout = (id * 37 + 53) % 100 >= uint64_t(cfg.search_percent);
+                        const bool rollout = !frozen() || (id * 37 + 53) % 100 >= uint64_t(cfg.search_percent);
                         stats[i] = play_selfplay_game(rollout ? shallow : full, cfg,
                             (cfg.seed * 1000003 + uint64_t(gen)) * 1000003 + uint64_t(i),
                             got[i], int(id % 5 < 3), expired, false, rollout);
@@ -844,8 +861,9 @@ public:
                 if (phase_steps_ == goal()) {
                     positions.clear();
                     shuffle_rows();
-                    phase_ = 1; phase_steps_ = 0;
-                    out << "수집 완료: 평가망 학습 시작\n" << std::flush;
+                    phase_ = frozen() ? 2 : 1;
+                    phase_steps_ = 0;
+                    out << "수집 완료: " << (phase_ == 1 ? "평가망" : "전용 탐색망") << " 학습 시작\n" << std::flush;
                 }
             } else {
                 if (!step(buf_, threads, decay, grad, err)) return false;
@@ -858,8 +876,20 @@ public:
                 }
                 if (phase_steps_ % batches() == 0) shuffle_rows();
                 if (phase_steps_ == goal()) {
-                    phase_ = 2; phase_steps_ = 0;
-                    out << "평가망 학습 완료: 탐색망 학습 시작\n" << std::flush;
+                    phase_steps_ = 0;
+                    if (cycle_ + 1 < uint64_t(cfg.eval_buffers)) {
+                        ++cycle_;
+                        phase_ = 0;
+                        buf_.clear();
+                        out << "평가망 버퍼 완료 " << cycle_ << "/" << cfg.eval_buffers << "\n" << std::flush;
+                    } else {
+                        // 마지막 평가 업데이트 뒤 단 한 번 초기화한다. 재개 시에는 저장된 쌍을 유지한다.
+                        phase_ = 2;
+                        const auto id = util::crc32(net->w.data(),net->w.size()*sizeof(float));
+                        net->search.init(cfg.seed ^ (uint64_t(id)<<32) ^ 0x46524f5aULL);
+                        search_adam_.reset(net->search.w.size());
+                        out << "평가망 학습 완료: 고정 후 전용 탐색망 학습 시작\n" << std::flush;
+                    }
                 }
             }
             self_seconds_+=double(selfClock.elapsed_us())/1000000;
@@ -881,9 +911,11 @@ public:
            <<", 학습 시간 "<<std::fixed<<std::setprecision(2)<<seconds_/3600<<"시간\n"
            <<"  평가망 "<<net->cfg.d<<"→"<<net->cfg.mlp<<" ("<<net->w.size()<<"개), 탐색망 64→32 ("<<net->search.w.size()<<"개)\n"
            <<"  노드 "<<cfg.search_nodes<<", 깊이 "<<cfg.search_depth<<", 시간 ms "<<cfg.search_time_ms<<", T "<<cfg.temp<<"\n"
+           <<"  평가망 "<<(frozen() ? "고정" : "학습 준비/진행")<<", 평가 버퍼 "<<std::min<uint64_t>(cycle_+(phase_==2),cfg.eval_buffers)<<"/"<<cfg.eval_buffers
+           <<", 탐색 버퍼당 "<<search_goal()<<" step, 누적 탐색 표본 "<<slots_<<"\n"
            <<"  평가 optimizer step "<<adam_.t<<", 탐색 optimizer step "<<search_adam_.t<<", 퍼즐 "<<(!cfg.puzzles ? "꺼짐" : guard_.stopped() ? "중단" : "학습")
-           <<", 다음 lr "<<std::setprecision(8)<<zero_lr(cfg,adam_.t)<<", 탐색 자가대국 표본 수 "<<search_cursor_<<"\n  최고: ";
-        if (has_best_) out << "세대 " << best_gen_ << " (SPRT 기준망)";
+           <<", 다음 lr "<<std::setprecision(8)<<(frozen()?zero_lr(cfg,search_adam_.t)*cfg.search_lr/cfg.lr:zero_lr(cfg,adam_.t))<<", 탐색 자가대국 표본 수 "<<search_cursor_<<"\n  최고: ";
+        if (has_best_) out << "세대 " << best_gen_ << ", 탐색 step " << best_step_ << " (SPRT 기준망)";
         else out << "미평가 (최신 망 사본)";
         out << "\n";
     }
@@ -904,8 +936,13 @@ private:
         o << row << "\n";
     }
     uint64_t batches() const { return (uint64_t(cfg.buffer) + cfg.batch - 1) / cfg.batch; }
+    bool frozen() const { return phase_ == 2 || cycle_ >= uint64_t(cfg.eval_buffers); }
+    uint64_t search_goal() const {
+        if (cfg.search_steps) return uint64_t(cfg.search_steps);
+        return (uint64_t(cfg.buffer)*cfg.epochs + cfg.search_batch-1)/cfg.search_batch;
+    }
     uint64_t goal() const {
-        return phase_ == 0 ? uint64_t(cfg.buffer) : phase_ == 1 ? batches() * cfg.epochs : uint64_t(cfg.search_steps);
+        return phase_ == 0 ? uint64_t(cfg.buffer) : phase_ == 1 ? batches() * cfg.epochs : search_goal();
     }
     // Fisher–Yates. 순서 자체를 저장하므로 재개 시 다시 섞지 않는다.
     void shuffle_rows() {
@@ -1158,13 +1195,13 @@ private:
     bool evaluate(int threads, std::ostream& out, const std::function<bool()>& stop, std::string* err) {
         if (!has_best_) {
             if (!net->save(best_path())) { *err = "초기 기준망 저장 실패"; return false; }
-            has_best_ = true; best_gen_ = gen;
+            has_best_ = true; best_gen_ = gen; best_step_ = search_adam_.t;
             return true;
         }
         ZeroMatchConfig m;
         m.a.kind = m.b.kind = PlayerSpec::ZERO;
         m.a.net = net; m.b.net = Net::load(best_path(),err);
-        if (!m.b.net) return false;
+        if (!m.b.net || m.b.net->w != net->w) { *err = "SPRT 기준 평가망 불일치"; return false; }
         m.a.search = m.b.search = cfg.search_config();
         m.games = 2; m.conc = 1;
         gate_pending_ = false;
@@ -1177,7 +1214,7 @@ private:
             auto play = [&]() {
                 auto pair = m;
                 const int i = next++;
-                pair.seed = cfg.seed + cycle_ * 1000003 + gate_.games()/2 + i;
+                pair.seed = cfg.seed + search_adam_.t * 1000003 + gate_.games()/2 + i;
                 pairs[i] = run_zero_match(pair, {}, stop);
             };
             run_threads(n,play);
@@ -1190,11 +1227,11 @@ private:
         const int decision = gate_.decide();
         if (decision > 0) {
             if (!net->save(best_path())) { *err = "최고 망 저장 실패"; return false; }
-            best_gen_ = gen;
+            best_gen_ = gen; best_step_ = search_adam_.t;
         }
         std::ostringstream row;
-        row << gen << ',' << gate_.w << ',' << gate_.d << ',' << gate_.l << ',' << gate_.llr() << ',' << decision;
-        append("eval.csv","gen,win,draw,loss,llr,decision",row.str());
+        row << gen << ',' << gate_.w << ',' << gate_.d << ',' << gate_.l << ',' << gate_.llr() << ',' << decision << ',' << search_adam_.t;
+        append("eval.csv","gen,win,draw,loss,llr,decision,search_step",row.str());
         out << "SPRT " << row.str() << "\n";
         gate_ = {};
         return true;
@@ -1204,9 +1241,9 @@ private:
     int phase_ = 0, best_gen_ = 0;
     bool has_best_ = false;
     uint64_t games_ = 0, samples_ = 0, capped_ = 0, search_cursor_ = 0;
-    double seconds_ = 0, opt_seconds_ = 0, self_seconds_ = 0, last_eval_self_ = 0, last_keep_ = 0;
+    double seconds_ = 0, opt_seconds_ = 0, self_seconds_ = 0, last_eval_search_ = 0, last_keep_ = 0;
     double search_seconds_ = 0;
-    uint64_t cycle_=0,phase_steps_=0;
+    uint64_t cycle_=0,phase_steps_=0,best_step_=0;
     ZeroAdam search_adam_;
     PuzzleGuard guard_;
     uint64_t validated_ = 0, slots_ = 0;
