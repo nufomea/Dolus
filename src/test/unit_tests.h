@@ -2103,6 +2103,12 @@ inline std::vector<TestCase> all_tests() {
         DOLUS_CHECK(zero::zero_lr(c, 599) < c.lr_min + 1e-8);
         DOLUS_CHECK(zero::zero_lr(c, 600) == c.lr_min);
         DOLUS_CHECK(zero::zero_lr(c, 720) < c.lr && zero::zero_lr(c, 720) > c.lr_min);
+        DOLUS_CHECK(std::abs(zero::zero_lr(c,720)-c.lr*.5)<1e-12);
+        DOLUS_CHECK(std::abs(zero::zero_lr(c,6120)-c.lr_mid)<1e-12);
+        DOLUS_CHECK(zero::zero_lr(c,6000)==c.lr_min);
+        auto bad = c;
+        bad.lr_mid = c.lr_min/2;
+        DOLUS_CHECK(!bad.valid(&msg));
         const double lr = zero::zero_lr(c, 1400);
         c.train_minutes *= 10;
         DOLUS_CHECK(zero::zero_lr(c, 1400) == lr);

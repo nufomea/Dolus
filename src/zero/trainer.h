@@ -47,7 +47,7 @@ struct ZeroConfig {
     std::string puzzle_import;
     // 옵티마이저 step 기준 순환 학습률
     int batch = 256, buffer = 300000;
-    double lr = 5e-4, lr_min = 5e-5, wd = 0.01;
+    double lr = 5e-4, lr_min = 5e-5, lr_mid = 1.25e-4, wd = 0.01;
     int warmup_steps = 500, lr_cycle_steps = 12000;
     double lr_cycle_decay = 0.9;
     bool mirror = true;
@@ -68,7 +68,7 @@ struct ZeroConfig {
         f("puzzles", puzzles);
         f("puzzle_samples", puzzle_samples); f("validation_samples", validation_samples);
         f("puzzle_policy_nodes", puzzle_policy_nodes); f("pretrain_mate", pretrain_mate); f("puzzle_import", puzzle_import);
-        f("batch", batch); f("buffer", buffer); f("lr", lr); f("lr_min", lr_min); f("wd", wd);
+        f("batch", batch); f("buffer", buffer); f("lr", lr); f("lr_min", lr_min); f("lr_mid", lr_mid); f("wd", wd);
         f("warmup_steps", warmup_steps); f("lr_cycle_steps", lr_cycle_steps); f("lr_cycle_decay", lr_cycle_decay);
         f("mirror", mirror); f("eval_minutes", eval_minutes); f("save_minutes", save_minutes); f("keep_minutes", keep_minutes); f("eval_games", eval_games); f("seed", seed);
     }
@@ -117,10 +117,10 @@ struct ZeroConfig {
             || !std::isfinite(mcts_cpuct) || mcts_cpuct <= 0 || !std::isfinite(mcts_kappa) || mcts_kappa < 0
             || !std::isfinite(mcts_gap) || mcts_gap < 0 || mcts_gap > 2) return bad("자기대국 값 오류");
         for (double x : {wdl_weight, progress_weight, train_minutes, lr, search_lr,
-                        lr_min, wd, lr_cycle_decay, eval_minutes, save_minutes, keep_minutes})
+                        lr_min, lr_mid, wd, lr_cycle_decay, eval_minutes, save_minutes, keep_minutes})
             if (!std::isfinite(x) || x < 0) return bad("유한한 0 이상의 설정이 필요합니다");
         if (search_lr <= 0 || wdl_weight <= 0 || progress_weight <= 0 || train_minutes <= 0 || batch < 1 || buffer < batch
-            || lr <= 0 || lr_min <= 0 || lr_min > lr || lr_cycle_steps <= 0 || warmup_steps < 0 || warmup_steps >= lr_cycle_steps
+            || lr <= 0 || lr_min <= 0 || lr_min > lr_mid || lr_mid > lr || lr_cycle_steps <= 0 || warmup_steps < 0 || warmup_steps >= lr_cycle_steps
             || lr_cycle_decay <= 0 || lr_cycle_decay > 1 || save_minutes <= 0 || eval_games < 2 || eval_games % 2)
             return bad("학습/시간/평가 설정 오류");
         if (!puzzles && !puzzle_import.empty()) return bad("외부 퍼즐은 puzzles=1일 때만 사용할 수 있습니다");
@@ -157,8 +157,8 @@ private:
 inline double zero_lr(const ZeroConfig& c, double optimizer_step) {
     const double cycle = c.lr_cycle_steps, warm = c.warmup_steps;
     const double turn = std::floor(optimizer_step / cycle), elapsed = std::fmod(optimizer_step, cycle);
-    const double peak = c.lr_min + (c.lr - c.lr_min) * std::max(0.25, std::pow(c.lr_cycle_decay, turn));
-    if (warm > 0 && elapsed < warm) return c.lr_min + (peak - c.lr_min) * elapsed / warm;
+    const double peak = std::max(c.lr_mid, c.lr * std::pow(c.lr_cycle_decay,turn));
+    if (warm > 0 && elapsed < warm) return c.lr_min + (peak - c.lr_min) * 0.5 * (1 - std::cos(3.141592653589793 * elapsed / warm));
     const double p = (elapsed - warm) / (cycle - warm);
     return c.lr_min + (peak - c.lr_min) * 0.5 * (1 + std::cos(3.141592653589793 * p));
 }
