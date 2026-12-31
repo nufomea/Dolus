@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="dolus_logo_notext.png" alt="Dolus TAE" width="280">
+</p>
+
 # Dolus 3
 
 모바일(Cxxdroid)에서 빌드·대국·학습이 가능한 UCI 체스 엔진입니다.
