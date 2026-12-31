@@ -111,7 +111,7 @@ struct DeepTeacher {
         auto priority = [&](int i) { return i == base ? 3 : i == leader ? 2 : int(i == shallow); };
         std::stable_sort(order.begin(),order.end(),[&](int i, int j) {
             if (priority(i) != priority(j)) return priority(i) > priority(j);
-            return moves[i].rank > moves[j].rank;
+            return moves[i].initialWin > moves[j].initialWin;
         });
         for (int i : order) {
             const auto& m = moves[i];

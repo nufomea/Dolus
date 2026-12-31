@@ -100,7 +100,7 @@ inline bool zero_mcts_tests(std::string& msg) {
     const std::string fen = pos.fen(); const auto key = pos.key();
     const int chosen = a.choose(pos, nullptr, 0);
     if (!check(chosen >= 0 && pos.fen() == fen && pos.key() == key && pos.state() == &si && pos.pos_is_ok(), "탐색 do/undo")) return false;
-    // 깊이 1로 모든 후보를 한 번씩 방문시켜 최종 순위 학습을 확장 경로와 분리한다.
+    // 깊이 1은 모든 수를 직접 평가한다. 확장망의 출력으로 최종 선택을 뒤집지 않는다.
     {
         SearchConfig cfg;
         cfg.nodes = 0; cfg.depth = 1;
@@ -122,18 +122,36 @@ inline bool zero_mcts_tests(std::string& msg) {
                    "PVS 전수 검사 일치")) return false;
         if (!check(!teacher.find(pos,*model,moves,worst,-1,{},16384,[]{return true;}) &&
                    pos.key() == key && pos.state() == &si, "PVS 중단 시 복원")) return false;
-        int before = student.pick();
-        for (int step = 0; step < 500; ++step) {
-            const int b = student.choose(pos);
-            if (!teacher.find(pos,*model,student.scores(),b,-1,{},16384,{},2,-1,0)) return false;
-            if (teacher.best == b) break;
-            std::vector<float> grad(SearchNet::COUNT);
-            teach_choice(model->search,student.scores()[teacher.best],student.scores()[b],1,grad);
-            for (size_t k = 0; k < grad.size(); ++k) model->search.w[k] -= .1f * grad[k];
+        const int before = student.pick();
+        std::fill(model->search.w.begin(),model->search.w.end(),1.f);
+        if (!check(student.choose(pos)==before && student.nodes()==21, "깊이 1 확장망 독립성")) return false;
+
+        // 시작 위치는 첫 수마다 응수가 20개다. 완성되지 않은 응수 집합은 반영하지 않는다.
+        cfg.learned = true; cfg.depth = 2;
+        for (bool principal : {false,true}) {
+            cfg.principal = principal;
+            cfg.nodes = 40;
+            Agent partial(model,cfg);
+            if (!check(partial.choose(pos)==before && partial.nodes()==21, "부분 확장 금지")) return false;
+            cfg.nodes = 41;
+            Agent one(model,cfg);
+            one.evaluate(pos);
+            int expanded = 0;
+            for (size_t i=0;i<moves.size();++i) {
+                const auto& m = one.scores()[i];
+                if (m.visits==1) continue;
+                ++expanded;
+                if (principal && !check(int(i)==before,"최선수만 확장")) return false;
+                StateInfo child;
+                pos.do_move(m.move,child);
+                const int reply = student.choose(pos);
+                pos.undo_move(m.move);
+                if (!check(reply>=0 && close(m.wdl[0],student.scores()[reply].wdl[2]),
+                           "모든 응수 중 상대 최고 승률을 역전파")) return false;
+            }
+            if (!check(expanded==1 && one.nodes()==41 && pos.state()==&si && pos.key()==key,
+                       "한 번의 완전 확장 및 복원")) return false;
         }
-        const int after = student.choose(pos);
-        if (!check(before != after && exact[after] == best && model->w == net->w,
-                   "PVS 교정 후 최종 선택과 평가망 고정")) return false;
     }
     {
         Position board;
@@ -190,16 +208,16 @@ inline bool zero_mcts_tests(std::string& msg) {
         const Features* f = &features;
         Pass pass;
         pass.forward(*net,&f,1);
-        if (!check(std::equal(pass.hidden(0).begin(),pass.hidden(0).end(),root[0].decision.begin()+37),
+        if (!check(std::equal(pass.hidden(0).begin(),pass.hidden(0).end(),defense.input[0].begin()+37),
                    "평가망 출력 직전 특징 전달")) return false;
         DeepTeacher teacher;
         if (!check(teacher.find(pos,*net,root,survey.pick(),leader,{},100000,{},2,leader) &&
                    teacher.leaderWin >= 0 && teacher.value >= teacher.leaderWin &&
                    teacher.value >= teacher.baseWin, "선두 반박과 개선 수 동시 채점")) return false;
         std::vector<float> grad(SearchNet::COUNT);
-        if (!check(teach_reply(net->search,defense,teacher.replies[leader],1,grad) &&
+        if (!check(teach_expansion(net->search,defense,root[leader].move,1,grad) &&
                    std::any_of(grad.begin(),grad.end(),[](float g){ return g != 0; }),
-                   "상대 응수에서 반박 기울기")) return false;
+                   "반박을 위한 선두 확장 기울기")) return false;
         Position tactic;
         StateInfo state;
         if (!tactic.set("7k/6p1/5KQ1/8/8/8/8/8 w - - 0 1",state)) return false;

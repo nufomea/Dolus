@@ -5,7 +5,7 @@
 //   - 간선 통계는 수를 두는 쪽 관점. WDL 의 승·패를 바꾸고, 결과별
 //     진척도는 매 반수 0.01씩 감소시키고 0에서 자른다.
 //   - 증명은 실제 규칙의 종국 및 자식 증명으로만 전파한다. 신경망은 증명하지 않는다.
-//   - 학습 모드에서는 탐색망만 확장 순위를 정하고, 미니맥스 통계를 반영한 최종 순위로 수를 정한다.
+//   - 학습 모드에서는 탐색망만 확장 순위를 정하고, 최종 수는 최선 응수 후 승률로 정한다.
 // 정확한 종국과 탐색으로 알아낸 승패를 구별한다. 실제 대국은 종국까지 계속한다.
 // 구현 규칙: 헤더 구현, namespace dolus::zero, 상대 경로 include.
 // ======================================================================
@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -30,11 +31,11 @@ inline double win_percent(double v) { return 50.0 * (v + 1.0); }
 
 struct SearchConfig {
     int nodes = 128, depth = 16, time_ms = 0;
-    bool learned = true;
+    bool learned = true, principal = false;
     double lambda = .05, cpuct = 1.5, kappa = .1, score_gap = .10, temperature = .03;
     bool use_cache = true;  // 캐시 적용 전후 검증 및 속도 비교용
     bool valid() const {
-        return nodes >= 0 && nodes <= 1000000 && depth >= 0 && depth <= 256 && time_ms >= 0 && (nodes || depth || time_ms) && std::isfinite(lambda) && lambda >= 0 && lambda <= 1
+        return (!principal || learned) && nodes >= 0 && nodes <= 1000000 && depth >= 0 && depth <= 256 && time_ms >= 0 && (nodes || depth || time_ms) && std::isfinite(lambda) && lambda >= 0 && lambda <= 1
             && std::isfinite(cpuct) && cpuct > 0 && std::isfinite(kappa) && kappa >= 0
             && std::isfinite(score_gap) && score_gap >= 0
             && std::isfinite(temperature) && temperature >= 0;
@@ -46,8 +47,7 @@ inline ProofStatus opposite(ProofStatus p) { return p == ProofStatus::UNKNOWN ? 
 
 struct MoveScore {
     Move move = MOVE_NONE;
-    float rank = 0, initialWin = 0;
-    SearchInput decision{};
+    float initialWin = 0;
     float score = 0;  // TAE는 미니맥스 승률, PUCT 비교 모드는 신뢰도 감점 점수
     bool exact = false; // 바로 이 수로 실제 대국이 끝나는 경우만 true
     std::array<float, WDL_NB> wdl{};
@@ -149,14 +149,18 @@ inline Value edge_value(const Edge& e) {
     return e.sum.mean(e.visits);
 }
 
-// 값은 항상 현재 차례 관점. 홀수 깊이에서는 현재 쪽의 패배율이 루트 승률이다.
-// 상대가 무승부를 택해도 루트의 승리를 막을 수 있으므로 1 - 상대 승률을 쓰지 않는다.
-inline bool improves(const Value& a, const Value& b, int depth) {
-    if (depth % 2) return a.p[2] != b.p[2] ? a.p[2] < b.p[2] : a.p[0] > b.p[0];
+// 매 노드에서 현재 차례의 승률을 최대화하고 동률이면 패배율을 최소화한다.
+inline bool improves(const Value& a, const Value& b, int) {
     return a.p[0] != b.p[0] ? a.p[0] > b.p[0] : a.p[2] < b.p[2];
 }
 inline Value line_value(const Edge& e) {
     return e.proof() == ProofStatus::UNKNOWN ? e.child->minimax.parent() : edge_value(e);
+}
+inline Edge* best_edge(Node& n, int depth) {
+    Edge* best = nullptr;
+    for (auto& e : n.edges)
+        if (e.visits && (!best || improves(line_value(e),line_value(*best),depth))) best = &e;
+    return best;
 }
 inline Value minimax_value(const Node& n, int depth) {
     if (n.proof != ProofStatus::UNKNOWN) return proven_value(n.proof,n.distance);
@@ -245,40 +249,21 @@ public:
         // 루트는 합법수/균등 사전확률을 확보한다. 이후 새 노드 평가 전마다 제한을 검사한다.
         expand(root, pos, tokenScale, 0);
         if (defense) *defense = {};
-        // 한도 안에서 모든 첫 수를 먼저 비교한다. 작은 예산에서는 원래의 선택적 확장을 유지한다.
-        if (cfg_.learned && (!cfg_.nodes || cfg_.nodes > int(root.edges.size()))) {
-            for (auto& e : root.edges) {
-                if (limited() || root.proof != ProofStatus::UNKNOWN) break;
-                if (e.child) continue;
-                e.child = std::make_unique<Node>();
-                e.child->parent_prior = e.prior;
-                StateInfo si;
-                pos.do_move(e.move,si);
-                auto& child = *e.child;
-                child.minimax = expand(child,pos,tokenScale,1);
-                pos.undo_move(e.move);
-                const auto v = child.minimax.parent();
-                e.backup(v); root.sum.add(v); ++root.visits;
-                update_proof(root);
-            }
-            // 첫 수의 예상 승률이 가장 높은 가지에서, 아직 응수를 보기 전의 입력을 보존한다.
-            if (defense && root.proof == ProofStatus::UNKNOWN) {
+        if (cfg_.learned && !root.terminal) {
+            survey(root,pos,tokenScale,0);
+            if (defense && root.proof == ProofStatus::UNKNOWN && root.visits == int(root.edges.size())) {
                 const auto best = minimax_value(root,0);
-                for (size_t i=0;i<root.edges.size();++i) {
-                    auto& e = root.edges[i];
-                    if (!e.child || e.initial.p[0] != best.p[0] || e.proof()!=ProofStatus::UNKNOWN) continue;
-                    defense->chosen = i;
-                    defense->depth = 1;
-                    const Node& n = *e.child;
-                    for (const auto& reply : n.edges) {
-                        defense->moves.push_back(reply.move);
-                        defense->input.push_back(inputs(n,reply,1,best,n.estimate.q()));
-                    }
-                    break;
+                const auto* leader = best_edge(root,0);
+                if (leader) defense->chosen = size_t(leader-root.edges.data());
+                for (const auto& e : root.edges) {
+                    if (e.proof()!=ProofStatus::UNKNOWN || e.child->exhausted) continue;
+                    defense->moves.push_back(e.move);
+                    defense->input.push_back(inputs(root,e,0,best,best.q()));
                 }
             }
         }
-        if (!root.terminal) while(root.proof==ProofStatus::UNKNOWN && !root.exhausted && !limited()) {
+        if (cfg_.principal) follow_best(root,pos,tokenScale);
+        else if (!root.terminal) while(root.proof==ProofStatus::UNKNOWN && !root.exhausted && !limited()) {
             LeafValue value;
             if(!simulate(root,pos,tokenScale,0,value)) break;
         }
@@ -304,12 +289,6 @@ public:
                     m.progress[k] = v.p[k] > 0 ? float(v.pt[k] / v.p[k]) : 0;
                 }
             } else m.score = -2; // 미방문: 실제 값이 없어 최종 풀에 포함하지 않는다.
-            if (cfg_.learned) {
-                // 음수 깊이는 확장이 끝난 루트의 최종 선택을 뜻한다. 별도 출력층 없이 공유한다.
-                m.decision = inputs(root,e,0,backed_,backed_.q());
-                m.decision[30] = -1.f;
-                m.rank = net_->search.forward(m.decision);
-            }
             ms_.push_back(m);
         }
         build_policy(cfg_.temperature);
@@ -356,16 +335,15 @@ private:
             mcts_detail::final_policy(ms_, cfg_.score_gap, temperature, prob_);
             return;
         }
-        // 증명과 방문 필터를 지키고 탐색망 순위가 같을 때 미니맥스 승률로 결정한다.
+        // 탐색 우선순위는 최종 선택에 사용하지 않는다.
         mcts_detail::final_policy(ms_, 1, 0, prob_);
         if (proof_ == ProofStatus::WIN) return;
         int best = -1;
         for (size_t i=0; i<ms_.size(); ++i) {
             const auto& m = ms_[i];
             if (!m.eligible || !m.hasWDL) continue;
-            if (best < 0 || m.rank > ms_[best].rank ||
-                (m.rank == ms_[best].rank && (m.wdl[0] > ms_[best].wdl[0] ||
-                (m.wdl[0] == ms_[best].wdl[0] && m.wdl[2] < ms_[best].wdl[2])))) best = int(i);
+            if (best < 0 || m.wdl[0] > ms_[best].wdl[0] ||
+                (m.wdl[0] == ms_[best].wdl[0] && m.wdl[2] < ms_[best].wdl[2])) best = int(i);
         }
         if (best >= 0) for (size_t i=0; i<ms_.size(); ++i) {
             ms_[i].eligible = int(i)==best;
@@ -463,6 +441,79 @@ private:
         x[36] = move_flags(e.move) / 15.f;
         return x;
     }
+    // 한 단계는 모든 자식을 평가한 뒤에만 공개한다. 시간 중단으로 남은
+    // 미완성 자식은 방문 수가 0이어서 기존 추정과 증명에 영향을 주지 않는다.
+    bool survey(Node& n, Position& pos, const float* scale, int depth) {
+        using namespace mcts_detail;
+        if (n.exhausted || n.proof != ProofStatus::UNKNOWN) return false;
+        if (depth && cfg_.nodes && int(n.edges.size()) > cfg_.nodes-nodes_) {
+            n.exhausted = true;
+            return false;
+        }
+        for (auto& e : n.edges) {
+            if (e.child) continue;
+            if (limited()) {
+                if (depth) {
+                    for (auto& x : n.edges) x.child.reset();
+                    return false;
+                }
+                break; // 첫 수 전체가 예산을 넘을 때만 평가한 합법수 중 선택
+            }
+            e.child = std::make_unique<Node>();
+            e.child->parent_prior = e.prior;
+            StateInfo si;
+            pos.do_move(e.move,si);
+            e.child->minimax = expand(*e.child,pos,scale,depth+1);
+            pos.undo_move(e.move);
+        }
+        for (auto& e : n.edges) {
+            if (!e.child || e.visits) continue;
+            const auto v = e.child->minimax.parent();
+            e.backup(v); n.sum.add(v); ++n.visits;
+        }
+        update_proof(n);
+        n.minimax = minimax_value(n,depth);
+        return n.visits > 0;
+    }
+
+    // 가장 위에서 선택이 바뀐 지점까지만 보드를 되돌린다. 다른 가지의
+    // 이미 조사한 하위 트리도 보존한다. 현재 최선수가 소진되면 종료한다.
+    void follow_best(Node& root, Position& pos, const float* scale) {
+        using namespace mcts_detail;
+        std::vector<Node*> path{&root};
+        std::vector<Edge*> line;
+        std::deque<StateInfo> states;
+        auto unwind = [&](size_t depth) {
+            while (line.size() > depth) {
+                pos.undo_move(line.back()->move);
+                line.pop_back(); path.pop_back(); states.pop_back();
+            }
+        };
+        while (!limited() && root.proof == ProofStatus::UNKNOWN) {
+            Node& n = *path.back();
+            if (n.proof != ProofStatus::UNKNOWN || n.exhausted) break;
+            if (n.visits) {
+                Edge* e = best_edge(n,int(line.size()));
+                if (!e || e->child->exhausted || e->proof()!=ProofStatus::UNKNOWN) break;
+                states.emplace_back();
+                pos.do_move(e->move,states.back());
+                line.push_back(e); path.push_back(e->child.get());
+                continue;
+            }
+            if (!survey(n,pos,scale,int(line.size()))) break;
+            size_t keep = line.size();
+            for (int j=int(line.size())-1;j>=0;--j) {
+                auto& p = *path[j];
+                const auto v = path[j+1]->minimax.parent();
+                line[j]->backup(v); p.sum.add(v); ++p.visits;
+                update_proof(p);
+                p.minimax = minimax_value(p,j);
+                if (p.proof != ProofStatus::UNKNOWN || best_edge(p,j)!=line[j]) keep=j;
+            }
+            unwind(keep);
+        }
+        unwind(0);
+    }
     bool simulate(Node& n,Position& pos,const float* tokenScale,int depth,LeafValue& result) {
         using namespace mcts_detail;
         if(limited())return false;
@@ -471,6 +522,11 @@ private:
             return true;
         }
         if(n.proof!=ProofStatus::UNKNOWN||n.exhausted)return false;
+        if (cfg_.learned && !n.visits) {
+            if (!survey(n,pos,tokenScale,depth)) return false;
+            result = n.minimax;
+            return true;
+        }
         const bool use = cfg_.learned;
         const LeafValue rootBest = use ? minimax_value(*root_,0) : LeafValue{};
         const double localBest = use ? minimax_value(n,depth).q() : 0;
@@ -521,7 +577,7 @@ private:
         const LeafValue here=leaf.parent();e.backup(here);n.sum.add(here);++n.visits;
         update_proof(n);
         if (use) n.minimax = minimax_value(n,depth);
-        result=n.proof!=ProofStatus::UNKNOWN?proven_value(n.proof,n.distance):here;return true;
+        result=use ? n.minimax : n.proof!=ProofStatus::UNKNOWN?proven_value(n.proof,n.distance):here;return true;
     }
 
     ProofStatus proof_ = ProofStatus::UNKNOWN;

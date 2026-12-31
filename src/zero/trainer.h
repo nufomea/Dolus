@@ -283,8 +283,8 @@ inline bool audit_move(Position& pos, const MoveScore& move, Agent& replies,
     return true;
 }
 
-// 반박 수는 상대 노드에서만 지도한다. 자식이 하나뿐이면 순위를 바꿀 수 없다.
-inline bool teach_reply(const SearchNet& net, const SearchChoice& node, Move reply,
+// 반박을 찾으려면 해당 첫 수 아래의 응수 전체를 조사해야 한다. 자식이 하나뿐이면 순위를 바꿀 수 없다.
+inline bool teach_expansion(const SearchNet& net, const SearchChoice& node, Move reply,
                         float scale, std::vector<float>& grad) {
     if (node.moves.size() < 2 || std::find(node.moves.begin(),node.moves.end(),reply)==node.moves.end())
         return false;
@@ -297,16 +297,6 @@ inline bool teach_reply(const SearchNet& net, const SearchChoice& node, Move rep
         net.backward(node.input[i],scale*(float(scores[i]/total)-float(node.moves[i]==reply)),grad);
     return true;
 }
-
-// 실전과 동일한 트리에서 더 좋은 수의 최종 순위를 직접 올린다.
-// 미방문이면 첫 확장 지도도 함께 적용해 다음 탐색에서 선택 가능하게 한다.
-inline void teach_choice(const SearchNet& net, const MoveScore& target, const MoveScore& chosen,
-                         float scale, std::vector<float>& grad) {
-    const float dy = scale * sigmoid(chosen.rank - target.rank);
-    net.backward(target.decision,-dy,grad);
-    net.backward(chosen.decision,dy,grad);
-}
-
 
 struct PuzzleGuard {
     int best = -1, declines = 0;
@@ -1079,7 +1069,7 @@ private:
                     }
                     bool taught = false;
                     if (leader >= 0 && active->leaderWin < moves[leader].initialWin)
-                        taught = teach_reply(frozen->search,defense,active->replies[leader],
+                        taught = teach_expansion(frozen->search,defense,moves[leader].move,
                                              1.f/cfg.search_batch,job.grad);
                     std::ostringstream detail;
                     detail << index << ',' << (active == &teacher ? 2 : 4) << ',' << active->qnodes << ','
@@ -1091,16 +1081,9 @@ private:
                     job.pvs = std::to_string(teacher.nodes) + "," + std::to_string(teacher.value) + ","
                         + std::to_string(uint16_t(moves[teacher.best].move)) + ","
                         + std::to_string(teacher.best != base);
-                    // 이미 실전에서 대안을 선택한 경우에도 깊이 1 선두보다 나은 근거를 보존한다.
-                    if (leader >= 0 && leader != base && active->value > active->leaderWin) {
+                    // PVS 대안은 확장을 먼저 해 볼 수로만 지도한다.
+                    if (target != base || (leader >= 0 && active->value > active->leaderWin))
                         better = target;
-                        teach_choice(frozen->search,moves[target],moves[leader],1.f/cfg.search_batch,job.grad);
-                    }
-                    if (target != base) {
-                        better = target;
-                        teach_choice(frozen->search,greedy.scores()[better],reference,
-                                     1.f / cfg.search_batch,job.grad);
-                    }
                 }
                 auto optimal = [&](Move m) {
                     if (proof == ProofStatus::WIN) {
