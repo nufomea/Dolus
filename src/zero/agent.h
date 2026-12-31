@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -31,11 +30,11 @@ inline double win_percent(double v) { return 50.0 * (v + 1.0); }
 
 struct SearchConfig {
     int nodes = 128, depth = 16, time_ms = 0;
-    bool learned = true, principal = false;
+    bool learned = true;
     double lambda = .05, cpuct = 1.5, kappa = .1, score_gap = .10, temperature = .03;
     bool use_cache = true;  // 캐시 적용 전후 검증 및 속도 비교용
     bool valid() const {
-        return (!principal || learned) && nodes >= 0 && nodes <= 1000000 && depth >= 0 && depth <= 256 && time_ms >= 0 && (nodes || depth || time_ms) && std::isfinite(lambda) && lambda >= 0 && lambda <= 1
+        return nodes >= 0 && nodes <= 1000000 && depth >= 0 && depth <= 256 && time_ms >= 0 && (nodes || depth || time_ms) && std::isfinite(lambda) && lambda >= 0 && lambda <= 1
             && std::isfinite(cpuct) && cpuct > 0 && std::isfinite(kappa) && kappa >= 0
             && std::isfinite(score_gap) && score_gap >= 0
             && std::isfinite(temperature) && temperature >= 0;
@@ -262,8 +261,7 @@ public:
                 }
             }
         }
-        if (cfg_.principal) follow_best(root,pos,tokenScale);
-        else if (!root.terminal) while(root.proof==ProofStatus::UNKNOWN && !root.exhausted && !limited()) {
+        if (!root.terminal) while(root.proof==ProofStatus::UNKNOWN && !root.exhausted && !limited()) {
             LeafValue value;
             if(!simulate(root,pos,tokenScale,0,value)) break;
         }
@@ -476,44 +474,6 @@ private:
         return n.visits > 0;
     }
 
-    // 가장 위에서 선택이 바뀐 지점까지만 보드를 되돌린다. 다른 가지의
-    // 이미 조사한 하위 트리도 보존한다. 현재 최선수가 소진되면 종료한다.
-    void follow_best(Node& root, Position& pos, const float* scale) {
-        using namespace mcts_detail;
-        std::vector<Node*> path{&root};
-        std::vector<Edge*> line;
-        std::deque<StateInfo> states;
-        auto unwind = [&](size_t depth) {
-            while (line.size() > depth) {
-                pos.undo_move(line.back()->move);
-                line.pop_back(); path.pop_back(); states.pop_back();
-            }
-        };
-        while (!limited() && root.proof == ProofStatus::UNKNOWN) {
-            Node& n = *path.back();
-            if (n.proof != ProofStatus::UNKNOWN || n.exhausted) break;
-            if (n.visits) {
-                Edge* e = best_edge(n,int(line.size()));
-                if (!e || e->child->exhausted || e->proof()!=ProofStatus::UNKNOWN) break;
-                states.emplace_back();
-                pos.do_move(e->move,states.back());
-                line.push_back(e); path.push_back(e->child.get());
-                continue;
-            }
-            if (!survey(n,pos,scale,int(line.size()))) break;
-            size_t keep = line.size();
-            for (int j=int(line.size())-1;j>=0;--j) {
-                auto& p = *path[j];
-                const auto v = path[j+1]->minimax.parent();
-                line[j]->backup(v); p.sum.add(v); ++p.visits;
-                update_proof(p);
-                p.minimax = minimax_value(p,j);
-                if (p.proof != ProofStatus::UNKNOWN || best_edge(p,j)!=line[j]) keep=j;
-            }
-            unwind(keep);
-        }
-        unwind(0);
-    }
     bool simulate(Node& n,Position& pos,const float* tokenScale,int depth,LeafValue& result) {
         using namespace mcts_detail;
         if(limited())return false;

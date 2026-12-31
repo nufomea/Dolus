@@ -11,6 +11,7 @@
 
 #include "../zero/agent.h"
 #include "../zero/trainer.h"
+#include "../zero/zero_match.h"
 
 namespace dolus::test {
 inline bool zero_mcts_tests(std::string& msg) {
@@ -19,6 +20,15 @@ inline bool zero_mcts_tests(std::string& msg) {
     using namespace zero::mcts_detail;
     auto check = [&](bool good, const char* why) { if (!good) msg = why; return good; };
     auto close = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+    {
+        SearchConfig timed;
+        std::string err;
+        if (!check(tae_limits("@t1000@p",timed,&err) && !timed.learned &&
+                   timed.time_ms == 1000 && !timed.nodes && !timed.depth,
+                   "PUCT 수당 1초에서 기본 노드 및 깊이 제한 해제")) return false;
+        if (!check(!tae_limits("@pv",timed,&err) && !tae_limits("@t1000@pv",timed,&err),
+                   "제거된 최선수순 옵션 거부")) return false;
+    }
     // 두 번 역전파 후 WDL 은 같은 관점, t 에는 두 반수의 할인이 적용된다.
     zero::mcts_detail::Value v;
     v.p = {.8, .1, .1}; v.pt = {.64, .05, .02};
@@ -128,8 +138,7 @@ inline bool zero_mcts_tests(std::string& msg) {
 
         // 시작 위치는 첫 수마다 응수가 20개다. 완성되지 않은 응수 집합은 반영하지 않는다.
         cfg.learned = true; cfg.depth = 2;
-        for (bool principal : {false,true}) {
-            cfg.principal = principal;
+        {
             cfg.nodes = 40;
             Agent partial(model,cfg);
             if (!check(partial.choose(pos)==before && partial.nodes()==21, "부분 확장 금지")) return false;
@@ -141,7 +150,6 @@ inline bool zero_mcts_tests(std::string& msg) {
                 const auto& m = one.scores()[i];
                 if (m.visits==1) continue;
                 ++expanded;
-                if (principal && !check(int(i)==before,"최선수만 확장")) return false;
                 StateInfo child;
                 pos.do_move(m.move,child);
                 const int reply = student.choose(pos);

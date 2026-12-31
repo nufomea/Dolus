@@ -28,7 +28,7 @@ inline int zero_usage(std::ostream& out) {
            "  zero tweak <망> <토큰> <배율> <새 망>  토큰의 가중치에 배율을 곱한 망 저장 (0 = 그 정보 제거)\n"
            "  zero tokens                            정보 목록과 키\n"
            "  zero match <A> <B> [games N] [conc N] [seed N] [sprt elo0 elo1]\n"
-           "       A, B = random | zero:<망.d4>@n32 | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드, 조합 가능, @p PUCT, @pv 최선수순)\n"
+           "       A, B = random | zero:<망.d4>@n32 | hce@d1 | nnue:<망.nnue>@t1500  (@d 깊이, @t 수당 ms, @n 노드, 조합 가능, @p PUCT)\n"
            "  tae play <망> [white|black] [@d12@n512@t100] [FEN]     대국 (why: 방금 둔 수 설명, undo, quit)\n"
            "  zero bench [piece] [threads N]  속도 측정 (무작위 망)\n"
            "  <망> 은 .d4 파일 또는 실행 이름\n";

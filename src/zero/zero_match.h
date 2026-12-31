@@ -54,7 +54,6 @@ inline SearchConfig search_for_file(const std::string& path) {
 
 inline bool tae_limits(const std::string& suffix,SearchConfig& c,std::string* err){
         if(!suffix.empty()){
-            if(suffix=="@pv"){c.principal=true;return true;}
             if(suffix=="@p"){c.learned=false;return true;}
             c.nodes=c.depth=c.time_ms=0;
             size_t i=0;
@@ -63,12 +62,10 @@ inline bool tae_limits(const std::string& suffix,SearchConfig& c,std::string* er
                 const size_t j=suffix.find('@',i+1);
                 const auto val=suffix.substr(i+2,j==std::string::npos?j:j-i-2);
                 const char key=i+1<suffix.size()?suffix[i+1]:0;long long v=0;
-                if(key=='p'&&val=="v"){c.principal=true;if(j==std::string::npos)break;
-                i=j;continue;}
                 if(key=='p'&&val.empty()){c.learned=false;if(j==std::string::npos)break;
                 i=j;continue;}
                 try{size_t used=0;v=std::stoll(val,&used);if(used!=val.size())v=0;}catch(...){}
-                if(v<=0||v>1000000||(key!='n'&&key!='d'&&key!='t')){if(err)*err="TAE 제한: @d<깊이>@n<노드>@t<ms>, @p는 PUCT, @pv는 최선수순";return false;}
+                if(v<=0||v>1000000||(key!='n'&&key!='d'&&key!='t')){if(err)*err="TAE 제한: @d<깊이>@n<노드>@t<ms>, @p는 PUCT";return false;}
                 if(key=='n')c.nodes=int(v);else if(key=='d')c.depth=int(v);else c.time_ms=int(v);
                 if(j==std::string::npos)break;
                 i=j;
