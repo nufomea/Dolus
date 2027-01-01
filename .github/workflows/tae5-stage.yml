@@ -42,11 +42,11 @@ jobs:
           else
             test ! -e state/model.net
           fi
-      - name: Self-play and train 256-128 for five hours
+      - name: Train 256-128 in rounds of 100 games for five hours
         shell: bash
         run: |
           experiments/tae5/tae5 timed state/model.net 18000 | tee -a state/train.log |
-            awk 'NR == 1 || NR % 100 == 0 { print; fflush() } END { print }'
+            awk 'NR == 1 || NR % 10 == 0 { print; fflush() } END { print }'
           cd state
           sha256sum model.net > model.sha256
           tail -1 train.log >> "$GITHUB_STEP_SUMMARY"

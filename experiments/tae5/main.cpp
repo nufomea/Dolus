@@ -589,10 +589,10 @@ int main(int argc, char **argv) try {
     const bool timed = string(argv[1]) == "timed";
     require((timed && argc == 4) || (string(argv[1]) == "train" && argc >= 4));
     int rounds = stoi(argv[3]), horizon = argc > 4 ? stoi(argv[4]) : 256;
-    int perRound = argc > 5 ? stoi(argv[5]) : 1;
+    int perRound = argc > 5 ? stoi(argv[5]) : 100;
     require(perRound > 0);
     require(rounds > 0 && horizon > 0);
-    // 시간 모드에서는 마지막 대국의 학습과 원자적 저장까지 완료한다.
+    // 시간 모드에서는 마지막 라운드의 학습과 원자적 저장까지 완료한다.
     const auto end = chrono::steady_clock::now() + chrono::seconds(rounds);
     auto nextSave = chrono::steady_clock::now();
     while (timed ? chrono::steady_clock::now() < end : rounds-- > 0) {
@@ -606,12 +606,12 @@ int main(int argc, char **argv) try {
         shuffle(data.begin(), data.end(), rng);
         for (size_t i = 0; i < data.size(); i += 64)
             net.train(data, i, min(size_t(64), data.size() - i));
-        // 장시간 실행에서는 매 판 수 MB씩 디스크에 쓰지 않는다.
+        // 장시간 실행에서는 매 라운드 수 MB씩 디스크에 쓰지 않는다.
         if (!timed || chrono::steady_clock::now() >= nextSave) {
             net.checkpoint(path, true);
             nextSave = chrono::steady_clock::now() + chrono::minutes(1);
         }
-        cout << "games=" << net.games << " positions=" << data.size() << " steps=" << net.step
+        cout << "games=" << net.games << " round_games=" << perRound << " positions=" << data.size() << " steps=" << net.step
              << " lr=" << rate(net.step) << " random=" << randomRate(double(net.games) / horizon) << endl;
     }
     if (timed)
