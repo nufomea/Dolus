@@ -14,7 +14,7 @@ using namespace core;
 using namespace neurocore;
 using namespace std;
 using V = nn::Var;
-constexpr int I = 792, H = 64, M = 133, O = 5 + 2 * M;
+constexpr int I = 792, H = 256, K = 128, M = 133, O = 5 + 2 * M;
 using Input = vector<int>;
 using Output = array<float, O>;
 using W = array<float, 3>;
@@ -70,11 +70,21 @@ W flip(W a) {
     swap(a[0], a[2]);
     return a;
 }
-bool better(W a, W b) {
-    return make_pair(max(a[0], a[1]), a[0]) > make_pair(max(b[0], b[1]), b[0]);
+// 전체 후보에서 승률 선두를 먼저 결정해야 비교 순서에 따라 기준이 달라지지 않는다.
+int bestIndex(const vector<W> &values) {
+    require(!values.empty());
+    int win = 0, draw = 0;
+    for (size_t i = 1; i < values.size(); ++i) {
+        const auto &a = values[i];
+        if (make_pair(a[0], a[1]) > make_pair(values[win][0], values[win][1]))
+            win = int(i);
+        if (make_pair(a[1], a[0]) > make_pair(values[draw][1], values[draw][0]))
+            draw = int(i);
+    }
+    return values[win][2] > values[win][0] ? draw : win;
 }
 float randomRate(double t) {
-    return .505 + .495 * cos(acos(-1.) * clamp(t, 0., 1.));
+    return pow(.01, clamp(t, 0., 1.));
 }
 float rate(int64_t t, double high = .0005, double mid = .000125, double low = .00005, double decay = .9,
            int cycle = 12000) {
@@ -132,18 +142,26 @@ struct Net {
     int64_t step = 0, games = 0;
     Net() {
         nn::Sequential model(42);
-        model.linear(I, H).activation(nn::Activation::ReLU).linear(H, O);
+        model.linear(I, H)
+            .activation(nn::Activation::ReLU)
+            .linear(H, K)
+            .activation(nn::Activation::ReLU)
+            .linear(K, O);
         p = model.parameters();
-        m.resize(I * H + H + H * O + O);
+        m.resize(I * H + H + H * K + K + K * O + O);
         v = m;
+    }
+    V forward(Matrix x) const {
+        auto h1 = nn::activate(nn::matmul(V(move(x)), p[0]) + p[1], nn::Activation::ReLU);
+        auto h2 = nn::activate(nn::matmul(h1, p[2]) + p[3], nn::Activation::ReLU);
+        return nn::matmul(h2, p[4]) + p[5];
     }
     void train(const vector<Sample> &data, size_t start, size_t n) {
         Matrix x({n, I});
         for (size_t i = 0; i < n; i++)
             for (int k : data[start + i].x)
                 x(i, k) = 1;
-        V y =
-            nn::matmul(nn::activate(nn::matmul(V(move(x)), p[0]) + p[1], nn::Activation::ReLU), p[2]) + p[3];
+        V y = forward(move(x));
         V loss(Matrix({1, 1}), {y}, [&](const V &z) {
             for (size_t i = 0; i < n; i++) {
                 auto g = gradient(z.input(0).value().data() + i * O, data[start + i]);
@@ -177,9 +195,10 @@ struct Net {
             else
                 f.read(b, n * sizeof(*ptr));
         };
-        uint64_t id = 0x5441453500010001ULL;
+        uint64_t id = 0x5441453500020001ULL;
         io(&id, 1);
-        require(id == 0x5441453500010001ULL);
+        if (id != 0x5441453500020001ULL)
+            throw runtime_error("256/128 체크포인트가 필요합니다. 새 파일명을 사용하세요.");
         io(&step, 1);
         io(&games, 1);
         require(step >= 0 && games >= 0);
@@ -202,76 +221,89 @@ struct Net {
 struct Fast {
     const Net &net;
     vector<int8_t> w;
-    float scale, out_scale = 1e-9f;
+    float scale = 1e-9f;
     array<int16_t, H> bias{};
-    array<array<int16_t, H>, 3> out{};
-    Fast(const Net &n) : net(n), w(I * H), scale(1e-9f) {
+    array<float, K> scales{};
+    vector<int16_t> second;
+    Fast(const Net &n) : net(n), w(I * H), second(K * H) {
         auto a = n.p[0].value().data();
         for (int i = 0; i < I * H; i++)
             scale = max(scale, abs(a[i]) / 127);
-        for (int j = 0; j < H; j++) {
+        for (int j = 0; j < H; j++)
             scale = max(scale, abs(n.p[1].value().data()[j]) / 16384);
-            for (int k = 0; k < 3; k++)
-                out_scale = max(out_scale, abs(n.p[2].value().data()[j * O + k]) / 127);
-        }
-        for (int j = 0; j < H; j++) {
+        for (int j = 0; j < H; j++)
             bias[j] = int16_t(round(n.p[1].value().data()[j] / scale));
-            for (int k = 0; k < 3; k++)
-                out[k][j] = int16_t(round(n.p[2].value().data()[j * O + k] / out_scale));
-        }
         for (int i = 0; i < I * H; i++)
             w[i] = int8_t(round(a[i] / scale));
+        // 두 번째 층은 출력별로 양자화하고 연속 내적을 위해 전치한다.
+        auto b = n.p[2].value().data();
+        for (int k = 0; k < K; k++) {
+            float factor = 1e-9f;
+            for (int j = 0; j < H; j++)
+                factor = max(factor, abs(b[j * K + k]) / 127);
+            scales[k] = factor * scale;
+            for (int j = 0; j < H; j++)
+                second[k * H + j] = int16_t(round(b[j * K + k] / factor));
+        }
     }
     Output eval(const Input &x, bool full = true, bool quant = true) const {
         auto &p = net.p;
-        array<float, H> h{};
+        array<float, K> h{};
+        copy_n(p[3].value().data(), K, h.data());
         if (quant) {
-            array<int16_t, H> sum{};
+            auto sum = bias;
 #ifdef __AVX2__
-            // 64개 은닉값을 네 레지스터에 유지해 행마다 누산기를 다시 쓰지 않는다.
-            static_assert(H == 64);
-            __m256i acc[4]{};
-            for (int i : x) {
-                const auto *row = w.data() + i * H;
-                for (int j = 0; j < 4; j++) {
-                    auto a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row + 16 * j));
-                    acc[j] = _mm256_add_epi16(acc[j], _mm256_cvtepi8_epi16(a));
+            static_assert(H % 64 == 0);
+            for (int offset = 0; offset < H; offset += 64) {
+                __m256i acc[4];
+                for (int j = 0; j < 4; j++)
+                    acc[j] =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(bias.data() + offset + 16 * j));
+                for (int i : x) {
+                    auto row = w.data() + i * H + offset;
+                    for (int j = 0; j < 4; j++) {
+                        auto a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row + 16 * j));
+                        acc[j] = _mm256_add_epi16(acc[j], _mm256_cvtepi8_epi16(a));
+                    }
                 }
+                for (int j = 0; j < 4; j++)
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(sum.data() + offset + 16 * j),
+                                        _mm256_max_epi16(acc[j], _mm256_setzero_si256()));
             }
-            for (int j = 0; j < 4; j++)
-                _mm256_storeu_si256(reinterpret_cast<__m256i *>(sum.data() + 16 * j), acc[j]);
 #else
             for (int i : x)
                 for (int j = 0; j < H; j++)
                     sum[j] += w[i * H + j];
+            for (auto &u : sum)
+                u = max<int16_t>(0, u);
 #endif
-            // 최대 72개 활성 행과 편향은 int16 범위다. WDL 내적은 int32에 누적한다.
-            if (!full) {
-                Output y{};
+            // 활성 입력 최대 72개. (16384+72*127)*127*256은 int32 범위다.
+            for (int k = 0; k < K; k++) {
+                int32_t dot = 0;
                 for (int j = 0; j < H; j++)
-                    sum[j] = int16_t(max(0, sum[j] + bias[j]));
-                for (int k = 0; k < 3; k++) {
-                    int dot = 0;
-                    for (int j = 0; j < H; j++)
-                        dot += sum[j] * out[k][j];
-                    y[k] = p[3].value().data()[k] + dot * (scale * out_scale);
-                }
-                return y;
+                    dot += sum[j] * second[k * H + j];
+                h[k] += dot * scales[k];
             }
-            for (int j = 0; j < H; j++)
-                h[j] = scale * sum[j];
-        } else
+        } else {
+            array<float, H> first{};
             for (int i : x)
                 for (int j = 0; j < H; j++)
-                    h[j] += p[0].value().data()[i * H + j];
+                    first[j] += p[0].value().data()[i * H + j];
+            for (int j = 0; j < H; j++) {
+                float u = max(0.f, first[j] + p[1].value().data()[j]);
+                if (u)
+                    for (int k = 0; k < K; k++)
+                        h[k] += u * p[2].value().data()[j * K + k];
+            }
+        }
         Output y{};
         int width = full ? O : 3;
-        copy_n(p[3].value().data(), width, y.data());
-        for (int j = 0; j < H; j++) {
-            float u = max(0.f, h[j] + p[1].value().data()[j]);
+        copy_n(p[5].value().data(), width, y.data());
+        for (int j = 0; j < K; j++) {
+            float u = max(0.f, h[j]);
             if (u)
                 for (int k = 0; k < width; k++)
-                    y[k] += u * p[2].value().data()[j * O + k];
+                    y[k] += u * p[4].value().data()[j * O + k];
         }
         return y;
     }
@@ -308,9 +340,8 @@ struct Survey {
                 mate = int(values.size());
             p.undo_move(m);
             values.push_back(flip(a));
-            if (better(values.back(), values[best]))
-                best = int(values.size()) - 1;
         }
+        best = bestIndex(values);
     }
     int select(mt19937 &rng, float epsilon) const {
         if (mate >= 0)
@@ -436,17 +467,22 @@ Move search(Position &p, const Fast &net, int budget) {
         return MOVE_NONE;
     if (root.mate >= 0)
         return root.moves[root.mate];
-    int best = -1;
+    vector<W> values;
+    vector<Move> tied;
+    int visits = 0;
     for (size_t i = 0; i < root.moves.size(); i++) {
-        auto &c = root.children[i];
-        if (!c.visits)
+        const auto &child = root.children[i];
+        if (!child.visits || child.visits < visits)
             continue;
-        if (best < 0 || c.visits > root.children[best].visits ||
-            (c.visits == root.children[best].visits &&
-             better(flip(c.mean()), flip(root.children[best].mean()))))
-            best = int(i);
+        if (child.visits > visits) {
+            visits = child.visits;
+            values.clear();
+            tied.clear();
+        }
+        values.push_back(flip(child.mean()));
+        tied.push_back(root.moves[i]);
     }
-    return root.moves.at(best);
+    return tied.at(bestIndex(values));
 }
 void bench(const Net &n) {
     Fast net(n);
@@ -477,7 +513,11 @@ void bench(const Net &n) {
     }
 }
 void test() {
-    require(better({.02f, .50f, .48f}, {.10f, .30f, .60f}));
+    require(bestIndex({{.10f, .30f, .60f}, {.02f, .50f, .48f}}) == 1);
+    require(bestIndex({{.05f, .9f, .05f}, {.60f, .1f, .30f}}) == 1);
+    require(bestIndex({{.4f, .2f, .4f}, {.01f, .98f, .01f}}) == 0);
+    require(bestIndex({{.4f, .1f, .5f}, {.3f, .5f, .2f}, {.1f, .8f, .1f}}) == 2);
+    require(abs(randomRate(.5) - .1) < 1e-6 && randomRate(2) == randomRate(1));
     require(randomRate(0) == 1 && abs(randomRate(1) - .01) < 1e-6);
     require(abs(rate(0) - .0005) < 1e-9 && abs(rate(6000) - .00005) < 1e-9 &&
             abs(rate(12000) - .00045) < 1e-9 && abs(rate(180000) - .000125) < 1e-9);
@@ -507,6 +547,12 @@ void test() {
     float err = 0;
     for (int i = 0; i < O; i++)
         err = max(err, abs(raw[i] - quant[i]));
+    Matrix x({1, I});
+    for (int k : s.x)
+        x(0, k) = 1;
+    auto reference = n.forward(move(x));
+    for (int i = 0; i < O; i++)
+        require(abs(reference.value()(0, i) - raw[i]) < .0001f);
     require(err < .05f);
     cout << "OK max_logit_error=" << err << endl;
 }
@@ -519,8 +565,8 @@ int main(int argc, char **argv) try {
         return 0;
     }
     if (argc < 3)
-        throw runtime_error(
-            "test | bench FILE | train FILE rounds [anneal_games] | search FILE simulations [FEN]");
+        throw runtime_error("test | bench FILE | train FILE rounds [anneal_games] [games_per_round] | search "
+                            "FILE simulations [FEN]");
     Net net;
     string path = argv[2];
     bool exists = bool(ifstream(path));
@@ -541,14 +587,16 @@ int main(int argc, char **argv) try {
         return 0;
     }
     require(string(argv[1]) == "train" && argc >= 4);
-    int rounds = stoi(argv[3]), horizon = argc > 4 ? stoi(argv[4]) : 100000;
+    int rounds = stoi(argv[3]), horizon = argc > 4 ? stoi(argv[4]) : 256;
+    int perRound = argc > 5 ? stoi(argv[5]) : 1;
+    require(perRound > 0);
     require(rounds > 0 && horizon > 0);
     while (rounds--) {
         vector<Sample> data;
         mt19937 rng(121 + net.games);
         {
             Fast fast(net);
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < perRound; i++)
                 collect(fast, rng, randomRate(double(net.games++) / horizon), data);
         }
         shuffle(data.begin(), data.end(), rng);
