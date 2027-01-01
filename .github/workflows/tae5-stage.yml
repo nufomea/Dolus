@@ -1,0 +1,65 @@
+name: TAE5 checkpoint
+on:
+  workflow_call:
+    inputs:
+      stage:
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    env:
+      STAGE: ${{ inputs.stage }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: nufomea/NeuroCore
+          ref: 232d852b89ab64ca336a4146e6b37ce876a43a20
+          path: neurocore
+          persist-credentials: false
+      - name: Build and test NeuroCore TAE5
+        run: make -C experiments/tae5 test NEUROCORE="$GITHUB_WORKSPACE/neurocore"
+      - name: Restore previous stage
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.stage == 2 && 'tae5-1' || 'tae5-2' }}
+          path: state
+      - name: Check starting model
+        run: |
+          mkdir -p state
+          if (( STAGE > 1 )); then
+            (cd state && sha256sum -c model.sha256)
+            tail -1 state/train.log
+          else
+            test ! -e state/model.net
+          fi
+      - name: Self-play and train 256-128 for five hours
+        shell: bash
+        run: |
+          experiments/tae5/tae5 timed state/model.net 18000 | tee -a state/train.log |
+            awk 'NR == 1 || NR % 100 == 0 { print; fflush() } END { print }'
+          cd state
+          sha256sum model.net > model.sha256
+          tail -1 train.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Save model, optimizer and cumulative log
+        if: always() && hashFiles('state/model.net') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ job.status == 'success' && 'tae5' || 'partial-tae5' }}-${{ inputs.stage }}
+          path: |
+            state/model.net
+            state/model.sha256
+            state/train.log
+          if-no-files-found: error
+          overwrite: true
+      - name: Verify saved model
+        run: experiments/tae5/tae5 search state/model.net 128

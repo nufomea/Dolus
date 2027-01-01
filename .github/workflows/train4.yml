@@ -5,6 +5,10 @@ name: train-tae
 on:
   workflow_dispatch:
     inputs:
+      five:
+        description: "NeuroCore 256/128 전용 신규 학습 15시간 (실행 이름 외 기존 입력 무시)"
+        type: boolean
+        default: false
       run_name:
         description: "실행 이름 (영문·숫자·_·-). 같은 새 형식 실행이면 이어서 학습"
         required: true
@@ -58,7 +62,23 @@ env:
   IN_GAMES: ${{ inputs.games }}
 
 jobs:
+  five1:
+    if: inputs.five
+    uses: ./.github/workflows/tae5-stage.yml
+    with:
+      stage: 1
+  five2:
+    needs: five1
+    uses: ./.github/workflows/tae5-stage.yml
+    with:
+      stage: 2
+  five3:
+    needs: five2
+    uses: ./.github/workflows/tae5-stage.yml
+    with:
+      stage: 3
   prepare:
+    if: ${{ !inputs.five }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -95,7 +115,7 @@ jobs:
 
   stage2:
     needs: [prepare, stage1]
-    if: ${{ fromJSON(needs.prepare.outputs.stages) >= 2 }}
+    if: ${{ needs.prepare.result == 'success' && fromJSON(needs.prepare.outputs.stages) >= 2 }}
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
@@ -107,7 +127,7 @@ jobs:
 
   stage3:
     needs: [prepare, stage2]
-    if: ${{ fromJSON(needs.prepare.outputs.stages) >= 3 }}
+    if: ${{ needs.prepare.result == 'success' && fromJSON(needs.prepare.outputs.stages) >= 3 }}
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
@@ -119,7 +139,7 @@ jobs:
 
   stage4:
     needs: [prepare, stage3]
-    if: ${{ fromJSON(needs.prepare.outputs.stages) >= 4 }}
+    if: ${{ needs.prepare.result == 'success' && fromJSON(needs.prepare.outputs.stages) >= 4 }}
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:

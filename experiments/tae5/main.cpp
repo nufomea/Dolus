@@ -565,7 +565,7 @@ int main(int argc, char **argv) try {
         return 0;
     }
     if (argc < 3)
-        throw runtime_error("test | bench FILE | train FILE rounds [anneal_games] [games_per_round] | search "
+        throw runtime_error("test | bench FILE | timed FILE seconds | train FILE rounds [anneal_games] [games_per_round] | search "
                             "FILE simulations [FEN]");
     Net net;
     string path = argv[2];
@@ -586,12 +586,16 @@ int main(int argc, char **argv) try {
         cout << (m == MOVE_NONE ? "0000" : dolus::game::to_uci(m)) << endl;
         return 0;
     }
-    require(string(argv[1]) == "train" && argc >= 4);
+    const bool timed = string(argv[1]) == "timed";
+    require((timed && argc == 4) || (string(argv[1]) == "train" && argc >= 4));
     int rounds = stoi(argv[3]), horizon = argc > 4 ? stoi(argv[4]) : 256;
     int perRound = argc > 5 ? stoi(argv[5]) : 1;
     require(perRound > 0);
     require(rounds > 0 && horizon > 0);
-    while (rounds--) {
+    // 시간 모드에서는 마지막 대국의 학습과 원자적 저장까지 완료한다.
+    const auto end = chrono::steady_clock::now() + chrono::seconds(rounds);
+    auto nextSave = chrono::steady_clock::now();
+    while (timed ? chrono::steady_clock::now() < end : rounds-- > 0) {
         vector<Sample> data;
         mt19937 rng(121 + net.games);
         {
@@ -602,10 +606,16 @@ int main(int argc, char **argv) try {
         shuffle(data.begin(), data.end(), rng);
         for (size_t i = 0; i < data.size(); i += 64)
             net.train(data, i, min(size_t(64), data.size() - i));
-        net.checkpoint(path, true);
+        // 장시간 실행에서는 매 판 수 MB씩 디스크에 쓰지 않는다.
+        if (!timed || chrono::steady_clock::now() >= nextSave) {
+            net.checkpoint(path, true);
+            nextSave = chrono::steady_clock::now() + chrono::minutes(1);
+        }
         cout << "games=" << net.games << " positions=" << data.size() << " steps=" << net.step
              << " lr=" << rate(net.step) << " random=" << randomRate(double(net.games) / horizon) << endl;
     }
+    if (timed)
+        net.checkpoint(path, true);
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << std::endl;
