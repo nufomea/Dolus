@@ -1,4 +1,4 @@
-NEUROCORE ?= /tmp/ncore5
+NEUROCORE ?= /tmp/nc-latest
 CXXFLAGS ?= -O3 -march=native -Wall -Wextra
 .PHONY: all test
 all:

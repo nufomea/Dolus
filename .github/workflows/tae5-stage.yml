@@ -2,6 +2,9 @@ name: TAE5 checkpoint
 on:
   workflow_call:
     inputs:
+      opening_plies:
+        required: true
+        type: number
       stage:
         required: true
         type: number
@@ -14,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 345
     env:
+      OPENING_PLIES: ${{ inputs.opening_plies }}
       STAGE: ${{ inputs.stage }}
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nufomea/NeuroCore
-          ref: 232d852b89ab64ca336a4146e6b37ce876a43a20
+          ref: 3d112864c57cbd99379aa34b69934416f8be55a6
           path: neurocore
           persist-credentials: false
       - name: Build and test NeuroCore TAE5
@@ -45,10 +49,10 @@ jobs:
       - name: Train 256-128 in rounds of 100 games for five hours
         shell: bash
         run: |
-          experiments/tae5/tae5 timed state/model.net 18000 | tee -a state/train.log |
+          experiments/tae5/tae5 timed state/model.net 18000 50000 100 "$OPENING_PLIES" 10000 | tee -a state/train.log |
             awk 'NR == 1 || NR % 10 == 0 { print; fflush() } END { print }'
           cd state
-          sha256sum model.net > model.sha256
+          sha256sum model.net model.net.best > model.sha256
           tail -1 train.log >> "$GITHUB_STEP_SUMMARY"
       - name: Save model, optimizer and cumulative log
         if: always() && hashFiles('state/model.net') != ''
@@ -57,9 +61,12 @@ jobs:
           name: ${{ job.status == 'success' && 'tae5' || 'partial-tae5' }}-${{ inputs.stage }}
           path: |
             state/model.net
+            state/model.net.best
             state/model.sha256
             state/train.log
           if-no-files-found: error
           overwrite: true
       - name: Verify saved model
-        run: experiments/tae5/tae5 search state/model.net 128
+        run: |
+          experiments/tae5/tae5 search state/model.net 128
+          experiments/tae5/tae5 search state/model.net.best 128

@@ -5,6 +5,10 @@ name: train-tae
 on:
   workflow_dispatch:
     inputs:
+      opening_plies:
+        description: "TAE5 Chess960 무작위 반수 (0~128)"
+        type: number
+        default: 8
       five:
         description: "NeuroCore 256/128 전용 신규 학습 15시간 (실행 이름 외 기존 입력 무시)"
         type: boolean
@@ -66,16 +70,19 @@ jobs:
     if: inputs.five
     uses: ./.github/workflows/tae5-stage.yml
     with:
+      opening_plies: ${{ inputs.opening_plies }}
       stage: 1
   five2:
     needs: five1
     uses: ./.github/workflows/tae5-stage.yml
     with:
+      opening_plies: ${{ inputs.opening_plies }}
       stage: 2
   five3:
     needs: five2
     uses: ./.github/workflows/tae5-stage.yml
     with:
+      opening_plies: ${{ inputs.opening_plies }}
       stage: 3
   prepare:
     if: ${{ !inputs.five }}
