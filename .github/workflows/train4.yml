@@ -70,19 +70,19 @@ jobs:
     if: inputs.five
     uses: ./.github/workflows/tae5-stage.yml
     with:
-      opening_plies: ${{ inputs.opening_plies }}
+      opening_plies: ${{ fromJSON(format('{0}', inputs.opening_plies)) }}
       stage: 1
   five2:
     needs: five1
     uses: ./.github/workflows/tae5-stage.yml
     with:
-      opening_plies: ${{ inputs.opening_plies }}
+      opening_plies: ${{ fromJSON(format('{0}', inputs.opening_plies)) }}
       stage: 2
   five3:
     needs: five2
     uses: ./.github/workflows/tae5-stage.yml
     with:
-      opening_plies: ${{ inputs.opening_plies }}
+      opening_plies: ${{ fromJSON(format('{0}', inputs.opening_plies)) }}
       stage: 3
   prepare:
     if: ${{ !inputs.five }}
